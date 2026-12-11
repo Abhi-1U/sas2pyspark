@@ -63,7 +63,7 @@ function M.output_call(profile,frame,name)
   return M.call('write_output',args)
 end
 
-function M.emit(steps,clean,runtime,profile,macros,helpers,functions,patterns)
+function M.emit(steps,clean,runtime,profile,macros,helpers,functions,patterns,temporary_views)
   local deployment=profile=='minio-hive' or profile=='minio-delta'
   local delta=profile=='minio-delta'
   local lines={'from pyspark.sql import functions as F', '', '',
@@ -79,15 +79,48 @@ function M.emit(steps,clean,runtime,profile,macros,helpers,functions,patterns)
   if deployment then
     local block=#defaults>0 and '# Editable job defaults. CLI flags override them for one run.\n'..
       table.concat(defaults,'\n')..'\n\n\n' or ''
+    if clean and #defaults>0 then block='# %% SAS macro defaults\n'..block end
     local preamble=delta and ([=[
 from typing import Dict, List, Optional
 
-from pyspark.sql import DataFrame, SparkSession, functions as F
-from sas_runtime import SasSession, create_delta_session as create_session
+from pyspark.sql import DataFrame, SparkSession%s, functions as F
+from sas_runtime import SasSession%s
 from sas_runtime import functions as SAS
 
 
-]=]..block) or require('sas2pyspark.transpilers.minio_hive')(block)
+]=]):format(clean and ', Window' or '',clean and '' or ', create_delta_session as create_session')..block or
+      require('sas2pyspark.transpilers.minio_hive')(block,clean)
+    if delta and clean then
+      preamble=preamble..[=[# %% Spark and MinIO connection
+def create_session() -> SparkSession:
+    """Connect to Delta Lake using the settings for this job."""
+    builder = (
+        SparkSession.builder.appName("sas2pyspark-delta")
+        .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
+        .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
+        .config("spark.sql.session.timeZone", os.environ.get("SAS_RUNTIME_TIMEZONE", "UTC"))
+    )
+    settings = {
+        "SAS_RUNTIME_WAREHOUSE": "spark.sql.warehouse.dir",
+        "SAS_RUNTIME_METASTORE_URI": "spark.hadoop.hive.metastore.uris",
+        "MINIO_ENDPOINT": "spark.hadoop.fs.s3a.endpoint",
+        "MINIO_ACCESS_KEY": "spark.hadoop.fs.s3a.access.key",
+        "MINIO_SECRET_KEY": "spark.hadoop.fs.s3a.secret.key",
+    }
+    for env, key in settings.items():
+        if env in os.environ:
+            builder = builder.config(key, os.environ[env])
+    endpoint = os.environ.get("MINIO_ENDPOINT")
+    if endpoint:
+        builder = builder.config("spark.hadoop.fs.s3a.path.style.access", "true")
+        if endpoint.startswith("http://"):
+            builder = builder.config("spark.hadoop.fs.s3a.connection.ssl.enabled", "false")
+    if os.environ.get("SAS_RUNTIME_METASTORE_URI"):
+        builder = builder.enableHiveSupport()
+    return builder.getOrCreate()
+
+]=]
+    end
     lines={preamble, '',
       'def run(spark: SparkSession, partitions: Optional[Dict[str, List[str]]] = None) -> List[DataFrame]:',
       '    """Execute the SAS program and return its query DataFrames in order."""',
@@ -116,6 +149,7 @@ from sas_runtime import functions as SAS
     lines[3]='def run(\n    spark: SparkSession,\n    partitions: Optional[Dict[str, List[str]]] = None,\n    *,\n    '..
       table.concat(signature,',\n    ')..',\n) -> List[DataFrame]:'
   end
+  if clean and deployment then lines[3]='# %% SAS job\n'..lines[3] end
   if macros and macros.fixed_text then
     table.insert(lines,3,[=[def fit_sas_text(text: str, width: int) -> str:
     """Truncate at a complete UTF-8 character and pad to the SAS byte width."""
@@ -157,13 +191,15 @@ from sas_runtime import functions as SAS
     end
     lines[#lines+1]=indent(M.call('SAS.register_sql',args),4)
   end
+  if temporary_views then table.insert(lines,1,'from uuid import uuid4') end
   for i,step in ipairs(steps) do
     if clean and i>1 then lines[#lines+1]='' end
     for _,line in ipairs(step) do lines[#lines+1]=indent(line,4) end
   end
   lines[#lines+1]='    return queries'
   if deployment then
-    lines[#lines+1]='\n\nif __name__ == "__main__":'
+    lines[#lines+1]='\n\n'..(clean and '# %% Command-line entry point (skip this cell in notebooks)\n' or '')..
+      'if __name__ == "__main__":'
     local arguments='session'
     if #parameters>0 then
       table.insert(lines,1,'import argparse')

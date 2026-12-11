@@ -1,6 +1,6 @@
 --- Standalone Spark 3.5.1 job template for the shared Hive catalog.
-return function(defaults)
-  return [=[
+return function(defaults,clean)
+  local source= [=[
 import json
 import os
 import re
@@ -87,4 +87,15 @@ def write_output(frame: DataFrame, target: str, layouts: Dict[str, List[str]]) -
     ordered = output.select(*(c for c, _ in catalog_types))
     ordered.write.insertInto(quoted, overwrite=True)
 ]=]
+  if clean then
+    source=source:gsub('def create_session', '# %%%% Spark and MinIO connection\ndef create_session',1)
+    source=source:gsub('def parquet_columns', '# %%%% Hive output writer\ndef parquet_columns',1)
+    source=source:gsub('"http://minio:9000"','os.environ.get("MINIO_ENDPOINT", "http://minio:9000")',1)
+    source=source:gsub('"thrift://hive%-metastore:9083"',
+      'os.environ.get("SAS_RUNTIME_METASTORE_URI", "thrift://hive-metastore:9083")',1)
+    source=source:gsub('"s3a://warehouse/"','os.environ.get("SAS_RUNTIME_WAREHOUSE", "s3a://warehouse/")',1)
+    source=source:gsub('"spark.hadoop.fs.s3a.connection.ssl.enabled", "false"',
+      '"spark.hadoop.fs.s3a.connection.ssl.enabled",\n                os.environ.get("MINIO_ENDPOINT", "").startswith("https://")',1)
+  end
+  return source
 end

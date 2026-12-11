@@ -634,13 +634,17 @@ local function ordered_state(p,n,base,plan,order)
     for _,flag in ipairs(plan.flags) do
       local neighbor=flag.direction=='previous' and 'LAG' or 'LEAD'
       local over=' OVER ('..ordered..')'
-      local equal={}
+      local equal,keys={},{}
+      local partitionable=p.ctx.options and p.ctx.options.spark_code_style=='clean'
       for i=1,flag.depth do
         local key=normalized[i]
+        keys[i]=key
+        if not order.keys[i] or order.keys[i].version_id~=plan.prefix[i].version_id then partitionable=false end
         equal[i]='('..key..' <=> '..neighbor..'('..key..')'..over..')'
       end
-      local sql='CASE WHEN '..neighbor..'(1)'..over..' IS NULL OR NOT ('..
-        table.concat(equal,' AND ')..') THEN 1D ELSE 0D END'
+      local boundary=partitionable and neighbor..'(1) OVER (PARTITION BY '..table.concat(keys,', ')..
+        ' '..ordered..') IS NULL' or neighbor..'(1)'..over..' IS NULL OR NOT ('..table.concat(equal,' AND ')..')'
+      local sql='CASE WHEN '..boundary..' THEN 1D ELSE 0D END'
       fields[#fields+1]={name=flag.target.name,type=flag.target.type,version_id=flag.target.version_id,sql=sql}
     end
     return p:carry(base,fields,nil,order)
@@ -1062,6 +1066,9 @@ local function counted_loop_expression(p,n,base)
   local keys,snapshot_keys,types,slots,initial={}, {}, {}, {}, {}
   for i,f in ipairs(plan.fields) do
     local key='f'..i
+    if p.ctx.options and p.ctx.options.spark_code_style=='clean' then
+      key='state_'..lower(f.final.name):gsub('[^a-z0-9_]','_')..'_'..i
+    end
     keys[i],snapshot_keys[i]=key,key
     types[i]=key..':'..(f.final.type.kind=='character' and 'STRING' or 'DOUBLE')
     slots[lower(f.final.name)]=i
@@ -1163,14 +1170,14 @@ local function counted_loop_expression(p,n,base)
       quoted(item)..') -> '..body..')'
     return bind(struct(bound_keys,bound_values),bound_alias,state)
   end
-  return fold(plan,initial,{bindings=base.bindings})
+  return fold(plan,initial,{bindings=base.bindings}),snapshot_keys
 end
 
 local function counted_loop(p,n,base)
   local d=p.dialect
   if d.name~='pyspark' then return p:err('DIA-DO','Counted DO requires Spark SQL',n) end
   base=p:materialize(base)
-  local state=counted_loop_expression(p,n,base)
+  local state,keys=counted_loop_expression(p,n,base)
   if not state then return nil end
   local state_alias=p:unique('do_result')
   local state_select=p:columns_sql(base,quote(d,'src'))
@@ -1180,9 +1187,9 @@ local function counted_loop(p,n,base)
   local state_stage=p:stage('SELECT '..table.concat(state_select,', ')..p:from(base),cols)
   local final=p:compact_stage(state_stage)
   for i,f in ipairs(n.plan.fields) do
-    final=p:compact_carry(final,f.final,loop_field(d,state_alias,'f'..i))
+    final=p:compact_carry(final,f.final,loop_field(d,state_alias,keys[i]))
   end
-  final.loop_state={stage=state_stage,alias=state_alias}
+  final.loop_state={stage=state_stage,alias=state_alias,keys=keys}
   return final
 end
 
@@ -1324,7 +1331,7 @@ render=function(p,n,expected)
       local row=quote(d,p:unique('do_row'))
       for i,col in ipairs(n.columns) do
         local alias=p:alias(col.version_id)
-        fields[#fields+1]=row..'.'..quote(d,'f'..i)..' AS '..quote(d,alias)
+        fields[#fields+1]=row..'.'..quote(d,state.keys[i])..' AS '..quote(d,alias)
         cols[#cols+1]={alias=alias,name=col.name,version_id=col.version_id,type=col.type}
       end
       local rows=src..'.'..quote(d,state.alias)..'.'..quote(d,'rows'..n.site)
@@ -1889,6 +1896,7 @@ local function merge_prefix(groups)
 end
 
 local function stage_merge(p,graph,groups)
+  local temporary=p.ctx.python_stage_name
   local id=p.ctx.options.spark_stage_run_id
   local prefix=merge_prefix(groups)
   if not prefix then return nil end
@@ -1898,7 +1906,7 @@ local function stage_merge(p,graph,groups)
   local st=render(p,prefix)
   if not st then return nil end
   local scope=groups[1].name:match('^(.*%.)') or ''
-  local target=scope..'__sas_stage_'..id..'_'..(p.ctx.stage_step or 1)
+  local target=temporary or scope..'__sas_stage_'..id..'_'..(p.ctx.stage_step or 1)
   if p.reserved[lower(target)] then
     p:err('SQL-OUTPUT-STAGE-NAME','Run ID produces a staging name already used by the DATA step',graph)
     return nil
@@ -1909,8 +1917,10 @@ local function stage_merge(p,graph,groups)
     p:from(st)
   if #p.ctes>0 then query='WITH '..table.concat(p.ctes,',\n')..'\n'..query end
   local quoted=table_name(p.dialect,target)
+  local relation={table_relation=target,columns=st.columns,bindings=st.bindings}
+  if temporary then return {prefix=prefix,relation=relation,query=query,identifier=quoted} end
   local sp=span(graph)
-  return {prefix=prefix,relation={table_relation=target,columns=st.columns,bindings=st.bindings},
+  return {prefix=prefix,relation=relation,
     create={sql=p.dialect.create_staging_table_as(quoted,query),kind='stage_create',source_span=sp},
     cleanup={sql='DROP TABLE '..quoted..';',kind='stage_drop',source_span=sp}}
 end
@@ -1930,16 +1940,20 @@ function M.dataframe(graph, ctx, tables)
   p.expressions=p.expressions or require('sas2pyspark.transpilers.expressions')
   local d=ctx.dialect
   local clean=ctx.options.spark_code_style=='clean'
+  local delta=ctx.options.spark_profile=='minio-delta'
+  local column_builder=delta and clean and require('sas2pyspark.transpilers.dataframe_expressions')
+  local unsupported=false
   local lines={}
   local function add(line) lines[#lines+1]=line end
   local function call(name,args)
     return clean and python.call(name,args) or name..'('..table.concat(args,', ')..')'
   end
   local function expression(sql)
+    -- Spark 3.5 F.expr cannot bind named SQL parameters.
+    if ctx.macro_parameters and sql:find(':sas_',1,true) then unsupported=true end
     if clean then sql=spark_layout.format(sql,true) end
     return python.sql_string(sql,clean)
   end
-  local delta=ctx.options.spark_profile=='minio-delta'
   local deployment=delta or ctx.options.spark_profile=='minio-hive'
   local current='df'
   local sequence=0
@@ -1986,6 +2000,12 @@ function M.dataframe(graph, ctx, tables)
     COALESCE=true,N=true,NMISS=true,RANGE=true,MDY=true,DATEPART=true,TIMEPART=true}
   for name in pairs(require('sas2pyspark.dialects.spark_numeric').functions) do runtime_calls[name]=true end
   local function runtime_expression(e,state,n)
+    if column_builder then
+      return column_builder.emit(e,ctx,function(node)
+        local alias=state.bindings[version(node.version_id)]
+        if alias then return 'F.col('..py_literal(quote(d,alias))..')' end
+      end)
+    end
     local name=e.function_id
     if not (delta and e.kind=='call' and runtime_calls[name]) then return end
     local args={}
@@ -1995,6 +2015,171 @@ function M.dataframe(graph, ctx, tables)
       args[i]=call('F.expr',{expression(sql)})
     end
     return call('SAS.'..name:lower(),args)
+  end
+  local function window_state(n,state)
+    local plan=n.plan
+    local function resolve(node)
+      local alias=state.bindings[version(node.version_id)]
+      if alias then return 'F.col('..py_literal(quote(d,alias))..')' end
+    end
+    local function value(node) return column_builder.emit(node,ctx,resolve) end
+    local function key(column)
+      local expr=resolve(column)
+      if not expr then return end
+      if column.type and column.type.kind=='character' then
+        return 'F.rpad(F.coalesce('..expr..', F.lit("")), '..column.type.length..', " ")'
+      end
+      return expr
+    end
+    local order={}
+    for i,column in ipairs(plan.order.keys) do
+      local expr=key(column)
+      if not expr then return end
+      order[i]=expr..(column.descending and '.desc_nulls_last()' or '.asc_nulls_first()')
+    end
+    local function assign(target,expr)
+      local alias=p:alias(target.version_id,target.name)
+      transform('window',call(current..'.withColumn',{py_literal(alias),expr}))
+      state.bindings[target.version_id]=alias
+    end
+    local ordering=table.concat(order,', ')
+    if plan.kind=='by_prefix' then
+      local keys,flags={},{}
+      for i,column in ipairs(plan.prefix) do
+        if not plan.order.keys[i] or plan.order.keys[i].version_id~=column.version_id then return end
+        keys[i]=key(column)
+        if not keys[i] then return end
+      end
+      for i,flag in ipairs(plan.flags) do
+        local partition=table.concat(keys,', ',1,flag.depth)
+        local neighbor=flag.direction=='previous' and 'lag' or 'lead'
+        flags[i]='F.'..neighbor..'(F.lit(1)).over(Window.partitionBy('..partition..').orderBy('..ordering..'))'
+      end
+      for i,flag in ipairs(plan.flags) do
+        assign(flag.target,'F.when('..flags[i]..'.isNull(), 1.0).otherwise(0.0)')
+      end
+      return state
+    elseif plan.kind=='queue' then
+      local expr=value(plan.expression)
+      if not expr then return end
+      local default=plan.target.type.kind=='character' and py_literal(string.rep(' ',plan.target.type.length)) or 'None'
+      local prior='F.lag('..expr..', '..math.tointeger(plan.depth)..', '..default..').over(Window.orderBy('..ordering..'))'
+      assign(plan.target,plan.difference and '('..expr..' - '..prior..')' or prior)
+      return state
+    elseif plan.kind=='iteration_number' then
+      assign(plan.target,'F.count(F.lit(1)).over(Window.orderBy('..ordering..
+        ').rowsBetween(Window.unboundedPreceding, Window.currentRow)).cast("double")')
+      return state
+    elseif plan.kind=='running_sum' or plan.kind=='retain_sum' or plan.kind=='retain_fold' then
+      local initial=plan.kind=='running_sum' and 'F.lit('..tostring(plan.initial)..')' or value(plan.initial)
+      local amount=value(plan.expression)
+      if not initial or not amount then return end
+      local alias=p:alias(plan.target.version_id,plan.target.name)
+      local args={current,py_literal(alias),amount,'['..ordering..']',initial}
+      if plan.reset then
+        local guard=column_builder.predicate(plan.reset.guard,ctx,resolve)
+        local seed=value(plan.reset.value)
+        if not guard or not seed then return end
+        args[#args+1]='reset='..guard
+        args[#args+1]='reset_value='..seed
+        args[#args+1]='seed_name='..py_literal(p:unique('reset_seed'))
+        args[#args+1]='segment_name='..py_literal(p:unique('reset_segment'))
+      end
+      if plan.kind=='running_sum' then args[#args+1]='missing_as_zero=True' end
+      if plan.kind=='retain_fold' then
+        local unit=value(plan.round_unit_expr)
+        if not unit then return end
+        args[#args+1]='rounding='..unit
+      end
+      transform('accumulated',call('SAS.with_running_state',args))
+      state.bindings[plan.target.version_id]=alias
+      return state
+    end
+  end
+  local function counted_rows(loop,rows,state)
+    local plan=loop.plan
+    if not column_builder or plan.output_count~=1 or #plan.body==0 then return end
+    local output=plan.body[#plan.body]
+    if output.site~=rows.site or output.guard then return end
+    local refs,values,keys,initial,slots={},{},{},{},{}
+    local index
+    local function resolve(node)
+      local id=version(node.version_id)
+      if refs[id] then return refs[id] end
+      local alias=state.bindings[id]
+      if alias then return 'F.col('..py_literal(quote(d,alias))..')' end
+    end
+    local start=column_builder.emit(plan.start,ctx,resolve)
+    local stop=column_builder.emit(plan.stop,ctx,resolve)
+    local increment=column_builder.emit(plan.increment,ctx,resolve)
+    if not start or not stop or not increment then return end
+    for i,entry in ipairs(plan.fields) do
+      if entry.final.type.kind~='numeric' then return end
+      local alias=resolve(entry.initial)
+      if not alias then return end
+      local key=lower(entry.final.name):gsub('[^a-z0-9_]','_')..'_'..i
+      keys[i],slots[lower(entry.final.name)]=key,i
+      initial[i]=py_literal(key)..': '..alias
+      values[i]='state['..py_literal(key)..']'
+      if entry.index then
+        index=key
+        values[i]='item'
+      else
+        refs[version(entry.initial.version_id)]=values[i]
+      end
+    end
+    if not index or #rows.columns~=#keys then return end
+    refs[version(plan.index.version_id)]='item'
+    local body={}
+    for i=1,#plan.body-1 do
+      local op=plan.body[i]
+      if not op.target or not op.expression or op.target.type.kind~='numeric' then return end
+      local expr=column_builder.emit(op.expression,ctx,resolve)
+      if not expr then return end
+      local name='next_'..lower(op.target.name):gsub('[^a-z0-9_]','_')..'_'..i
+      body[#body+1]=name..' = ('..expr..').cast("double")'
+      refs[version(op.target.version_id)]=name
+      if not op.temporary then
+        local slot=slots[lower(op.target.name)]
+        if not slot then return end
+        values[slot]=name
+      end
+    end
+    local entries={}
+    for j,key in ipairs(keys) do entries[j]=py_literal(key)..': '..values[j] end
+    local advance='advance_'..tostring(sequence+1)
+    body[#body+1]='return {'..table.concat(entries,', ')..'}'
+    add('def '..advance..'(state, item):\n    '..table.concat(body,'\n'):gsub('\n','\n    '))
+    local args={'start='..start,'stop='..stop,'increment='..increment,
+      'initial={\n    '..table.concat(initial,',\n    ')..',\n}', 'advance='..advance,'index='..py_literal(index)}
+    local snapshot=p:unique('output_row')
+    transform('expanded',call(current..'.withColumn',{py_literal(snapshot),call('F.explode',{call('SAS.do_rows',args)})}))
+    for j,col in ipairs(rows.columns) do
+      bind_column(state,col,loop_field(d,snapshot,keys[j]),true)
+    end
+    return state
+  end
+  local function aligned_scans(n)
+    local names,projection,bindings={},{},{}
+    for i,child in ipairs(n.inputs) do
+      local scan=child.input
+      if child.kind~='Project' or child.phase~='set_alignment' or not scan or scan.kind~='Scan' or
+          #child.columns~=#n.schema then return end
+      local versions={}
+      for _,source in ipairs(scan.columns) do versions[source.version_id]=source.source_name or source.name end
+      for j,col in ipairs(child.columns) do
+        local e=col.expression
+        local physical=e.kind=='variable' and versions[e.version_id]
+        if not physical then return end
+        local id=n.schema[j].version_id
+        local alias=p:alias(id)
+        local field=quote(d,physical)..' AS '..quote(d,alias)
+        if i>1 and field~=projection[j] then return end
+        projection[j],bindings[id]=field,alias
+      end
+      names[i]=py_literal(table_name(d,scan.dataset))
+    end
+    return names,projection,bindings
   end
   local function relation(n,expected)
     if n.kind=='Scan' then
@@ -2048,7 +2233,8 @@ function M.dataframe(graph, ctx, tables)
       local state=relation(loop.input)
       if not state then return end
       flush(state)
-      local expr=counted_loop_expression(p,loop,state)
+      if snapshots and counted_rows(loop,n,state) then return state end
+      local expr,keys=counted_loop_expression(p,loop,state)
       if not expr then return end
       local result=p:unique('do_result')
       with_column(result,expr)
@@ -2057,16 +2243,30 @@ function M.dataframe(graph, ctx, tables)
         local array=loop_field(d,result,'rows'..n.site)
         transform('expanded',current..'.withColumn('..py_literal(row)..', F.explode(F.col('..py_literal(array)..')))')
         for i,col in ipairs(n.columns) do
-          bind_column(state,col,loop_field(d,row,'f'..i),true)
+          bind_column(state,col,loop_field(d,row,keys[i]),true)
         end
       else
         for i,entry in ipairs(loop.plan.fields) do
-          bind_column(state,entry.final,loop_field(d,result,'f'..i),true)
+          bind_column(state,entry.final,loop_field(d,result,keys[i]),true)
         end
       end
       return state
     elseif n.kind=='UnionAll' and not n.alignment then
       local union=p:unique('df_union')
+      if clean and #n.inputs>1 then
+        local names,projection,bindings=aligned_scans(n)
+        if names then
+          local args={}
+          for i,field in ipairs(projection) do args[i]=expression(field) end
+          local project=call('spark.table(source_table).selectExpr',args)
+          add(union..' = None')
+          add('for source_table in (\n    '..table.concat(names,',\n    ')..',\n):')
+          add('    source_rows = '..project:gsub('\n','\n    '))
+          add('    '..union..' = source_rows if '..union..' is None else '..union..'.unionByName(source_rows)')
+          transform('union',union)
+          return {bindings=bindings}
+        end
+      end
       local state
       for i,child in ipairs(n.inputs) do
         state=relation(child,n.schema)
@@ -2076,6 +2276,11 @@ function M.dataframe(graph, ctx, tables)
       end
       transform('union',union)
       return state
+    elseif column_builder and (n.kind=='WindowState' or n.kind=='QueueState' or n.kind=='GroupFlag') then
+      local state=relation(n.input)
+      if not state then return end
+      flush(state)
+      return window_state(n,state)
     elseif n.kind~='Filter' and n.kind~='Compute' and
         (n.kind~='Project' or n.phase~='set_alignment') then
       return
@@ -2090,9 +2295,9 @@ function M.dataframe(graph, ctx, tables)
     elseif n.kind=='Compute' then
       for _,a in ipairs(n.assignments) do
         local e=a.expression
-        local batch=e.kind=='literal' or e.kind=='variable' or e.kind=='missing'
+        local batch=(e.kind=='literal' and not e.macro_parts) or e.kind=='variable' or e.kind=='missing'
         if state.pending and (not batch or state.pending_versions[e.version_id]) then flush(state) end
-        local runtime=runtime_expression(e,state,n)
+        local runtime=not (clean and batch) and runtime_expression(e,state,n)
         if runtime then
           local alias=p:alias(a.version_id,a.name)
           transform('derived',call(current..'.withColumn',{py_literal(alias),runtime}))
@@ -2139,13 +2344,14 @@ function M.dataframe(graph, ctx, tables)
     fields[i]=spark_output.field(d,expr,tables[1].columns[i])
   end
   select(fields)
+  if unsupported then return end
   if deployment then
     add(python.output_call(ctx.options.spark_profile,current,root.target.name))
   else
     add('df.write.format('..py_literal(ctx.options.spark_table_provider or 'parquet')..
     ').mode("error").saveAsTable('..py_literal(table_name(d,root.target.name))..')')
   end
-  return lines
+  return lines,current
 end
 
 --- @param ir table Validated lowering IRSubgraph/IRProgram or nodes.Program
@@ -2263,8 +2469,8 @@ function M.emit(ir,ctx)
     end
   end
   local stage,cte_total=nil,0
-  if not shared_hook and #groups>1 and d.create_staging_table_as and
-      ctx.options and ctx.options.spark_stage_run_id then
+  if not shared_hook and #groups>1 and (ctx.python_stage_name or
+      d.create_staging_table_as and ctx.options and ctx.options.spark_stage_run_id) then
     local staging=planner(ctx,ir,ds)
     stage=stage_merge(staging,ir,groups)
     cte_total=#staging.ctes
@@ -2357,14 +2563,15 @@ function M.emit(ir,ctx)
     end
     bundle.metadata.shared_materialization=true
   else
-    if stage then bundle.statements[#bundle.statements+1]=stage.create end
+    if stage and stage.create then bundle.statements[#bundle.statements+1]=stage.create end
     for _,group in ipairs(statement_sets) do
       for _,stmt in ipairs(group) do bundle.statements[#bundle.statements+1]=stmt end
     end
-    if stage then
+    if stage and stage.cleanup then
       bundle.statements[#bundle.statements+1]=stage.cleanup
       bundle.metadata.shared_materialization=true
     end
+    if stage and stage.query then bundle.metadata.python_stage=stage end
   end
   bundle.metadata.authoritative=true
   bundle.metadata.output_count=#groups

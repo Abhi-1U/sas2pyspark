@@ -467,6 +467,20 @@ emit_node = function(node, ctx)
     return nil, ad
   end
   if kind == 'Conditional' then
+    if ctx.options and ctx.options.spark_code_style=='clean' and ctx.dialect.name=='pyspark' and
+        canonical_kind(node.if_false)=='Conditional' then
+      local current,branches=node,{}
+      -- Literal branches of the same SAS type have a common Spark SQL type.
+      -- Keep evaluation in the same precedence order, including NULL guards.
+      while canonical_kind(current)=='Conditional' and canonical_kind(current.if_true)=='Literal' and
+          current.if_true.type and node.type and current.if_true.type.kind==node.type.kind do
+        branches[#branches+1]={when=current.test,then_expr=current.if_true}
+        current=current.if_false
+      end
+      if #branches>1 and canonical_kind(current)=='Literal' and current.type and current.type.kind==node.type.kind then
+        return emit_node({kind='case',branches=branches,else_expr=current,type=node.type},ctx)
+      end
+    end
     local pred, pd = emit_predicate_internal(node.test,ctx)
     local yes, yd = emit_node(node.if_true,ctx)
     local no, nd = emit_node(node.if_false,ctx)

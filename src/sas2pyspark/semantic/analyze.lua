@@ -2327,14 +2327,15 @@ local function spark_sql_statement(st,ctx,noprint)
         if spark_formats.functions[name] and not n.distinct then
           return spark_formats.resolve(n,name,n.args,function(arg) return expr(arg,allow_aggregate) end,ctx,reject)
         end
-        if ctx.options.dialect:lower()=='pyspark' and spark_runtime.specs[name] and not n.distinct then
+        local summary_call=aggregates[name] and #n.args==1
+        if ctx.options.dialect:lower()=='pyspark' and spark_runtime.specs[name] and not n.distinct and not summary_call then
           return runtime_scalar_function(n,name,n.args,function(arg) return expr(arg,allow_aggregate) end,true)
         end
         if (spark_scalar_functions[name] or character.functions[name] and name~='SAS_RESIZE') and not n.distinct then
           return spark_scalar_function(n,name,n.args,function(arg) return expr(arg,allow_aggregate) end)
         end
         -- A like-named SAS function takes over when a summary call has multiple arguments.
-        if row_functions.functions[name] and (not aggregates[name] or #n.args~=1) then
+        if row_functions.functions[name] and not summary_call then
           return row_functions.resolve(n,name,n.args,function(arg) return expr(arg,allow_aggregate) end,reject,true)
         end
         if aggregates[name] then
@@ -2546,7 +2547,7 @@ local function spark_sql_statement(st,ctx,noprint)
   local capture=st.into and st.into.runtime_binding
   if capture then ctx.runtime_bindings[capture]=cols[1].type end
   return {kind='proc',proc_kind='sql',plan=plan,span=st.span,output_target=target and path(target),
-    macro_capture=capture,noprint=noprint},target,cols
+    macro_capture=capture,macro_capture_name=st.into and st.into.name.key,noprint=noprint},target,cols
 end
 
 function M.analyze(ast,context)

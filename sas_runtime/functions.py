@@ -11,6 +11,7 @@ from .intervals import intck, intnx
 from ._scalar import PUBLIC as _PUBLIC, register_sql
 from . import calendar as _calendar, characters as _characters, numeric as _numeric, prx as _prx
 from .prx import prxparse
+from .dataframe import do_rows, finite, with_running_state
 
 
 _ALIASES = {"tzonoff": "tzoneoff", "tzonue2s": "tzoneu2s"}

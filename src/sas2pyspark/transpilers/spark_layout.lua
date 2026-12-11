@@ -60,6 +60,18 @@ local function multiline_cases(tokens)
 end
 
 local M={}
+function M.replace_relation(source,identifier,replacement)
+  local tokens,finish=lex:match(source)
+  local parts={}
+  for i,item in ipairs(tokens) do
+    local previous=tokens[i-1] and tokens[i-1][2]:upper()
+    local relation=previous=='FROM' or previous=='JOIN'
+    parts[i]=item[1]..(relation and item[2]==identifier and replacement or item[2])
+  end
+  parts[#parts+1]=source:sub(finish)
+  return table.concat(parts)
+end
+
 function M.can_indent(sql)
   local tokens,finish=lex:match(sql)
   if sql:sub(finish):find('%S') or sql:find('[%z\1-\8\11-\31]') then return false end

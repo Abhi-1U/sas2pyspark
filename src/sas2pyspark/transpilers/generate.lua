@@ -7,49 +7,173 @@ local python = require('sas2pyspark.transpilers.python')
 local spark_layout = require('sas2pyspark.transpilers.spark_layout')
 local datalines_csv = require('sas2pyspark.transpilers.datalines_csv')
 local macro_parameters=require('sas2pyspark.transpilers.macro_parameters')
+local dataframe_query=require('sas2pyspark.transpilers.dataframe_query')
 local M = {}
+
+local function hive_query(statement)
+  local target,query=statement:match('^CREATE%s+TABLE%s+(.-)%s+USING%s+PARQUET%s+AS%s+(.-);?%s*$')
+  return target and target:gsub('`',''),query
+end
+
+local function grouped_step(steps,first,last,profile)
+  local group=steps[first].group
+  local filters,targets={},{}
+  for i=first,last do
+    local item=steps[i].group
+    filters[#filters+1]='('..item.predicate..')'
+    targets[#targets+1]='    ('..python.literal(item.target)..', sql_parameters['..python.literal(item.parameter)..']),'
+  end
+  local query=spark_layout.format(group.before..'('..table.concat(filters,' OR ')..')'..group.after)
+  local col=python.literal('`'..group.key:gsub('`','``')..'`')
+  local lines={
+    steps[first].label,
+    '# Aggregate the requested groups once, then write each target in SAS order.',
+    'region_targets = (\n'..table.concat(targets,'\n')..'\n)',
+  }
+  if group.dataframe then
+    lines[#lines+1]='group_values = F.array(*(F.rtrim(F.coalesce(F.lit(value), F.lit(""))) for _, value in region_targets))'
+    for _,line in ipairs(group.dataframe.lines) do lines[#lines+1]=line end
+    lines[#lines+1]='grouped_rows = '..group.dataframe.frame..'.persist()'
+  else
+    lines[#lines+1]='grouped_rows = '..python.call('spark.sql',{
+      python.sql_string(query,true,true),'args=sql_parameters'})..'.persist()'
+  end
+  local writes={
+    'try:',
+    '    for target, group_value in region_targets:',
+    '        group_key = F.rtrim(F.coalesce(F.col('..col..'), F.lit("")))',
+    '        match = F.rtrim(F.coalesce(F.lit(group_value), F.lit("")))',
+    profile=='minio-delta' and '        sas.write(grouped_rows.filter(group_key.eqNullSafe(match)), target, mode="replace")'
+      or '        write_output(grouped_rows.filter(group_key.eqNullSafe(match)), target, layouts)',
+    'finally:',
+    '    grouped_rows.unpersist()',
+  }
+  for _,line in ipairs(writes) do lines[#lines+1]=line end
+  return lines
+end
+
+local function shared_step(alternative,bundle,profile,write_query)
+  local stage=alternative.metadata.python_stage
+  if not stage then return end
+  local outputs={}
+  for _,statement in ipairs(alternative.statements) do
+    local target,query=write_query(statement.sql)
+    if not target then return end
+    outputs[#outputs+1]={target=target,query=spark_layout.replace_relation(
+      query,stage.identifier,'IDENTIFIER(:sas_shared_view)')}
+  end
+  bundle.temporary_views=true
+  local have_parameters=next(bundle.macro_parameters.parameters)~=nil
+  local lines={
+    '# Compute the shared DATA-step input before splitting its outputs.',
+    'shared_input = '..python.call('spark.sql',{
+      python.sql_string(spark_layout.format(stage.query),true,true),have_parameters and 'args=sql_parameters' or nil,
+    })..'.persist()',
+    'shared_view = "__sas_input_" + uuid4().hex',
+    'stage_parameters = {'..(have_parameters and '**sql_parameters, ' or '')..'"sas_shared_view": shared_view}',
+    'try:',
+    '    shared_input.createOrReplaceTempView(shared_view)',
+  }
+  for _,output in ipairs(outputs) do
+    local frame='df_'..output.target:lower():gsub('[^%w_]','_')..'_result'
+    local query=python.sql_string(spark_layout.format(output.query),true,true)
+    local call=python.call('spark.sql',{query,'args=stage_parameters'})
+    lines[#lines+1]='    '..frame..' = '..call:gsub('\n','\n    ')
+    lines[#lines+1]='    '..python.output_call(profile,frame,output.target):gsub('\n','\n    ')
+  end
+  lines[#lines+1]='finally:'
+  lines[#lines+1]='    spark.catalog.dropTempView(shared_view)'
+  lines[#lines+1]='    shared_input.unpersist()'
+  return lines
+end
 
 local function emit_python(steps,bundle,clean,profile)
   local rendered={}
-  for i,step in ipairs(steps) do
-    local lines=step.native or {}
-    if not step.native then
-      for index=step.first,step.last do
-        local statement=bundle.statements[index]
-        local source=statement.parameter_sql or statement.sql
-        local target,query
-        if statement.write_target then
-          target=statement.write_target
-        elseif profile=='minio-hive' and step.root and step.root.kind~='RelationalQuery' then
-          target,query=source:match('^CREATE%s+TABLE%s+(.-)%s+USING%s+PARQUET%s+AS%s+(.-);?%s*$')
-          assert(target,'Expected generated Parquet table query')
-          source=query
-        end
-        local argument=python.sql_string(source,clean,true)
-        local args={argument}
-        if statement.parameter_sql then
-          args[2]='args=sql_parameters'
-        end
-        local call=python.call('spark.sql',args)
-        if not clean and #args==1 then call='spark.sql('..argument..')' end
-        local root=step.root
-        if target then
-          local name=statement.write_target or target:gsub("`","")
-          local frame='df_'..name:lower():gsub('[^%w_]','_')..'_result'
-          lines[#lines+1]=frame..' = '..call
-          call=python.output_call(profile,frame,name)
-        elseif root and root.macro_capture then
-          call='macro_values['..root.macro_capture..'] = numeric_sql('..call..'.first()[0])'
-        elseif root and root.kind=='RelationalQuery' and not root.noprint then
-          call=clean and python.call('queries.append',{call}) or 'queries.append('..call..')'
-        end
-        lines[#lines+1]=call
+  local function add_step(lines,step,ordinal)
+    if not clean or profile~='minio-delta' then rendered[#rendered+1]=lines;return end
+    local name='build_'..(step.target or 'step'):lower():gsub('[^%w_]','_')..'_'..ordinal
+    local definition={}
+    if step.label then definition[#definition+1]=step.label end
+    definition[#definition+1]='def '..name..'():'
+    for _,line in ipairs(lines) do
+      if line~=step.label then definition[#definition+1]='    '..line:gsub('\n','\n    ') end
+    end
+    if step.frame and step.target then
+      definition[#definition+1]='    return '..step.frame
+      definition[#definition+1]=python.output_call(profile,name..'()',step.target)
+    else
+      definition[#definition+1]=name..'()'
+    end
+    rendered[#rendered+1]=definition
+  end
+  local i=1
+  while i<=#steps do
+    local step=steps[i]
+    local last=i
+    if step.group then
+      local group=step.group
+      local targets={[group.target:lower()]=true}
+      for j=i+1,#steps do
+        local candidate=steps[j].group
+        if not candidate or candidate.before~=group.before or candidate.after~=group.after or
+            candidate.key~=group.key or targets[candidate.target:lower()] then break end
+        last=j
+        targets[candidate.target:lower()]=true
       end
     end
-    if clean and step.label then table.insert(lines,1,step.label) end
-    rendered[i]=lines
+    if last>i then
+      add_step(grouped_step(steps,i,last,profile),{label=step.label},i)
+      i=last+1
+    else
+      local lines=step.native or {}
+      if not step.native then
+        if clean and profile=='minio-delta' then lines[#lines+1]='# Spark SQL fallback for this SAS plan.' end
+        for index=step.first,step.last do
+          local statement=bundle.statements[index]
+          local source=statement.parameter_sql or statement.sql
+          local target,query
+          if statement.write_target then
+            target=statement.write_target
+          elseif profile=='minio-hive' and step.root and step.root.kind~='RelationalQuery' then
+            target,query=hive_query(source)
+            assert(target,'Expected generated Parquet table query')
+            source=query
+          end
+          local argument=python.sql_string(source,clean,true)
+          local args={argument}
+          if statement.parameter_sql then
+            args[2]='args=sql_parameters'
+          end
+          local call=python.call('spark.sql',args)
+          if not clean and #args==1 then call='spark.sql('..argument..')' end
+          local root=step.root
+          if target then
+            local name=target
+            local frame='df_'..name:lower():gsub('[^%w_]','_')..'_result'
+            lines[#lines+1]=frame..' = '..call
+            call=python.output_call(profile,frame,name)
+          elseif root and root.macro_capture then
+            if clean and root.macro_capture_name then
+              local capture='macro_'..root.macro_capture_name:gsub('[^%w_]','_')..'_'..root.macro_capture
+              lines[#lines+1]='# SELECT INTO :'..root.macro_capture_name
+              lines[#lines+1]=capture..' = '..call..'.first()[0]'
+              call='macro_values['..root.macro_capture..'] = numeric_sql('..capture..')'
+            else
+              call='macro_values['..root.macro_capture..'] = numeric_sql('..call..'.first()[0])'
+            end
+          elseif root and root.kind=='RelationalQuery' and not root.noprint then
+            call=clean and python.call('queries.append',{call}) or 'queries.append('..call..')'
+          end
+          lines[#lines+1]=call
+        end
+      end
+      if clean and step.label then table.insert(lines,1,step.label) end
+      add_step(lines,step,i)
+      i=i+1
+    end
   end
-  return python.emit(rendered,clean,bundle.requires_python,profile,bundle.macro_parameters,bundle.macro_helpers,bundle.runtime_functions,bundle.runtime_patterns)
+  return python.emit(rendered,clean,bundle.requires_python,profile,bundle.macro_parameters,bundle.macro_helpers,
+    bundle.runtime_functions,bundle.runtime_patterns,bundle.temporary_views)
 end
 
 function M.emit(ir, ctx)
@@ -141,6 +265,39 @@ function M.emit(ir, ctx)
     for _,d in ipairs(issues) do
       if d.severity=='error' or d.severity=='fatal' then return nil,diagnostics end
     end
+    local function write_query(statement)
+      if profile~='minio-delta' then return hive_query(statement) end
+      local record=delta_queries[statement:gsub(';%s*$','')]
+      if record then return delta_targets[record.target],record.query end
+    end
+    local group
+    if clean and python_steps and (profile=='minio-hive' or profile=='minio-delta') and #graph.roots==1 and
+        #result.statements==1 and type(result.statements[1])=='string' then
+      local eligible=sql.group_filter(root,emission_context)
+      if eligible then
+        local target,query=write_query(result.statements[1])
+        if target and query and target:lower():match('[^.]+$')~=eligible.input:match('[^.]+$') then
+          local predicate='\nWHERE '..eligible.predicate..'\nGROUP BY '
+          local from,to=query:find(predicate,1,true)
+          if from and not query:find(predicate,to+1,true) then
+            group={target=target,key=eligible.key,parameter=eligible.parameter,predicate=eligible.predicate,
+              before=query:sub(1,from)..'WHERE ',after='\nGROUP BY '..query:sub(to+1)}
+            if profile=='minio-delta' then
+              local plan={}
+              for key,value in pairs(root.input.plan) do plan[key]=value end
+              local col=plan.where.left.output_name
+              if col then
+                plan.where=nil
+                local filter='F.array_contains(group_values, F.rtrim(F.coalesce(F.col('..
+                  python.literal(ctx.dialect.quote_identifier(col))..'), F.lit(""))))'
+                local lines,frame=dataframe_query.emit(plan,emission_context,tables[1],{filter=filter})
+                if lines then group.dataframe={lines=lines,frame=frame} end
+              end
+            end
+          end
+        end
+      end
+    end
     local first=#bundle.statements+1
     local bound=false
     for _,stmt in ipairs(result.statements) do
@@ -172,17 +329,57 @@ function M.emit(ir, ctx)
       local line=graph.origin.span.start_line
       local label=line and ('# SAS line %d: %s'):format(line,
         graph.source_kind=='data_step' and 'DATA step' or 'PROC '..(operation or 'SQL'):upper())
-      local native=not bound and graph.source_kind=='data_step' and tables and data.dataframe(graph,ctx,tables)
-      if bundle.macro_parameters and is_sort and graph.origin.span.macro_call and tables then
+      if clean and tables and #tables>0 then
+        local names={}
+        for _,t in ipairs(tables) do names[#names+1]=table.concat(t.name_parts,'.') end
+        label=(label or '# SAS step')..' -> '..table.concat(names,', ')
+      end
+      local native,frame,target
+      local delta_builder=clean and profile=='minio-delta'
+      if graph.source_kind=='data_step' and tables and (not bound or delta_builder) then
+        native,frame=data.dataframe(graph,delta_builder and emission_context or ctx,tables)
+        if delta_builder and native then
+          native[#native]=nil
+          target=root.target.name
+        else frame=nil end
+      elseif delta_builder and root then
+        local query=root.kind=='RelationalQuery' and root or root.input
+        if query and query.kind=='RelationalQuery' then
+          native,frame=dataframe_query.emit(query.plan,emission_context,tables and tables[1])
+          if native then
+            if root.kind=='Emit' then
+              target=table.concat(tables[1].name_parts,'.')
+            elseif root.macro_capture then
+              local macro=root.macro_capture_name or 'value'
+              local name='macro_'..macro:gsub('[^%w_]','_')..'_'..root.macro_capture
+              native[#native+1]='# SELECT INTO :'..macro
+              native[#native+1]=name..' = '..frame..'.first()[0]'
+              native[#native+1]='macro_values['..root.macro_capture..'] = numeric_sql('..name..')'
+            elseif not root.noprint then
+              native[#native+1]='queries.append('..frame..')'
+            end
+          end
+        end
+      end
+      if clean and (profile=='minio-hive' or profile=='minio-delta') and graph.source_kind=='data_step' and #graph.roots>1 and
+          bundle.macro_parameters and not ctx.options.spark_stage_run_id then
+        local staged={}
+        for key,value in pairs(emission_context) do staged[key]=value end
+        staged.python_stage_name='__sas_clean_input_'..index
+        local alternative=data.emit(graph,staged)
+        if alternative then native=shared_step(alternative,bundle,profile,write_query) or native end
+      end
+      if bundle.macro_parameters and is_sort and (graph.origin.span.macro_call or delta_builder) and tables then
         local helper,name
-        native,helper,name=sort.macro_dataframe(root.input.plan,graph.origin.span.macro_call,tables[1],ctx)
+        native,helper,name=sort.macro_dataframe(root.input.plan,
+          graph.origin.span.macro_call or 'sort_'..index,tables[1],ctx)
         if helper then
           bundle.macro_helpers=bundle.macro_helpers or {}
           bundle.macro_helpers[name]=helper
         end
       end
       python_steps[index]={first=first,last=#bundle.statements,root=root,label=label,
-        native=native}
+        native=native,group=group,frame=frame,target=target}
     end
   end
   local used={}

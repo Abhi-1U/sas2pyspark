@@ -4,9 +4,13 @@ local arithmetic = require('sas2pyspark.dialects.float_arithmetic')
 local row_functions = require('sas2pyspark.dialects.spark_row_functions')
 local M = {}
 
-local function rounded_magnitude(quotient,unit,reciprocal,integer)
+local function rounded_steps(quotient)
   -- Follow the documented SAS approximation for near-halfway inputs.
-  local multiple='ROUND('..quotient..' + LEAST(1E-6D, '..quotient..' * 1E-12D), 0)'
+  return 'ROUND('..quotient..' + LEAST(1E-6D, '..quotient..' * 1E-12D), 0)'
+end
+
+local function rounded_magnitude(quotient,unit,reciprocal,integer,multiple)
+  multiple=multiple or rounded_steps(quotient)
   if not reciprocal then return multiple..' / '..integer end
   -- For reciprocal units such as 0.01, divide the integer multiple to
   -- reproduce the binary value of the corresponding decimal literal.
@@ -30,7 +34,7 @@ local function spark_round(args)
   return 'CASE WHEN '..unit..' > 0D THEN '..signed_round(value,quotient,result)..' END'
 end
 
-local function clean_spark_round(args,reciprocal_literal)
+local function clean_spark_round(args,reciprocal_literal,bind_steps)
   -- An array with one element introduces a local name without filtering
   -- missing inputs or moving the evaluation across a query boundary.
   local function local_value(name,value,body)
@@ -43,11 +47,23 @@ local function clean_spark_round(args,reciprocal_literal)
       local_value(quotient,scaled,
         signed_round('round_value',quotient,rounded_magnitude(quotient,nil,nil,reciprocal_literal))))
   end
-  local result=local_value('units_per_one','TRY_DIVIDE(1D, round_input.unit)',
-    local_value('whole_units','ROUND(units_per_one, 0)',
-      rounded_magnitude(quotient,'round_input.unit','units_per_one','whole_units')))
-  local body=local_value(quotient,'TRY_DIVIDE(ABS(round_input.value), round_input.unit)',
-    signed_round('round_input.value',quotient,result))
+  local body
+  if bind_steps then
+    -- Bind independent values together to keep the Spark lambda analysis shallow.
+    local scaled,reciprocal='round_scale.quotient','round_scale.reciprocal'
+    local magnitude=local_value('round_numbers',
+      "NAMED_STRUCT('whole_units', ROUND("..reciprocal..", 0), 'steps', "..rounded_steps(scaled)..')',
+      rounded_magnitude(scaled,'round_input.unit',reciprocal,'round_numbers.whole_units','round_numbers.steps'))
+    body=local_value('round_scale',
+      "NAMED_STRUCT('quotient', TRY_DIVIDE(ABS(round_input.value), round_input.unit), "..
+      "'reciprocal', TRY_DIVIDE(1D, round_input.unit))",signed_round('round_input.value',scaled,magnitude))
+  else
+    local magnitude=local_value('units_per_one','TRY_DIVIDE(1D, round_input.unit)',
+      local_value('whole_units','ROUND(units_per_one, 0)',
+        rounded_magnitude(quotient,'round_input.unit','units_per_one','whole_units')))
+    body=local_value(quotient,'TRY_DIVIDE(ABS(round_input.value), round_input.unit)',
+      signed_round('round_input.value',quotient,magnitude))
+  end
   body='CASE WHEN round_input.unit > 0D THEN '..body..' END'
   return local_value('round_input',
     "NAMED_STRUCT('value', CAST("..args[1].." AS DOUBLE), 'unit', CAST("..args[2]..' AS DOUBLE))',body)
@@ -188,9 +204,11 @@ function M.resolve(name,context)
         if inverse>=1 and inverse<=9007199254740991 and inverse%1==0 then
           scale=d:render_numeric_literal(inverse)
         end
-        return clean_spark_round(args,scale)
+        return clean_spark_round(args,scale,true)
       end
-      if unit and unit.function_id=='SAS_BOUND_VALUE' then return clean_spark_round(args) end
+      if unit and unit.function_id=='SAS_BOUND_VALUE' then
+        return clean_spark_round(args,nil,options and options.spark_code_style=='clean')
+      end
       return spark_round(args)
     end
     adapter.functions.INT=function(args)

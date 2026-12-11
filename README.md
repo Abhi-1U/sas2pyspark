@@ -290,6 +290,27 @@ columns and separates long CASE branches and lambda bodies. Generated Python
 labels steps with SAS source lines and uses multiline SQL blocks where
 indentation is safe. Use `--target spark` with the same style for standalone SQL.
 
+Clean PySpark deployment jobs include notebook cell markers for macro defaults,
+connection setup, the generated job and its command-line entry point. Run the
+setup and definition cells, then call `run(spark, ...)` with your active session.
+The command-line cell is optional in a notebook. Connection settings and
+runtime macro captures are defined in the generated file.
+
+Clean MinIO/Hive jobs can share a replay-safe multi-output DATA-step prefix
+through a cached temporary view. Consecutive, compatible macro-generated
+summaries over a single grouping key can share one aggregation across output
+tables. When the compiler cannot establish those conditions, it emits the
+individual queries. The [SHOP examples](examples/shop_clean/README.md) show
+the generated layout and benchmark coverage.
+
+Clean `minio-delta` jobs generate named builders for their SAS steps. Eligible
+plans use DataFrame operations and native `sas_runtime` Column helpers. This
+includes simple PROC SQL projections, joins and grouped summaries, ordered
+DATA-step state, and eligible numeric counted loops with one unconditional
+`OUTPUT` at the end of the body. The compiler uses the validated SQL emitter
+for other plan shapes. A multi-output MERGE can still share its input through
+a temporary view. See the [regenerated Delta SHOP jobs](examples/shop_delta/README.md).
+
 Spark uses `CREATE TABLE ... USING PARQUET AS SELECT` by default. Set
 `spark_table_provider = 'iceberg'` for output in an Iceberg-enabled catalog.
 Set `spark_output_policy = 'replace'` with Iceberg to emit

@@ -543,7 +543,7 @@ function M.lower_proc(proc,ctx)
       columns=copy(proc.input.columns),order=copy(proc.input.order)})
   end
   local oper=node(ctx,ir_kind,proc,{input=input,plan=copy(proc.plan),
-    procedure=subtype,macro_capture=proc.macro_capture,noprint=proc.noprint})
+    procedure=subtype,macro_capture=proc.macro_capture,macro_capture_name=proc.macro_capture_name,noprint=proc.noprint})
   local roots={}
   if proc.output_target then
     roots[1]=node(ctx,'Emit',proc,{input=oper,

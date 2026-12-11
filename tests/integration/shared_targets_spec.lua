@@ -381,6 +381,23 @@ FROM source ORDER BY customer ASC NULLS FIRST, region DESC NULLS LAST;
     end
   end)
 
+  it('resolves SQL summary COUNT separately from the SAS string function',function()
+    local result=compile([[proc sql;
+      select region, count(*) as orders, count(region) as named,
+             count(distinct id) as distinct_orders, sum(count(region, 'A')) as letters
+      from work.orders group by region;
+      quit;]],{spark_profile='minio-hive',schema_provider={['work.orders']={
+        {name='region',type='character',length=5},{name='id',type='numeric'},
+      }}})
+    assert.is_true(result.ok)
+    local sql=result.sql.statements[1].sql
+    assert.matches('COUNT(*)',sql,1,true)
+    assert.matches('COUNT(NULLIF(RTRIM(',sql,1,true)
+    assert.matches('COUNT(DISTINCT ',sql,1,true)
+    assert.matches('sasrt_count(',sql,1,true)
+    assert.same({'count'},result.sql.runtime_functions)
+  end)
+
   it('uses the emitted SQL and source order in PySpark SQL fallback',function()
     local source='data t; x=42; run;\nproc sql; select x from t; quit;'
     local result=compile(source)
@@ -391,6 +408,70 @@ FROM source ORDER BY customer ASC NULLS FIRST, region DESC NULLS LAST;
     assert.equals(2,query.source_span.start_line)
     local python=require('sas2pyspark.transpilers.python')
     assert.matches('queries.append(spark.sql('..python.literal(query.sql)..'))',result.sql.python,1,true)
+  end)
+
+  it('shares eligible macro-generated grouped outputs in clean Hive PySpark jobs',function()
+    local source=[[
+%macro summarize(region=, out=);
+  proc sql;
+    create table work.&out as select region, count(*) as orders
+    from work.sales where region="&region" group by region;
+  quit;
+%mend;
+%summarize(region=NORTH, out=north);
+%summarize(region=SOUTH, out=south);
+]]
+    local options={spark_profile='minio-hive',spark_code_style='clean',
+      schema_provider={['work.sales']={{name='region',type='character',length=5}}}}
+    local result=compile(source,options)
+    assert.is_true(result.ok)
+    assert.equals(2,#result.sql.statements)
+    local rendered=result.sql.python
+    assert.matches('# %% Spark and MinIO connection',rendered,1,true)
+    assert.matches('# %% SAS macro defaults',rendered,1,true)
+    assert.matches('for target, group_value in region_targets:',rendered,1,true)
+    assert.matches('grouped_rows.unpersist()',rendered,1,true)
+    local _,aggregations=rendered:gsub('GROUP BY', '')
+    assert.equals(1,aggregations)
+    options.spark_profile='minio-delta'
+    local delta=compile(source,options)
+    assert.is_true(delta.ok)
+    assert.matches('.groupBy(',delta.sql.python,1,true)
+    assert.matches('sas.write(grouped_rows.filter(',delta.sql.python,1,true)
+    assert.not_matches('spark.sql(',delta.sql.python,1,true)
+    options.spark_profile='minio-hive'
+    options.spark_code_style='raw'
+    assert.not_matches('grouped_rows',compile(source,options).sql.python,1,true)
+  end)
+
+  it('lowers carried numeric DO loops to native Column builders in clean Delta jobs',function()
+    local result=compile([[
+%let rate = 0.01;
+data work.schedule;
+  balance=100;
+  do payment=1 to 3;
+    amount=round(balance/2,&rate);
+    balance=round(balance-amount,&rate);
+    output;
+  end;
+run;
+]],{spark_profile='minio-delta'})
+    assert.is_true(result.ok)
+    local rendered=result.sql.python
+    assert.matches('def build_work_schedule_1():',rendered,1,true)
+    assert.matches('def advance_',rendered,1,true)
+    assert.matches('SAS.do_rows(',rendered,1,true)
+    assert.matches('SAS.round(',rendered,1,true)
+    assert.matches('F.lit(sql_parameters["sas_rate"])',rendered,1,true)
+    assert.not_matches('spark.sql(',rendered,1,true)
+  end)
+
+  it('retains a named SQL fallback for character PROC SQL COALESCE',function()
+    local result=compile("proc sql; select coalesce(' ', 'A') as letter; quit;",{spark_profile='minio-delta'})
+    assert.is_true(result.ok)
+    assert.matches('def build_step_1():',result.sql.python,1,true)
+    assert.matches('# Spark SQL fallback for this SAS plan.',result.sql.python,1,true)
+    assert.not_matches('SAS.coalesce(',result.sql.python,1,true)
   end)
 
   it('reports array configurations that cannot preserve SAS state or bounds',function()

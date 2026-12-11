@@ -374,12 +374,12 @@ end
 -- A complete macro invocation that lowers to a simple ascending PROC SORT can
 -- share one Python function across input tables with different SAS descriptors.
 function M.macro_dataframe(plan,macro,schema,ctx)
-  if plan.nodupkey or plan.record_columns or plan.preserve_sequence then return end
+  if plan.record_columns or plan.preserve_sequence then return end
   local py=require('sas2pyspark.transpilers.python')
   local keys,columns={},{}
   for i,key in ipairs(plan.by) do
     local missing=key.missing or {}
-    if key.expr or key.character_length or normalized_direction(key)~='ASC' or
+    if key.expr or key.character_length or key.partition_expr or normalized_direction(key)~='ASC' or
         missing.rank_expr or missing.special_values or missing.policy=='last' then return end
     keys[i]=py.literal(column_sql(key.column,ctx))
   end
@@ -389,8 +389,30 @@ function M.macro_dataframe(plan,macro,schema,ctx)
     columns[i]=py.literal(physical)..': '..py.literal(schema.columns[i].spark_type)
   end
   local name='macro_'..macro
-  local helper='def '..name..[=[(frame: DataFrame, by: List[str], columns: Dict[str, str]) -> DataFrame:
+  local sequence={}
+  if plan.nodupkey then
+    if ctx.options.spark_profile~='minio-delta' or ctx.options.spark_code_style~='clean' or
+        not plan.nodupkey_partition_validated or not plan.dedup_first_in_input_order then return end
+    local stable=plan.stable_sequence
+    if not stable or not stable.unique or not stable.nonnull or not stable.represents_input_order then return end
+    for i,key in ipairs(stable.order_by or {{column=stable.column,direction='ASC'}}) do
+      if not key.column or key.expr or key.character_length or normalized_direction(key)~='ASC' then return end
+      sequence[i]=py.literal(column_sql(key.column,ctx))
+    end
+    if #sequence==0 then return end
+    name=name..'_first'
+  end
+  local preamble='def '..name..[=[(frame: DataFrame, by: List[str], columns: Dict[str, str]) -> DataFrame:
     """Sort by ascending SAS keys and project the declared output types."""
+]=]
+  if plan.nodupkey then
+    preamble='def '..name..[=[(frame: DataFrame, by: List[str], columns: Dict[str, str], sequence: List[str], rank: str) -> DataFrame:
+    """Keep the first SAS observation in each validated BY group."""
+    window = Window.partitionBy(*(F.col(key) for key in by)).orderBy(*(F.col(key).asc() for key in sequence))
+    frame = frame.withColumn(rank, F.row_number().over(window)).filter(F.col(rank) == 1).drop(rank)
+]=]
+  end
+  local helper=preamble..[=[
     ordered = frame.orderBy(*(F.col(key).asc_nulls_first() for key in by))
     return ordered.select(*(
         F.col("`" + col.replace("`", "``") + "`").cast(dtype).alias(col)
@@ -400,9 +422,14 @@ function M.macro_dataframe(plan,macro,schema,ctx)
 
 ]=]
   local frame='df_'..name_of(plan.target.name):lower():gsub('[^%w_]','_')
-  return {frame..' = '..py.call(name,{
+  local args={
     'spark.table('..py.literal(quote_name(plan.source.name,ctx.dialect))..')',
-    'by=['..table.concat(keys,', ')..']','columns={'..table.concat(columns,', ')..'}'}),
+    'by=['..table.concat(keys,', ')..']','columns={'..table.concat(columns,', ')..'}'}
+  if plan.nodupkey then
+    args[#args+1]='sequence=['..table.concat(sequence,', ')..']'
+    args[#args+1]='rank='..py.literal(plan.window_column)
+  end
+  return {frame..' = '..py.call(name,args),
     py.output_call(ctx.options.spark_profile,frame,name_of(plan.target.name))},helper,name
 end
 

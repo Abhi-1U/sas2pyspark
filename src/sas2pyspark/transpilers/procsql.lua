@@ -6,6 +6,7 @@
 -- See PROC_SQL_CONTRACT.md for the normalized plan, proof flags, and adapters.
 ---@module sas2pyspark.transpilers.proc_sql
 local E = require('sas2pyspark.transpilers.expressions')
+local macro_parameters = require('sas2pyspark.transpilers.macro_parameters')
 local Q = {}
 
 local blocked_kinds = {
@@ -96,7 +97,7 @@ local function scalar(node,s,ctx,predicate)
     return add(s,'SQL-003','Expected typed SQL-neutral expression node',node)
   end
   if s.ctx.macro_parameters then
-    node=require('sas2pyspark.transpilers.macro_parameters').expression(node,s.ctx)
+    node=macro_parameters.expression(node,s.ctx)
   end
   local sql, ds
   local ok, a, b=pcall(predicate and E.emit_predicate or E.emit,node,ctx or s.ctx)
@@ -588,6 +589,35 @@ function Q.emit_select(select_ir,ctx)
 end
 function Q.emit_query_expr(query_ir,ctx)
   return run(ctx,function(s) return emit_query(query_ir,s) end)
+end
+
+-- A predicate on the sole grouping key can be applied to the input and again
+-- to the grouped rows. Require the key to be exposed without a transformation.
+function Q.group_filter(root,ctx)
+  local q=root.input and root.input.plan
+  if root.kind~='Emit' or not q or q.kind~='select' or not q.from or not q.from.name or
+      q.from.alias or #(q.joins or {})~=0 or #(q.group_by or {})~=1 or q.having or
+      q.distinct or q.limit or #(q.order_by or {})~=0 then return end
+  local key,where=q.group_by[1],q.where
+  if key.kind~='identifier' or not key.column_id or key.type.kind~='character' or not where or
+      where.kind~='binary' or where.operator~='=' or where.character_mode~='padded' or
+      where.left.kind~='identifier' or where.left.column_id~=key.column_id or
+      where.right.kind~='literal' or where.right.type.kind~='character' or not where.right.macro_parts then return end
+  for _,expr in ipairs(search_kind(q.columns,{call=true,Call=true})) do
+    if not (expr.semantics and expr.semantics.replay_safe) then return end
+  end
+  local name
+  for _,field in ipairs(q.columns) do
+    if field.expr.kind=='identifier' and field.expr.column_id==key.column_id then
+      name=field.alias or field.expr.output_name
+      break
+    end
+  end
+  if not name then return end
+  local predicate=run(ctx,function(s) return scalar(where,s,s.ctx,true) end)
+  if not predicate then return end
+  return {predicate=predicate, key=name, parameter=macro_parameters.expression(where.right,ctx).parameter,
+    input=table.concat(q.from.name.parts,'.'):lower()}
 end
 function Q.emit(proc_sql_ir,ctx)
   return run(ctx,function(s)

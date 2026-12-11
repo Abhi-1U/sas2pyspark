@@ -42,6 +42,17 @@ def verify_functions(spark):
         12949.0, 23832.0, 0.0, 1898598605.0,
     ), actual
 
+    def advance(state, item):
+        return {"index": item, "balance": state["balance"] - item}
+
+    initial = {"index": F.lit(0.0), "balance": F.lit(10.0)}
+    rows = spark.range(1).select(
+        S.do_rows(3, 1, -2, initial, advance, "index").alias("descending"),
+        S.do_rows(3, 1, 1, initial, advance, "index").alias("empty"),
+    ).first()
+    assert [tuple(row) for row in rows.descending] == [(3.0, 7.0), (1.0, 6.0)]
+    assert rows.empty == []
+
 
 def compile_job(work):
     source = work / "program.sas"
