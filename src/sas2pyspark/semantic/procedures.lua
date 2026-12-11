@@ -1,0 +1,256 @@
+--- Resolve Spark procedure plans and output descriptors from the SAS parser AST.
+local symbols=require('sas2pyspark.semantic.symbols')
+local M={}
+local numeric={kind='numeric'}
+
+local function options(list,allowed,reject)
+  local values={}
+  for _,option in ipairs(list or {}) do
+    local key=option.name.key
+    if option.kind~='ProcOption' or not allowed[key] or values[key] then
+      reject(option,'SEM-PROC-OPTION','Unsupported or repeated option '..key)
+    end
+    values[key]=option
+  end
+  return values
+end
+
+local function statements(ast,allowed,reject)
+  local result={}
+  for _,statement in ipairs(ast.statements) do
+    local key=statement.name and statement.name.key
+    if not key or statement.kind~='ProcStatement' or not allowed[key] or result[key] then
+      reject(statement,'SEM-PROC-STATEMENT','Unsupported or repeated '..tostring(key)..' statement')
+    end
+    result[key]=statement
+  end
+  return result
+end
+
+local function column(scope,id,node,reject)
+  local resolved=symbols.identifier(id.raw)
+  local col=scope[resolved.key]
+  if not col then reject(node,'SEM-PROC-COLUMN','Unknown input column '..id.raw) end
+  return col
+end
+
+local function column_list(st,scope,reject,key_field)
+  local result,seen={},{}
+  if not st then return result end
+  if not key_field and not st.explicit_names then
+    reject(st,'SEM-PROC-COLUMN','Use explicit column names in the variable list')
+  end
+  for _,item in ipairs(st.items) do
+    local id=item[key_field or 'identifier']
+    if not id then reject(st,'SEM-PROC-COLUMN','Unsupported variable list item') end
+    local col=column(scope,id,st,reject)
+    if seen[col.name:lower()] then reject(st,'SEM-PROC-COLUMN','Repeated variable '..col.name) end
+    seen[col.name:lower()]=true
+    result[#result+1]=col
+  end
+  if #result==0 then reject(st,'SEM-PROC-COLUMN','Expected a variable list') end
+  return result
+end
+
+local function plain_groups(keys,st,reject)
+  for _,key in ipairs(keys) do
+    if key.attributes and key.attributes.format then
+      reject(st,'SEM-PROC-FORMATTED','Formatted class, frequency, or ID grouping requires explicit formatted-value semantics')
+    end
+  end
+end
+
+local statistics={N='COUNT',NMISS='NMISS',SUM='SUM',MEAN='AVG',MIN='MIN',MAX='MAX',
+  STD='STDDEV_SAMP',VAR='VAR_SAMP',MEDIAN='MEDIAN'}
+
+local function means(ast,source,scope,header,ctx,api)
+  local reject=api.reject
+  local body=statements(ast,{CLASS=true,VAR=true,BY=true,OUTPUT=true},reject)
+  if not body.OUTPUT or not body.VAR then reject(ast,'SEM-MEANS','Expected VAR and OUTPUT OUT= with explicit statistics') end
+  local analysis=column_list(body.VAR,scope,reject)
+  for _,col in ipairs(analysis) do
+    if col.type.kind~='numeric' then reject(body.VAR,'SEM-MEANS','VAR requires numeric analysis variables') end
+  end
+  local class=column_list(body.CLASS,scope,reject)
+  local by=api.by(source,body.BY,scope,ctx)
+  plain_groups(class,body.CLASS,reject)
+  local limit=31
+  if #class>limit then reject(body.CLASS,'SEM-MEANS','At most '..limit..' CLASS columns are supported for this grouping') end
+  local output=options(body.OUTPUT.options,setmetatable({OUT=true,AUTONAME=true},{__index=statistics}),reject)
+  local target=api.target(output.OUT,ast,ctx)
+  local columns={}
+  for _,group in ipairs{by,class} do for _,col in ipairs(group) do columns[#columns+1]=col end end
+  columns[#columns+1]={name='_TYPE_',type=numeric}
+  columns[#columns+1]={name='_FREQ_',type=numeric}
+  local stats={}
+  for _,option in ipairs(body.OUTPUT.options) do
+    local key=option.name.key
+    if statistics[key] then
+      local aliases=option.value_tokens
+      if #aliases~=#analysis or not option.explicit_names then
+        reject(option,'SEM-MEANS','Supply one '..key..' output name per VAR column')
+      end
+      for i,col in ipairs(analysis) do
+        local name=api.spelling(aliases[i].identifier,ctx.options)
+        columns[#columns+1]={name=name,type=numeric,attributes={
+          format=key~='N' and key~='NMISS' and col.attributes and col.attributes.format or nil}}
+        stats[#stats+1]={column=col,stat=statistics[key],name=name}
+      end
+    end
+  end
+  if output.AUTONAME then reject(body.OUTPUT,'SEM-MEANS','Use explicit statistic aliases in place of AUTONAME') end
+  local defaults=#stats==0
+  if defaults then
+    columns[#columns+1]={name='_STAT_',type={kind='character',length=8}}
+    for _,col in ipairs(analysis) do columns[#columns+1]=col end
+  end
+  -- PROC MEANS reports may request other statistics than its OUTPUT dataset.
+  return {kind='means',source=source,target=target,by=by,class=class,
+    include_missing=header.MISSING~=nil,nway=header.NWAY~=nil,stats=stats,
+    default_variables=defaults and analysis or nil},columns
+end
+
+local function freq(ast,source,scope,header,ctx,api)
+  local reject=api.reject
+  local body=statements(ast,{TABLES=true,TABLE=true},reject)
+  local statement=body.TABLES or body.TABLE
+  if not statement or body.TABLES and body.TABLE or #statement.requests~=1 then
+    reject(ast,'SEM-FREQ','Expected one TABLES request with one or two dimensions')
+  end
+  local request=statement.requests[1]
+  local dims={}
+  if #request.variables<1 or #request.variables>2 or request.cross_tab~=(#request.variables==2) or
+      not request.explicit_names then reject(statement,'SEM-FREQ','Unsupported TABLES request') end
+  for _,id in ipairs(request.variables) do dims[#dims+1]=column(scope,id,statement,reject) end
+  plain_groups(dims,statement,reject)
+  local opts=options(statement.options,{OUT=true,MISSING=true,OUTPCT=true,NOPERCENT=true,NOCUM=true,NOROW=true,NOCOL=true},reject)
+  if header.ORDER and header.ORDER.value:upper()~='INTERNAL' then
+    reject(header.ORDER,'SEM-FREQ','Only ORDER=INTERNAL is supported')
+  end
+  local target=api.target(opts.OUT,ast,ctx)
+  local columns={table.unpack(dims)}
+  for _,name in ipairs({'COUNT','PERCENT'}) do columns[#columns+1]={name=name,type=numeric} end
+  if opts.OUTPCT then
+    if #dims~=2 then reject(opts.OUTPCT,'SEM-FREQ','OUTPCT requires a two-way table') end
+    for _,name in ipairs({'PCT_TABL','PCT_ROW','PCT_COL'}) do columns[#columns+1]={name=name,type=numeric} end
+  end
+  return {kind='freq',source=source,target=target,dims=dims,
+    include_missing=header.MISSING~=nil or opts.MISSING~=nil,outpct=opts.OUTPCT~=nil},columns
+end
+
+local function append(ast,source,scope,header,ctx,api)
+  local reject=api.reject
+  if #ast.statements~=0 then reject(ast,'SEM-APPEND','PROC APPEND accepts BASE= and DATA=') end
+  local target=api.target(header.BASE,ast,ctx)
+  if symbols.dataset_key(target)==symbols.dataset_key(source) then reject(ast,'SEM-APPEND','BASE= and DATA= must differ') end
+  local columns=api.columns(target,ast,ctx)
+  local fields,base={},{}
+  for i,col in ipairs(columns) do
+    local key=col.name:lower()
+    local input=scope[key]
+    local function width(c) return c.attributes and c.attributes.length or c.type.length or 8 end
+    if input and (col.type.kind~=input.type.kind or
+        col.type.kind=='character' and width(col)~=width(input)) then
+      reject(ast,'SEM-APPEND-SCHEMA','Append requires matching type and character length for '..col.name)
+    end
+    fields[i]={input=input,target=col}
+    base[key]=true
+  end
+  for key in pairs(scope) do
+    if not base[key] then reject(ast,'SEM-APPEND-SCHEMA','DATA= column is absent from BASE= '..key) end
+  end
+  return {kind='append',source=source,target=target,fields=fields},columns
+end
+
+local function transpose(ast,source,scope,header,ctx,api)
+  local reject=api.reject
+  local body=statements(ast,{BY=true,ID=true,VAR=true},reject)
+  local ids=column_list(body.ID,scope,reject)
+  local vars=column_list(body.VAR,scope,reject)
+  if #ids~=1 or #vars==0 then reject(ast,'SEM-TRANSPOSE','Expected exactly one ID and an explicit VAR list') end
+  local id=ids[1]
+  plain_groups(ids,body.ID,reject)
+  local by=api.by(source,body.BY,scope,ctx)
+  local metadata=ctx.options.transpose_domains or {}
+  local by_dataset=metadata[symbols.dataset_key(source)] or metadata[source:lower()]
+  local domain=type(by_dataset)=='table' and by_dataset[id.name:lower()]
+  if type(domain)~='table' or #domain==0 then
+    reject(body.ID,'SEM-TRANSPOSE-DOMAIN','Supply an ordered ID domain and output names for '..source..'.'..id.name)
+  end
+  local target=api.target(header.OUT,ast,ctx)
+  local name=header.NAME and api.spelling({raw=header.NAME.value},ctx.options) or '_NAME_'
+  local columns={table.unpack(by)}
+  columns[#columns+1]={name=name,type={kind='character',length=32}}
+  local typ=vars[1].type
+  local var_names,by_names,source_parts={},{},{}
+  for part in source:gmatch('[^.]+') do source_parts[#source_parts+1]=part end
+  for i,col in ipairs(by) do by_names[i]={name=col.source_name or col.name,output_name=col.name,type=col.type} end
+  for i,col in ipairs(vars) do
+    if col.type.kind~=typ.kind or col.type.kind=='character' and col.type.length~=typ.length then
+      reject(body.VAR,'SEM-TRANSPOSE','VAR columns must have the same SAS type and character length')
+    end
+    var_names[i]={name=col.source_name or col.name,output_name=col.name}
+  end
+  local entries,values={},{}
+  for index in pairs(domain) do
+    if type(index)~='number' or index<1 or index>#domain or index%1~=0 then
+      reject(body.ID,'SEM-TRANSPOSE-DOMAIN','Transpose ID domain must be an ordered list')
+    end
+  end
+  for i,item in ipairs(domain) do
+    local value=type(item)=='table' and item.value
+    local valid=id.type.kind=='numeric' and type(value)=='number' and value==value and math.abs(value)<math.huge or
+      id.type.kind=='character' and type(value)=='string' and value:find('%S') and not value:find('%z')
+    if not valid or type(item.column_name)~='string' or item.column_name=='' or item.column_name:find('%z') then
+      reject(body.ID,'SEM-TRANSPOSE-DOMAIN','Invalid transpose ID or output column name')
+    end
+    if type(value)=='string' then value=value:gsub(' +$','') end
+    if values[value] then reject(body.ID,'SEM-TRANSPOSE-DOMAIN','Duplicate transpose ID value') end
+    values[value]=true
+    entries[i]={value=value,column_name=item.column_name}
+    columns[#columns+1]={name=item.column_name,type=typ}
+  end
+  if #entries~=#domain then reject(body.ID,'SEM-TRANSPOSE-DOMAIN','Transpose ID list is sparse') end
+  local seq=header.LET and api.sequence(source,scope,ast,ctx)
+  return {kind='transpose',source=source,target=target,spec={kind='proc_transpose',
+    source={parts=source_parts},by=by_names,id={name=id.source_name or id.name,type=id.type},
+    vars=var_names,id_domain=entries,id_domain_complete=true,output={name_column=name},
+    duplicate_resolution=seq and 'last' or 'unique',let_validated=seq~=nil,
+    order=seq and {parts=seq,unique=true},
+    check_unique=not seq,check_domain=true,
+    missing_id_policy='excluded',missing_id_excluded_proven=true,
+    id_equality='sql_exact',var_types_compatible=true,output_name_column_validated=true,
+    result_type=typ,span=ast.span}},columns
+end
+
+function M.build(ast,ctx,api)
+  local kind=ast.procedure
+  local allowed={
+    MEANS=setmetatable({DATA=true,NOPRINT=true,NWAY=true,MISSING=true},{__index=statistics}),
+    SUMMARY=setmetatable({DATA=true,NOPRINT=true,NWAY=true,MISSING=true},{__index=statistics}),
+    FREQ={DATA=true,NOPRINT=true,ORDER=true,MISSING=true},
+    TRANSPOSE={DATA=true,OUT=true,NAME=true,LET=true},
+    APPEND={DATA=true,BASE=true},
+  }
+  local opts=options(ast.options,allowed[kind],api.reject)
+  local source=api.target(opts.DATA,ast,ctx)
+  local input=api.columns(source,ast,ctx)
+  local scope={}
+  for _,col in ipairs(input) do scope[col.name:lower()]=col end
+  local method=({MEANS=means,SUMMARY=means,FREQ=freq,APPEND=append,TRANSPOSE=transpose})[kind]
+  local plan,columns=method(ast,source,scope,opts,ctx,api)
+  if kind~='APPEND' and symbols.dataset_key(plan.target)==symbols.dataset_key(source) then
+    api.reject(ast,'SEM-OVERWRITE','Procedure output cannot overwrite its input')
+  end
+  local seen={}
+  for _,col in ipairs(columns) do
+    if col.name=='' or col.name:find('%z') or seen[col.name:lower()] then
+      api.reject(ast,'SEM-PROC-COLUMN','Invalid or duplicate output column '..col.name)
+    end
+    seen[col.name:lower()]=true
+  end
+  return {kind='proc',proc_kind='procedure',span=ast.span,plan=plan,output_target=plan.target,
+    updates_output=kind=='APPEND'},plan.target,columns
+end
+
+return M

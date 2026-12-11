@@ -1,0 +1,2380 @@
+--- DATA-step IR graph -> dialect SQL statement bundle.
+---
+--- Accepts lowering.lua's IRSubgraph / IRProgram (Emit roots), including the
+--- optimizer's equivalent graph, and nodes.lua's Program (Output roots).
+--- SSA version IDs, NOT SAS variable spellings, identify intermediate values.
+--- All SAS expression semantics are delegated to expressions.emit(expr, ctx).
+---
+--- Required adapter API:
+---   dialect.quote_identifier(name) -> quoted_identifier
+---   dialect.type_name(semantic_type) -> sql_type
+---   dialect.create_table_as(quoted_target, query, columns, ctx) -> sql
+---     OR .select_into(...) OR .create_table(...) + .insert_select(...)
+--- Optional adapter API:
+---   .quote_table(name), .render_cast(sql, type), .render_null(type, code, node),
+---   .stateful_items(node, {order, bindings, resolve_version, emit_expr,
+---                          dialect, columns, plan}) -> { {version_id,sql,type}, ... }
+--- When a stateful plan has no real order metadata, throw an INTERNAL invariant
+--- error. When the dialect cannot safely implement a stateful operator, diagnose.
+---@module sas2pyspark.transpilers.datastep
+local M = {}
+local python = require('sas2pyspark.transpilers.python')
+local py_literal = python.literal
+local spark_layout = require('sas2pyspark.transpilers.spark_layout')
+local spark_output = require('sas2pyspark.dialects.spark_output')
+local datalines_csv = require('sas2pyspark.transpilers.datalines_csv')
+
+local function diagnostic(code, message, span, severity)
+  return {code=code, severity=severity or 'error', message=message,
+    span=span, notes={}, hints={}}
+end
+local function span(n)
+  return type(n)=='table' and ((n.origin and n.origin.span) or n.span) or nil
+end
+local function name(n)
+  if type(n)=='table' then return n.raw or n.name or n.key end
+  return n
+end
+local function lower(s) return string.lower(tostring(s)) end
+local function version(v) if v~=nil then return tostring(v) end end
+local function quote(d,n)
+  n=name(n)
+  assert(type(n)=='string' and n~='', 'invalid SQL identifier in validated IR')
+  return d.quote_identifier(n)
+end
+local function table_name(d,n)
+  if d.quote_table then return d.quote_table(n) end
+  if type(n)=='table' and n.parts then n=n.parts end
+  if type(n)=='table' then
+    local parts={}; for _,part in ipairs(n) do parts[#parts+1]=quote(d,part) end
+    assert(#parts>0,'empty dataset identifier');return table.concat(parts,'.')
+  end
+  assert(type(n)=='string' and n~='', 'dataset name required')
+  -- An unqualified SAS name literal must be resolved to a structured
+  -- Identifier by the semantic phase if it contains a literal dot.
+  local parts={}; for part in n:gmatch('[^.]+') do parts[#parts+1]=quote(d,part) end
+  return table.concat(parts,'.')
+end
+local function errors(ds)
+  for _,d in ipairs(ds) do
+    if d.severity=='error' or d.severity=='fatal' then return true end
+  end
+  return false
+end
+local function shallow(v)
+  local out={};for k,x in pairs(v) do out[k]=x end;return out
+end
+local function copy_columns(cols)
+  local out={};for i,c in ipairs(cols or {}) do out[i]=shallow(c) end;return out
+end
+local function input(n) return n.input or (n.inputs and n.inputs[1]) end
+local function is_helper(c, internals, debug)
+  if debug then return false end
+  -- The updated lowering registers compiler helpers by identity/annotation,
+  -- not by a magic prefix. A user variable named __sas_ir_* is legitimate.
+  local a=c.attributes or {}
+  if c.helper==true or c.is_helper==true or c.compiler_generated==true or
+     c.internal==true or c.is_internal==true or c.internal_column==true or
+     c.generated_by=='compiler' or c.temporary==true or c.automatic==true or
+     a.helper==true or a.is_helper==true or a.compiler_generated==true or
+     a.internal==true then return true end
+  local entry=type(c.name)=='string' and internals[lower(c.name)]
+  if entry then
+    -- Version-specific registration never hides another SSA identity.
+    return entry==true or (c.version_id~=nil and
+      entry[version(c.version_id)]==true)
+  end
+  return false
+end
+local function reserve_names(ir, used)
+  local seen={}
+  local function add(v)
+    if type(name(v))=='string' then used[lower(name(v))]=true end
+  end
+  local function visit(n)
+    if type(n)~='table' or seen[n] then return end
+    seen[n]=true
+    for _,c in ipairs(n.columns or n.schema or {}) do
+      add(c.name);add(c.source_name)
+    end
+    for _,a in ipairs(n.assignments or {}) do add(a.name) end
+    if type(n.target)=='table' then add(n.target.name) end
+    if n.dataset then add(n.dataset) end
+    if n.source then add(n.source.name or n.source.dataset) end
+    visit(n.input); visit(n.then_input);visit(n.else_input)
+    for _,x in ipairs(n.inputs or {}) do visit(x) end
+  end
+  if ir.kind=='IRProgram' then
+    for _,g in ipairs(ir.subgraphs or {}) do
+      for _,r in ipairs(g.roots or {}) do visit(r) end
+    end
+  elseif ir.kind=='IRSubgraph' then
+    for _,r in ipairs(ir.roots or {}) do visit(r) end
+  elseif ir.kind=='Program' then
+    for _,r in ipairs(ir.outputs or {}) do visit(r) end
+  end
+end
+
+local function planner(ctx, ir, ds)
+  local p={dialect=ctx.dialect, expressions=ctx.expressions,
+    ctx=ctx, diagnostics=ds, reserved={}, serial=0,
+    readable=ctx.dialect.name=='pyspark' and ctx.options and ctx.options.spark_code_style=='clean',
+    version_alias={}, ctes={}, memo={}, active={}, internals={},live={},expansions={},assignments={}}
+  -- IRSubgraph.internal_columns is step-local; IRProgram-wide helper names
+  -- must not suppress an unrelated step's user column.
+  for _,h in ipairs(ir.internal_columns or {}) do
+    local n=type(h)=='table' and h.name or h
+    if type(n)=='string' then
+      local key=lower(n)
+      if type(h)=='table' and h.version_id then
+        if p.internals[key]~=true then
+          p.internals[key]=p.internals[key] or {}
+          p.internals[key][version(h.version_id)]=true
+        end
+      else p.internals[key]=true end
+    end
+  end
+  reserve_names(ir,p.reserved)
+  function p:unique(prefix)
+    repeat
+      self.serial=self.serial+1
+      local s='__sas_'..prefix..'_'..self.serial
+      if not self.reserved[lower(s)] then
+        self.reserved[lower(s)]=true
+        return s
+      end
+    until false
+  end
+  local function label(name,fallback)
+    local text=name and name:lower():gsub('[^%w_]+','_'):sub(1,36)
+    return text and text:find('%w') and text or fallback
+  end
+  function p:alias(v,name)
+    v=assert(version(v),'validated IR missing variable version')
+    if not self.version_alias[v] then
+      self.version_alias[v]=self:unique(self.readable and label(name,'value') or 'v')
+    end
+    return self.version_alias[v]
+  end
+  function p:err(code,msg,n)
+    self.diagnostics[#self.diagnostics+1]=diagnostic(code,msg,span(n))
+    return nil
+  end
+  -- Convert lowering.lua's typed SSA expression representation into the
+  -- public expressions.lua representation. This is a shape bridge, not an
+  -- SQL expression renderer: all operators, literals, predicates and SAS
+  -- missing-value semantics remain with expressions.emit/emit_predicate.
+  function p:normalize(e,st,n)
+    if type(e)~='table' then
+      return self:err('SQL-EXPR-IR','Expected structured expression',n)
+    end
+    local kind=e.kind
+    local out={span=span(e) or span(n),semantics=shallow(e.semantics or {})}
+    -- lowering(5).lua deliberately preserves validated semantic attributes.
+    -- Do not discard them at this boundary: arithmetic missing handling,
+    -- character padding, comparison mode and function-kind are authoritative.
+    local semantic_keys={
+      'comparison_semantics','comparison_mode','operand_type','comparison_type',
+      'character_mode','character_length','missing_arithmetic','function_kind',
+      'predicate_type','missing_policy','null_represents_ordinary_missing',
+      'to_type','literal_kind','value_type','type','pure','total','deterministic',
+      'negated','resolved_signature','resolved_type','coercion','coercions',
+    }
+    for _,key in ipairs(semantic_keys) do
+      if e[key]~=nil then out[key]=e[key] end
+    end
+    local typ=e.value_type or e.type
+    local typekind=type(typ)=='table' and typ.kind or typ
+    if typekind=='boolean' then out.semantics.predicate_type='boolean'
+    elseif typekind=='numeric' or typekind=='number' then
+      out.semantics.predicate_type=out.semantics.predicate_type or 'numeric'
+    end
+    if kind=='variable' or kind=='Column' or kind=='identifier' then
+      -- Never fall back to the variable spelling: it might refer to a
+      -- previously overwritten PDV version.
+      local v=version(e.version_id)
+      local reference=st.references and st.references[v]
+      if reference then
+        out.kind='identifier'
+        out.identifier=reference
+        return out
+      end
+      local alias=v and st.bindings[v]
+      if not alias then
+        return self:err('SQL-REF-001','Unresolved SSA version '..tostring(v),e)
+      end
+      out.kind='identifier';out.identifier={name=alias};return out
+    elseif kind=='literal' or kind=='Literal' then
+      if self.ctx.macro_parameters and e.macro_parts then
+        out.kind,out.function_id,out.args='call','SAS_BOUND_VALUE',{}
+        out.parameter=require('sas2pyspark.transpilers.macro_parameters').register(self.ctx.macro_parameters,e,self.dialect)
+        return out
+      end
+      out.kind='literal';out.value=e.value;out.value_type=typ
+      return out
+    elseif kind=='missing' or kind=='Missing' then
+      local code=e.missing_code or e.code or e.missing_kind or '.'
+      if code=='ordinary' then code='.' end
+      if code=='blank' then
+        if typekind~='character' then
+          return self:err('SQL-EXPR-MISSING','Blank missing must have character type',e)
+        end
+        local len=type(typ)=='table' and tonumber(typ.length) or nil
+        if len and (len<1 or len%1~=0) then
+          return self:err('SQL-EXPR-MISSING','Invalid SAS character length',e)
+        end
+        out.kind='literal';out.value=string.rep(' ',len or 1)
+        out.value_type=typ;return out
+      end
+      if type(code)=='string' and #code==1 and code:match('^[A-Z_]$') then
+        code='.'..code
+      end
+      out.kind='missing';out.missing_code=code;out.value_type=typ
+      out.null_represents_ordinary_missing=
+        e.null_represents_ordinary_missing or self.ctx.null_represents_ordinary_missing
+      return out
+    elseif kind=='binary' or kind=='Binary' then
+      out.kind='binary';out.op=e.op or e.operator
+      out.left=self:normalize(e.left,st,n);if not out.left then return nil end
+      out.right=self:normalize(e.right,st,n);if not out.right then return nil end
+      local op=type(out.op)=='string' and out.op:lower()
+      local comparisons={['=']=true,['==']=true,['eq']=true,['ne']=true,
+        ['^=']=true,['~=']=true,['<>']=true,['<']=true,['<=']=true,
+        ['>']=true,['>=']=true}
+      if comparisons[op] then
+        -- Never overwrite an explicit validated comparison mode. Only the
+        -- DATA-step default is SAS; the expression emitter owns its semantics.
+        out.semantics.comparison=out.semantics.comparison or
+          e.comparison_semantics or e.comparison_mode or 'sas'
+        local lefttype=e.left and (e.left.type or e.left.value_type)
+        local t=type(lefttype)=='table' and lefttype.kind or lefttype
+        out.semantics.operand_type=out.semantics.operand_type or
+          e.operand_type or e.comparison_type or t
+        out.semantics.predicate_type='boolean'
+      elseif op=='and' or op=='or' then
+        out.semantics.predicate_type='boolean'
+      end
+      return out
+    elseif kind=='unary' or kind=='Unary' then
+      out.kind='unary';out.op=e.op or e.operator
+      out.operand=self:normalize(e.operand,st,n);return out.operand and out or nil
+    elseif kind=='cast' or kind=='Cast' then
+      out.kind='cast';out.target_type=e.target_type
+      out.operand=self:normalize(e.operand,st,n);return out.operand and out or nil
+    elseif kind=='call' or kind=='Call' then
+      out.kind='call';out.name=e.name or e.function_id
+      if self.ctx.function_names and self.ctx.function_names[out.name] then
+        out.name=self.ctx.function_names[out.name]
+      end
+      out.args={}
+      for _,arg in ipairs(e.args or {}) do
+        local a=self:normalize(arg,st,n);if not a then return nil end
+        out.args[#out.args+1]=a
+      end
+      return out
+    elseif kind=='is_missing' or kind=='MissingPredicate' then
+      out.kind='is_missing';out.negated=e.negated==true
+      out.operand=self:normalize(e.operand,st,n)
+      out.semantics.predicate_type='boolean'
+      return out.operand and out or nil
+    elseif kind=='conditional' or kind=='Case' or kind=='case' then
+      out.kind='case';out.branches={}
+      if kind=='conditional' then
+        local predicate=self:normalize(e.test,st,n)
+        local yes=self:normalize(e.if_true,st,n)
+        local no=self:normalize(e.if_false,st,n)
+        if not predicate or not yes or not no then return nil end
+        out.branches={{when=predicate,then_expr=yes}};out.else_expr=no
+      else
+        for _,b in ipairs(e.branches or {}) do
+          local predicate=self:normalize(b.when,st,n)
+          local value=self:normalize(b.then_expr,st,n)
+          if not predicate or not value then return nil end
+          out.branches[#out.branches+1]={when=predicate,then_expr=value}
+        end
+        if e.else_expr then
+          out.else_expr=self:normalize(e.else_expr,st,n)
+          if not out.else_expr then return nil end
+        end
+      end
+      return out
+    elseif kind=='predicate' then
+      out.kind='predicate'
+      out.operand=self:normalize(e.operand,st,n)
+      return out.operand and out or nil
+    elseif kind=='between' or kind=='Between' then
+      -- expressions(6).lua supports a semantic BETWEEN node directly.
+      -- It is responsible for SAS missing-sensitive comparisons.
+      out.kind='between'
+      out.value=self:normalize(e.value,st,n)
+      out.low=self:normalize(e.low,st,n)
+      out.high=self:normalize(e.high,st,n)
+      if not out.value or not out.low or not out.high then return nil end
+      out.semantics.comparison=out.semantics.comparison or
+        out.comparison_semantics or out.comparison_mode or 'sas'
+      local t=e.value and (e.value.type or e.value.value_type)
+      out.semantics.operand_type=out.semantics.operand_type or
+        out.operand_type or out.comparison_type or
+        (type(t)=='table' and t.kind or t)
+      out.semantics.predicate_type='boolean'
+      return out
+    elseif kind=='in_list' or kind=='InList' then
+      out.kind='in_list';out.value=self:normalize(e.value,st,n)
+      out.values={}
+      for _,item in ipairs(e.values or {}) do
+        local value=self:normalize(item,st,n)
+        if not value then return nil end
+        out.values[#out.values+1]=value
+      end
+      if not out.value then return nil end
+      out.semantics.comparison=out.semantics.comparison or
+        out.comparison_semantics or out.comparison_mode or 'sas'
+      local t=e.value and (e.value.type or e.value.value_type)
+      out.semantics.operand_type=out.semantics.operand_type or
+        out.operand_type or out.comparison_type or
+        (type(t)=='table' and t.kind or t)
+      out.semantics.predicate_type='boolean'
+      return out
+    end
+    return self:err('SQL-EXPR-IR','Unknown expression kind '..tostring(kind),e)
+  end
+  function p:emit_expression(e,st,n,is_predicate)
+    local mod=self.expressions
+    local fn=is_predicate and mod.emit_predicate or mod.emit
+    if type(fn)~='function' then
+      return self:err('SQL-EXPR-001','Expression emitter lacks '..
+        (is_predicate and 'emit_predicate' or 'emit'),n)
+    end
+    local normalized=self:normalize(e,st,n)
+    if not normalized then return nil end
+    local opts=shallow(self.ctx.options or {})
+    opts.missing_policy=opts.missing_policy or self.ctx.missing_policy
+    local expr_ctx={dialect=self.dialect,options=opts,
+      missing_policy=opts.missing_policy,
+      function_registry=self.ctx.function_registry,functions=self.ctx.functions}
+    local ok,sql,extra=pcall(fn,normalized,expr_ctx)
+    if not ok then return self:err('SQL-EXPR-002',tostring(sql),n) end
+    for _,item in ipairs(extra or {}) do self.diagnostics[#self.diagnostics+1]=item end
+    if type(sql)~='string' or sql=='' then
+      if not errors(extra or {}) then
+        self:err('SQL-EXPR-003','Expression emitter returned no SQL',n)
+      end
+      return nil
+    end
+    return sql
+  end
+  function p:expr(e,st,n) return self:emit_expression(e,st,n,false) end
+  function p:predicate(e,st,n)
+    if self.dialect.name=='pyspark' and type(e)=='table' and e.kind=='literal' and not (self.ctx.macro_parameters and e.macro_parts) then
+      if type(e.value)=='boolean' then return e.value and 'TRUE' or 'FALSE' end
+      if type(e.value)=='number' then return e.value~=0 and 'TRUE' or 'FALSE' end
+    end
+    return self:emit_expression(e,st,n,true)
+  end
+  function p:ref(st,v,n)
+    local a=st.bindings[version(v)]
+    if not a then
+      return self:err('SQL-REF-001','Unresolved SSA version '..tostring(v),n)
+    end
+    return quote(self.dialect,a)
+  end
+  function p:columns_sql(st, q)
+    local parts={}
+    for _,c in ipairs(st.columns) do
+      parts[#parts+1]=q..'.'..quote(self.dialect,c.alias)..' AS '..quote(self.dialect,c.alias)
+    end
+    return parts
+  end
+  function p:prune(st, needed)
+    if not needed then return st end
+    local out=shallow(st)
+    out.columns,out.bindings={},{}
+    if st.block then
+      out.block=shallow(st.block)
+      out.block.computed={}
+    end
+    for _,c in ipairs(st.columns) do
+      local v=c.version_id
+      if (v and needed[v]) or (not v and needed[c.alias]) then
+        out.columns[#out.columns+1]=c
+        if v then
+          out.bindings[v]=c.alias
+          if st.block and st.block.computed[v] then out.block.computed[v]=true end
+        end
+      end
+    end
+    -- If materialization is already cached, the relation still contains the
+    -- old projection. Its extra columns are invisible to subsequent stages.
+    return out
+  end
+  function p:select_block(block,fields,extra)
+    local where=shallow(block.where)
+    if extra then where[#where+1]=extra end
+    return 'SELECT '..(#fields==0 and '1' or table.concat(fields,', '))..block.from..
+      (#where>0 and ' WHERE '..table.concat(where,' AND ') or '')
+  end
+  function p:block_fields(st,columns,project)
+    local fields={}
+    for i,col in ipairs(columns or st.columns) do
+      local source=columns and st.bindings[version(col.version_id)] or col.alias
+      local value=st.block.values[source]
+      local alias=quote(self.dialect,columns and col.name or col.alias)
+      fields[i]=project and project(i,col.name,value) or (value==alias and alias or value..' AS '..alias)
+    end
+    return fields
+  end
+  function p:materialize(st)
+    if not st.block and not st.union_sql then return st end
+    if not st.materialized then
+      local sql=st.union_sql or self:select_block(st.block,self:block_fields(st))
+      st.materialized=self:stage(sql,st.columns,st.order,st.block and st.block.label)
+    end
+    return st.materialized
+  end
+  function p:from(st)
+    st=self:materialize(st)
+    local relation=st.table_relation and table_name(self.dialect,st.table_relation)
+      or quote(self.dialect,st.relation)
+    return ' FROM '..relation..' '..quote(self.dialect,'src')
+  end
+  function p:compact_stage(st)
+    if st.block then return st end
+    local block={from=self:from(st),where={},values={},computed={}}
+    for _,col in ipairs(st.columns) do
+      block.values[col.alias]=quote(self.dialect,col.alias)
+    end
+    return {columns=st.columns,bindings=st.bindings,order=st.order,block=block}
+  end
+  function p:compact_carry(st, assignment, sql, condition)
+    st=self:compact_stage(st)
+    local block=shallow(st.block)
+    block.values=shallow(block.values)
+    block.computed=shallow(block.computed)
+    block.where=shallow(block.where)
+    local out={columns=copy_columns(st.columns),bindings=shallow(st.bindings),order=st.order,block=block}
+    if condition then block.where[#block.where+1]=condition end
+    if assignment then
+      local v=version(assignment.version_id)
+      assert(not out.bindings[v], 'duplicate SSA assignment')
+      local alias=self:alias(v,assignment.name)
+      block.label=block.label or 'set_'..label(assignment.name,'values')
+      out.bindings[v]=alias
+      out.columns[#out.columns+1]={version_id=v,alias=alias,type=assignment.type,name=assignment.name}
+      block.values[alias],block.computed[v]=sql,true
+    end
+    return out
+  end
+  function p:reads_computed(expression, st)
+    if not st.block or not next(st.block.computed) then return false end
+    local function reads(e)
+      if type(e)~='table' then return false end
+      if e.version_id and st.block.computed[version(e.version_id)] then return true end
+      for k,v in pairs(e) do
+        if k~='origin' and k~='resolved_signature' and reads(v) then return true end
+      end
+      return false
+    end
+    return reads(expression)
+  end
+  function p:stage(sql, columns, order, purpose)
+    local nm=self:unique(self.readable and (purpose or 'rows') or 'cte')
+    self.ctes[#self.ctes+1]=quote(self.dialect,nm)..' AS (\n'..sql..'\n)'
+    local bindings={}
+    for _,c in ipairs(columns) do
+      if c.version_id~=nil then
+        assert(not bindings[version(c.version_id)],'duplicate stage SSA version')
+        bindings[version(c.version_id)]=c.alias
+      end
+    end
+    return {relation=nm,columns=columns,bindings=bindings,order=order}
+  end
+  function p:carry(st, extras, where_sql, order, needed)
+    local a=quote(self.dialect,'src')
+    local visible=self:prune(st,needed)
+    local fields=self:columns_sql(visible,a)
+    local cols=copy_columns(visible.columns)
+    local known=shallow(st.bindings)
+    for _,e in ipairs(extras or {}) do
+      local v=version(e.version_id)
+      if not v then return self:err('SQL-IR-003','Projected version is absent',e.node) end
+      if known[v] then return self:err('SQL-IR-004','SSA version assigned twice: '..v,e.node) end
+      known[v]=true
+      local alias=self:alias(v,e.name)
+      fields[#fields+1]=e.sql..' AS '..quote(self.dialect,alias)
+      cols[#cols+1]={version_id=v,alias=alias,type=e.type,name=e.name}
+    end
+    if #fields==0 then
+      if self.dialect.name~='pyspark' then return self:err('SQL-IR-005','Stage has no columns') end
+      fields[1]='1'
+    end
+    local sql='SELECT '..table.concat(fields,', ')..self:from(st)
+    if where_sql and where_sql~='TRUE' then sql=sql..' WHERE '..where_sql end
+    local purpose=extras and extras[1] and 'set_'..label(extras[1].name,'values') or where_sql and 'filter_rows'
+    return self:stage(sql,cols,order or st.order,purpose)
+  end
+  function p:cast(sql,typ,n)
+    if not typ then return self:err('SQL-TYPE-001','Type required for SET alignment',n) end
+    local d=self.dialect
+    if type(d.render_cast)=='function' then return d.render_cast(sql,typ,n) end
+    if type(d.cast)=='function' then return d.cast(sql,typ) end
+    if type(d.type_name)~='function' then
+      return self:err('DIA-TYPE-001','Dialect must provide type_name for alignment',n)
+    end
+    local ty=d.type_name(typ)
+    if type(ty)~='string' or ty=='' then
+      return self:err('DIA-TYPE-002','Unsupported SQL type for SET alignment',n)
+    end
+    return 'CAST('..sql..' AS '..ty..')'
+  end
+  function p:missing(m,typ,n)
+    -- All missing values flow through expressions.lua's explicit policy.
+    -- Dialect render_null/render_literal owns their textual representation.
+    local sql=self:expr(m,{bindings={}},n)
+    return sql and self:cast(sql,typ,n) or nil
+  end
+  return p
+end
+
+local stateful_kinds={Window=true,WindowState=true,QueueState=true,
+  GroupFlag=true,RetainedVariable=true,Accumulator=true,LagQueue=true,
+  ByGroupBoundary=true}
+
+local render
+local function match_merge(p,n)
+  local d,plan=p.dialect,n.plan
+  if d.name~='pyspark' then return p:err('DIA-MERGE','Match MERGE requires Spark SQL',n) end
+  local left,right=render(p,n.inputs[1]),render(p,n.inputs[2])
+  if not left or not right then return nil end
+  left,right=p:materialize(left),p:materialize(right)
+  local function q(name) return quote(d,name) end
+  local l,r=q('l'),q('r')
+  local left_join=plan.left_only and not plan.left_marker
+  local present=q(p:unique('merge_present'))
+  local function relation(base,alias,condition)
+    return '(SELECT *, 1 AS '..present..p:from(base)..(condition and ' WHERE '..condition or '')..') '..alias
+  end
+  local function reference(base,alias,id)
+    local col=p:ref(base,id,n)
+    return col and alias..'.'..col
+  end
+  local on,group_by={},{}
+  for _,key in ipairs(plan.keys) do
+    local a,b=reference(left,l,key.left),reference(right,r,key.right)
+    if not a or not b then return nil end
+    on[#on+1]='('..d.render_partition_key(a,key.type)..' <=> '..d.render_partition_key(b,key.type)..')'
+    if plan.check_right_unique then
+      group_by[#group_by+1]=d.render_partition_key(reference(right,q('src'),key.right),key.type)
+    end
+  end
+  local unique_condition
+  if plan.check_right_unique then
+    local duplicate='EXISTS (SELECT 1'..p:from(right)..' GROUP BY '..table.concat(group_by,', ')..
+      ' HAVING COUNT(*) > 1)'
+    local message=d.render_literal('Duplicate SAS MERGE BY key in '..plan.check_right_unique,{kind='character'})
+    unique_condition='CASE WHEN '..duplicate..' THEN CAST(RAISE_ERROR('..message..') AS BOOLEAN) ELSE TRUE END'
+  end
+  local fields,columns={},{}
+  for _,f in ipairs(plan.fields) do
+    local target=f.target
+    local sql
+    if f.left and f.right then
+      sql=reference(left,l,f.left)
+      if not left_join then
+        sql='CASE WHEN '..l..'.'..present..' IS NULL THEN '..reference(right,r,f.right)..' ELSE '..sql..' END'
+      end
+    else
+      local base,alias,id=left,l,f.left
+      if not id then base,alias,id=right,r,f.right end
+      sql=reference(base,alias,id)
+      if target.type.kind=='character' and (not left_join or not f.left) then
+        local blank=d.render_literal(string.rep(' ',target.type.length),target.type)
+        sql='CASE WHEN '..alias..'.'..present..' IS NULL THEN '..blank..' ELSE '..sql..' END'
+      end
+    end
+    local alias=p:alias(target.version_id,target.name)
+    fields[#fields+1]=sql..' AS '..q(alias)
+    columns[#columns+1]={name=target.name,type=target.type,version_id=target.version_id,alias=alias}
+  end
+  local markers=plan.markers or {plan.left_marker}
+  for i,side in ipairs{l,r} do
+    local flag=markers[i]
+    if flag then
+    local alias=p:alias(flag.version_id,flag.name)
+      fields[#fields+1]='CASE WHEN '..side..'.'..present..' IS NULL THEN 0D ELSE 1D END AS '..q(alias)
+      columns[#columns+1]={name=flag.name,type=flag.type,version_id=flag.version_id,alias=alias}
+    end
+  end
+  local join=left_join and ' LEFT JOIN ' or ' FULL OUTER JOIN '
+  return p:stage('SELECT '..table.concat(fields,', ')..' FROM '..relation(left,l)..
+    join..relation(right,r,unique_condition)..' ON '..table.concat(on,' AND '),columns,nil,'merge_inputs')
+end
+
+local function ordered_state(p,n,base,plan,order)
+  local d=p.dialect
+  if d.name~='pyspark' then return p:err('DIA-STATE-001','Ordered DATA-step state requires Spark SQL',n) end
+  base=p:materialize(base)
+  local terms={}
+  for i,key in ipairs(order.keys) do
+    local sql=p:ref(base,key.version_id,n)
+    if not sql then return nil end
+    if key.type and key.type.kind=='character' then
+      sql="RPAD(COALESCE("..sql..", ''), "..key.type.length..", ' ')"
+    end
+    terms[i]=sql..(key.descending and ' DESC' or '')
+  end
+  local ordered='ORDER BY '..table.concat(terms,', ')
+  if plan.kind=='by_prefix' then
+    local normalized={}
+    for i,col in ipairs(plan.prefix) do
+      local sql=p:ref(base,col.version_id,n)
+      if not sql then return nil end
+      normalized[i]=d.render_partition_key(sql,col.type)
+    end
+    local fields={}
+    for _,flag in ipairs(plan.flags) do
+      local neighbor=flag.direction=='previous' and 'LAG' or 'LEAD'
+      local over=' OVER ('..ordered..')'
+      local equal={}
+      for i=1,flag.depth do
+        local key=normalized[i]
+        equal[i]='('..key..' <=> '..neighbor..'('..key..')'..over..')'
+      end
+      local sql='CASE WHEN '..neighbor..'(1)'..over..' IS NULL OR NOT ('..
+        table.concat(equal,' AND ')..') THEN 1D ELSE 0D END'
+      fields[#fields+1]={name=flag.target.name,type=flag.target.type,version_id=flag.target.version_id,sql=sql}
+    end
+    return p:carry(base,fields,nil,order)
+  end
+  local frame=' ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW'
+  local target=plan.target
+  if plan.kind=='iteration_number' then
+    local sql='CAST(COUNT(*) OVER ('..ordered..frame..') AS DOUBLE)'
+    return p:carry(base,{{name=target.name,type=target.type,version_id=target.version_id,sql=sql}},nil,order)
+  end
+  if plan.kind=='running_sum' or plan.kind=='retain_sum' or plan.kind=='retain_fold' then
+    local running=plan.kind=='running_sum'
+    local initial=running and d.render_literal(plan.initial,target.type) or p:expr(plan.initial,base,n)
+    if not initial then return end
+    initial='CAST('..initial..' AS DOUBLE)'
+    local partition=''
+    if plan.reset then
+      local guard=p:predicate(plan.reset.guard,base,n)
+      local value=p:expr(plan.reset.value,base,n)
+      if not guard or not value then return end
+      local seed=p:unique('sum_seed')
+      local segment=p:unique('sum_segment')
+      local cast='CAST('..value..' AS DOUBLE)'
+      if running then cast='COALESCE('..cast..', 0D)' end
+      local seed_sql="CASE WHEN "..guard.." THEN NAMED_STRUCT('value', "..cast..") END"
+      base=p:carry(base,{{version_id=seed,name=seed,type=target.type,sql=seed_sql}},nil,order)
+      local seed_ref=p:ref(base,seed,n)
+      local segment_sql='SUM(CASE WHEN '..seed_ref..' IS NULL THEN 0L ELSE 1L END) OVER ('..ordered..frame..')'
+      base=p:carry(base,{{version_id=segment,name=segment,type=target.type,sql=segment_sql}},nil,order)
+      local segment_ref=p:ref(base,segment,n)
+      partition='PARTITION BY '..segment_ref
+      initial="COALESCE(MAX("..seed_ref..") OVER ("..partition.."), NAMED_STRUCT('value', "..initial..")).value"
+      partition=partition..' '
+    end
+    local amount=p:expr(plan.expression,base,n)
+    if not amount then return end
+    local over=' OVER ('..partition..ordered..frame..')'
+    local cast='CAST('..amount..' AS DOUBLE)'
+    local sql
+    if running then
+      sql='SUM(COALESCE('..cast..', 0D))'..over
+      if plan.initial~=0 or plan.reset then sql='('..initial..' + '..sql..')' end
+    elseif plan.kind=='retain_fold' then
+      -- Keep missing rows inside the prefix and round after each update.
+      local unit=d.render_literal(plan.round_unit,target.type)
+      if plan.round_unit_expr and p.ctx.macro_parameters then
+        unit=p:expr(plan.round_unit_expr,base,n)
+        if not unit then return end
+      end
+      local rounded=d.functions.ROUND({'s + v.value',unit}, {})
+      sql="AGGREGATE(COLLECT_LIST(NAMED_STRUCT('value', "..cast.."))"..over..
+        ', '..initial..', (s, v) -> '..rounded..')'
+    else
+      sql='CASE WHEN COUNT('..amount..')'..over..' = COUNT(*)'..over..
+        ' THEN '..initial..' + SUM('..cast..')'..over..' END'
+    end
+    return p:carry(base,{{name=target.name,type=target.type,version_id=target.version_id,sql=sql}},nil,order)
+  end
+  if plan.kind=='queue' or plan.kind=='retain' then
+    local value=p:expr(plan.expression,base,n)
+    if not value then return end
+    local sql
+    if plan.kind=='queue' then
+      local default=target.type.kind=='character' and
+        d.render_literal(string.rep(' ',target.type.length),target.type) or 'NULL'
+      sql='LAG('..value..', '..math.tointeger(plan.depth)..', '..default..') OVER ('..ordered..')'
+      if plan.difference then sql='('..value..' - '..sql..')' end
+    else
+      local guard=p:predicate(plan.guard,base,n)
+      local initial=p:expr(plan.initial,base,n)
+      if not guard or not initial then return end
+      -- Wrap the update in a struct so assigning ordinary missing clears state.
+      local latest="LAST_VALUE(CASE WHEN "..guard.." THEN NAMED_STRUCT('value', "..value..
+        ") END, TRUE) OVER ("..ordered..frame..')'
+      sql="COALESCE("..latest..", NAMED_STRUCT('value', "..initial..")).value"
+    end
+    return p:carry(base,{{name=target.name,type=target.type,version_id=target.version_id,sql=sql}},nil,order)
+  end
+end
+
+local bound_keys={'start','stop','increment'}
+
+local function literal_bound(e)
+  if e.kind=='literal' and type(e.value)=='number' then return e.value end
+  if e.kind=='unary' and (e.operator=='+' or e.operator=='-') then
+    local value=literal_bound(e.operand)
+    if value then return e.operator=='-' and -value or value end
+  end
+end
+
+local function do_bound(p,e,key,scope,n)
+  local value=literal_bound(e)
+  if value and value%1==0 and math.abs(value)<=9007199254740991 and
+      (key~='increment' or value~=0) then
+    return string.format('%.0fL',value==0 and 0 or value)
+  end
+  local sql=p:expr(e,scope,n)
+  if not sql then return nil end
+  local nonzero=key=='increment' and ' AND '..sql..' <> 0' or ''
+  return 'CASE WHEN '..sql..' BETWEEN -9007199254740991D AND 9007199254740991D'..
+    ' AND '..sql..' = FLOOR('..sql..')'..nonzero..' THEN CAST('..sql..' AS BIGINT)'..
+    " ELSE CAST(RAISE_ERROR('Invalid SAS DO "..key.."') AS BIGINT) END"
+end
+
+local function do_sequence(bounds, check_exit)
+  local first,last,by=table.unpack(bounds)
+  local sequence='SEQUENCE('..first..', '..last..', '..by..')'
+  if check_exit then
+    local next_index=first..' + (('..last..' - '..first..') DIV '..by..' + 1L) * '..by
+    sequence='CASE WHEN ABS('..next_index..') <= 9007199254740992L THEN '..sequence..
+      " ELSE CAST(RAISE_ERROR('SAS DO index exceeds exact integer range') AS ARRAY<BIGINT>) END"
+  end
+  return 'CASE WHEN ('..by..' > 0 AND '..first..' <= '..last..') OR ('..
+    by..' < 0 AND '..first..' >= '..last..') THEN '..sequence..
+    ' ELSE CAST(ARRAY() AS ARRAY<BIGINT>) END'
+end
+
+local expr_children={'left','right','operand','test','if_true','if_false','value','low','high'}
+local function walk_expression(e, visit)
+  if type(e)~='table' then return true end
+  if not visit(e) then return false end
+  for _,key in ipairs(expr_children) do
+    if not walk_expression(e[key],visit) then return false end
+  end
+  for _,list in ipairs({e.args or {},e.values or {}}) do
+    for _,child in ipairs(list) do
+      if not walk_expression(child,visit) then return false end
+    end
+  end
+  return true
+end
+
+local function repeatable_expression(e)
+  if e.kind=='call' then
+    local s=e.semantics or {}
+    return not (s.volatile or s.side_effect or s.stateful or s.order_sensitive or
+      s.queue or s.lag_queue or s.dif_queue or s.nondeterministic) and
+      (s.replay_safe==true or (s.pure==true and s.total==true and s.deterministic==true))
+  end
+  return true
+end
+
+local function independent_loop(loop, outer)
+  local function safe(expression, forbidden)
+    return walk_expression(expression,function(e)
+      return repeatable_expression(e) and not (e.version_id and forbidden[version(e.version_id)])
+    end)
+  end
+  for _,key in ipairs(bound_keys) do
+    if not safe(loop[key],outer) then return false end
+  end
+  local forbidden=shallow(outer)
+  for _,field in ipairs(loop.fields) do
+    forbidden[version(field.initial.version_id)]=true
+  end
+  for i,op in ipairs(loop.body) do
+    if op.loop then
+      -- The expansion has no scalar exit state to pass to subsequent statements.
+      if i~=#loop.body or not independent_loop(op.loop,forbidden) then return false end
+    elseif not safe(op.expression or op.guard,forbidden) then return false end
+  end
+  return true
+end
+
+local function expansion(loop,rows,projection)
+  if not independent_loop(loop,{}) then return nil end
+  local values,steps={},{}
+  local function find_site(level)
+    steps[#steps+1]={bounds=level}
+    -- A variable written by this loop might already hold a prior iteration's
+    -- value, even if the enclosing loop assigned it before entering this one.
+    for _,f in ipairs(level.fields) do values[lower(f.final.name)]=nil end
+    values[lower(level.index.name)]=level.index
+    for _,op in ipairs(level.body) do
+      if op.loop then return find_site(op.loop) end
+      if op.site==rows.site then
+        steps[#steps+1]=op
+        return true
+      elseif op.target then
+        steps[#steps+1]=op
+        if not op.temporary then values[lower(op.target.name)]=op.target end
+      end
+    end
+  end
+  if not find_site(loop) then return nil end
+  local requested,snapshot={},{}
+  for _,c in ipairs(projection) do requested[version(c.version_id)]=true end
+  for _,c in ipairs(rows.columns) do
+    if requested[version(c.version_id)] then
+      local current=values[lower(c.name)]
+      if not current then return nil end
+      snapshot[#snapshot+1]={column=c,source=current.version_id}
+      requested[version(c.version_id)]=nil
+    end
+  end
+  local needed=shallow(requested)
+  local function requires(e)
+    if e.version_id then needed[version(e.version_id)]=true end
+    return true
+  end
+  for _,entry in ipairs(snapshot) do needed[version(entry.source)]=true end
+  local live,after={},{}
+  for i=#steps,1,-1 do
+    local op=steps[i]
+    after[i]=shallow(needed)
+    if op.bounds or op.site or needed[version(op.target.version_id)] then
+      live[i]=true
+      if op.target then needed[version(op.target.version_id)]=nil end
+      walk_expression(op.expression or op.guard,requires)
+      if op.bounds then
+        needed[version(op.bounds.index.version_id)]=nil
+        for _,key in ipairs(bound_keys) do walk_expression(op.bounds[key],requires) end
+      end
+    end
+  end
+  return {steps=steps,live=live,after=after,snapshot=snapshot,requested=requested,inputs=needed}
+end
+
+local function expand_rows(p,n,st,plan)
+  local d=p.dialect
+  local function q(id) return quote(d,id) end
+  st=p:prune(st,plan.inputs)
+  for i,op in ipairs(plan.steps) do
+    if plan.live[i] and op.bounds then
+      local loop=op.bounds
+      local fields=p:columns_sql(st,q('src'))
+      local columns=copy_columns(st.columns)
+      local bounds={}
+      for j,key in ipairs(bound_keys) do
+        local sql=do_bound(p,loop[key],key,st,n)
+        if not sql then return nil end
+        if literal_bound(loop[key]) then bounds[j]=sql
+        else
+          local alias=p:unique('do_'..key)
+          fields[#fields+1]=sql..' AS '..q(alias)
+          columns[#columns+1]={alias=alias}
+          bounds[j]=q(alias)
+        end
+      end
+      if #columns>#st.columns then
+        st=p:stage('SELECT '..table.concat(fields,', ')..p:from(st),columns)
+      end
+      local item=p:unique('do_item')
+      local alias=p:alias(loop.index.version_id)
+      local visible=p:prune(st,plan.after[i])
+      fields=p:columns_sql(visible,q('src'))
+      columns=copy_columns(visible.columns)
+      if plan.after[i][version(loop.index.version_id)] then
+        fields[#fields+1]='CAST('..q(item)..' AS DOUBLE) AS '..q(alias)
+        columns[#columns+1]={alias=alias,version_id=loop.index.version_id,
+          type=loop.index.type,name=loop.index.name}
+      end
+      if #fields==0 then fields[1]='1' end
+      st=p:stage('SELECT '..table.concat(fields,', ')..p:from(st)..
+        ' LATERAL VIEW EXPLODE('..do_sequence(bounds,true)..') '..
+        q(p:unique('do_rows'))..' AS '..q(item),columns)
+    elseif op.site then
+      local condition=op.guard and p:predicate(op.guard,st,n)
+      if op.guard and not condition then return nil end
+      local extras={}
+      for _,entry in ipairs(plan.snapshot) do
+        local c=entry.column
+        extras[#extras+1]={version_id=c.version_id,name=c.name,type=c.type,
+          sql=p:ref(st,entry.source,n),node=n}
+      end
+      return p:carry(st,extras,condition,nil,plan.requested)
+    elseif plan.live[i] then
+      local sql=p:expr(op.expression,st,n)
+      if not sql then return nil end
+      st=p:carry(st,{{version_id=op.target.version_id,name=op.target.name,
+        type=op.target.type,sql=p:cast(sql,op.target.type,n),node=n}},nil,nil,plan.after[i])
+    end
+  end
+end
+
+-- Follow SSA uses back from one target's OUTPUT events. Opaque operators
+-- keep their existing input layout for order, state and adapter contracts.
+local function plan_projections(p,events)
+  if p.dialect.name~='pyspark' then return end
+  local entries={}
+  local function visit(n,wanted,pinned)
+    local entry=entries[n]
+    if entry and entry.pinned then return end
+    local changed=not entry or pinned
+    entry=entry or {wanted={}}
+    entries[n]=entry
+    entry.pinned=pinned
+    if pinned then p.expansions[n],p.assignments[n]=nil,nil end
+    for v in pairs(wanted) do
+      if not entry.wanted[v] then entry.wanted[v],changed=true,true end
+    end
+    if not changed then return end
+    local upstream=shallow(entry.wanted)
+    local function add(v) if v then upstream[version(v)]=true end end
+    local function refs(e)
+      walk_expression(e,function(x) add(x.version_id);return true end)
+    end
+    if n.order then
+      for _,key in ipairs(n.order.keys or {}) do
+        add(type(key)=='table' and key.version_id or key)
+      end
+    end
+    if not pinned then
+      if n.kind=='Emit' then
+        refs(n.guard)
+      elseif n.kind=='Project' and n.phase=='final_output' then
+        for _,c in ipairs(n.columns) do add(c.version_id or c.source_version_id) end
+        local child=input(n)
+        if child.kind=='LoopRows' and not next(entry.wanted) and
+            p.ctx.options and p.ctx.options.spark_loop_strategy=='auto' then
+          local direct=expansion(input(child).plan,child,n.columns)
+          if direct then
+            p.expansions[n]=direct
+            visit(input(input(child)),direct.inputs,false)
+            return
+          end
+        end
+        p.expansions[n]=nil
+      elseif n.kind=='Compute' then
+        local keep={}
+        p.assignments[n]=keep
+        for i=#n.assignments,1,-1 do
+          local a=n.assignments[i]
+          local v,e=version(a.version_id),a.expression
+          local trivial=e and (e.kind=='variable' or
+            (e.kind=='literal' and (type(e.value)=='number' or type(e.value)=='boolean' or
+              (type(e.value)=='string' and not e.value:find('\0',1,true)))))
+          if upstream[v] or not trivial then
+            upstream[v]=nil
+            keep[i]=true
+            refs(e)
+          end
+        end
+      elseif n.kind=='Filter' then
+        refs(n.condition or n.predicate)
+      elseif n.kind=='Branch' then
+        refs(n.test)
+      elseif n.kind=='BranchArm' or n.kind=='Scan' or n.kind=='OneRow' then
+        -- Row routing and the scan itself preserve their version identities.
+      elseif n.kind=='MatchMerge' then
+        for _,child in ipairs(n.inputs) do visit(child,{},true) end
+        return
+      elseif n.kind=='BranchJoin' then
+        local left,right=shallow(upstream),shallow(upstream)
+        for _,m in ipairs(n.merge_versions or {}) do
+          local v=version(m.version_id)
+          if upstream[v] then
+            left[v],right[v]=nil,nil
+            left[version(m.then_version_id or m.then_version)]=true
+            right[version(m.else_version_id or m.else_version)]=true
+          end
+        end
+        visit(n.then_input,left,false)
+        visit(n.else_input,right,false)
+        return
+      else
+        pinned=true
+      end
+    end
+    if n.input then visit(n.input,upstream,pinned) end
+    if n.then_input then visit(n.then_input,upstream,true) end
+    if n.else_input then visit(n.else_input,upstream,true) end
+    for _,child in ipairs(n.inputs or {}) do visit(child,upstream,pinned) end
+  end
+  for _,event in ipairs(events) do visit(event,{},false) end
+  for n,entry in pairs(entries) do
+    if not entry.pinned and n.kind~='Project' and n.kind~='Branch' then
+      p.live[n]=entry.wanted
+    end
+  end
+end
+
+local function loop_field(d,alias,key)
+  return quote(d,alias)..'.'..quote(d,key)
+end
+
+-- Build the per-observation PDV fold once for both Spark emitters.
+local function counted_loop_expression(p,n,base)
+  local d,plan=p.dialect,n.plan
+  local runtime=require('sas2pyspark.dialects.spark_runtime').specs
+  local function native(expression)
+    return walk_expression(expression,function(e)
+      if e.kind~='call' or not runtime[e.function_id] or
+          e.resolved_signature and e.resolved_signature.character_native then return true end
+      p:err('SPARK-DO-UDF','Python SAS runtime calls inside a counted DO fold require a native Spark expression',e)
+      return false
+    end)
+  end
+  local function check_loop(loop,nested)
+    if nested then
+      for _,key in ipairs(bound_keys) do if not native(loop[key]) then return false end end
+    end
+    for _,op in ipairs(loop.body) do
+      if not native(op.expression) or not native(op.guard) or
+          op.loop and not check_loop(op.loop,true) then return false end
+    end
+    return true
+  end
+  if not check_loop(plan,false) then return nil end
+  local function quoted(name) return quote(d,name) end
+  local function ref(key,qualifier)
+    return {identifier={name=key},qualifier=qualifier}
+  end
+  local function field(name,key) return loop_field(d,name,key) end
+  local function struct(keys,values)
+    local pieces={}
+    for i,key in ipairs(keys) do pieces[i]="'"..key.."', "..values[i] end
+    return 'NAMED_STRUCT('..table.concat(pieces,', ')..')'
+  end
+  -- A single-element transform binds an SQL value once inside a lambda.
+  local function bind(value,alias,body)
+    if body then
+      return 'ELEMENT_AT(TRANSFORM(ARRAY('..value..'), '..quoted(alias)..' -> '..body..'), 1)'
+    end
+  end
+
+  -- Every nested fold uses the same layout. Its output includes the enclosing
+  -- iteration's variables and the snapshots collected at each OUTPUT site.
+  local keys,snapshot_keys,types,slots,initial={}, {}, {}, {}, {}
+  for i,f in ipairs(plan.fields) do
+    local key='f'..i
+    keys[i],snapshot_keys[i]=key,key
+    types[i]=key..':'..(f.final.type.kind=='character' and 'STRING' or 'DOUBLE')
+    slots[lower(f.final.name)]=i
+    local sql=p:ref(base,f.initial.version_id,n)
+    if not sql then return nil end
+    initial[i]=p:cast(sql,f.final.type,n)
+  end
+  for site=1,plan.output_count do
+    local i=#keys+1
+    keys[i]='rows'..site
+    initial[i]='CAST(ARRAY() AS ARRAY<STRUCT<'..table.concat(types,', ')..'>>)'
+  end
+
+  local function fold(loop,incoming,parent_scope)
+    local bound_values={}
+    local bound_alias=p:unique('do_bounds')
+    for i,key in ipairs(bound_keys) do
+      local sql=do_bound(p,loop[key],key,parent_scope,n)
+      if not sql then return nil end
+      bound_values[i]=sql
+    end
+    local first,last,by=field(bound_alias,'start'),field(bound_alias,'stop'),field(bound_alias,'increment')
+    local seq=do_sequence({first,last,by})
+    local acc,item=p:unique('do_state'),p:unique('do_item')
+    local index_value=p:unique('do_index')
+    local values,seed={},shallow(incoming)
+    local scope={bindings=base.bindings,references=shallow(parent_scope.references or {})}
+    for i,key in ipairs(keys) do values[i]=field(acc,key) end
+    for _,f in ipairs(loop.fields) do
+      if not f.index then
+        scope.references[f.initial.version_id]=ref(keys[slots[lower(f.final.name)]],acc)
+      end
+    end
+    local index_slot=slots[lower(loop.index.name)]
+    scope.references[loop.index.version_id]=ref(index_value)
+    values[index_slot]=quoted(index_value)
+    seed[index_slot]='CAST('..first..' AS DOUBLE)'
+    local function iteration(pos)
+      local op=loop.body[pos]
+      if not op then
+        local next_index=quoted(item)..' + '..by
+        values[index_slot]='CASE WHEN ABS('..next_index..') <= 9007199254740992L'..
+          ' THEN CAST('..next_index.." AS DOUBLE) ELSE CAST(RAISE_ERROR('SAS DO index exceeds exact integer range') AS DOUBLE) END"
+        return struct(keys,values)
+      end
+      if op.site then
+        local row=struct(snapshot_keys,values)
+        local slot=#snapshot_keys+op.site
+        local previous=values[slot]
+        local appended='CONCAT('..previous..', ARRAY('..row..'))'
+        if op.guard then
+          local guard=p:predicate(op.guard,scope,n)
+          if not guard then return nil end
+          appended='CASE WHEN '..guard..' THEN '..appended..' ELSE '..previous..' END'
+        end
+        values[slot]=appended
+        return iteration(pos+1)
+      end
+      if op.loop then
+        local nested=fold(op.loop,values,scope)
+        if not nested then return nil end
+        local alias=p:unique('do_nested')
+        for i,key in ipairs(keys) do values[i]=field(alias,key) end
+        for _,f in ipairs(op.loop.fields) do
+          local col=f.final
+          scope.references[col.version_id]=ref(keys[slots[lower(col.name)]],alias)
+        end
+        return bind(nested,alias,iteration(pos+1))
+      end
+      -- Bind independent SSA assignments together. Array writes often update
+      -- several columns from the same pre-write values.
+      local first=pos
+      local pending,columns,expressions={}, {}, {}
+      while op and op.expression and
+          walk_expression(op.expression,function(e) return not pending[e.version_id] end) do
+        local value=p:expr(op.expression,scope,n)
+        if not value then return nil end
+        columns[#columns+1]='v'..(#expressions+1)
+        expressions[#expressions+1]=p:cast(value,op.target.type,n)
+        pending[op.target.version_id]=true
+        pos=pos+1
+        op=loop.body[pos]
+      end
+      local alias=p:unique('do_value')
+      local single=#columns==1
+      for i,key in ipairs(columns) do
+        local assignment=loop.body[first+i-1]
+        scope.references[assignment.target.version_id]=single and ref(alias) or ref(key,alias)
+        if not assignment.temporary then
+          values[slots[lower(assignment.target.name)]]=single and quoted(alias) or field(alias,key)
+        end
+      end
+      local value=single and expressions[1] or struct(columns,expressions)
+      return bind(value,alias,iteration(pos))
+    end
+    local body=bind('CAST('..quoted(item)..' AS DOUBLE)',index_value,iteration(1))
+    if not body then return nil end
+    local state='AGGREGATE('..seq..', '..struct(keys,seed)..', ('..quoted(acc)..', '..
+      quoted(item)..') -> '..body..')'
+    return bind(struct(bound_keys,bound_values),bound_alias,state)
+  end
+  return fold(plan,initial,{bindings=base.bindings})
+end
+
+local function counted_loop(p,n,base)
+  local d=p.dialect
+  if d.name~='pyspark' then return p:err('DIA-DO','Counted DO requires Spark SQL',n) end
+  base=p:materialize(base)
+  local state=counted_loop_expression(p,n,base)
+  if not state then return nil end
+  local state_alias=p:unique('do_result')
+  local state_select=p:columns_sql(base,quote(d,'src'))
+  state_select[#state_select+1]=state..' AS '..quote(d,state_alias)
+  local cols=copy_columns(base.columns)
+  cols[#cols+1]={alias=state_alias}
+  local state_stage=p:stage('SELECT '..table.concat(state_select,', ')..p:from(base),cols)
+  local final=p:compact_stage(state_stage)
+  for i,f in ipairs(n.plan.fields) do
+    final=p:compact_carry(final,f.final,loop_field(d,state_alias,'f'..i))
+  end
+  final.loop_state={stage=state_stage,alias=state_alias}
+  return final
+end
+
+render=function(p,n,expected)
+  if not n then return p:err('SQL-IR-001','Graph node is missing') end
+  if p.active[n] then error('internal invariant: cycle in validated DATA-step IR') end
+  -- Set-alignment Projects are contextual: only the enclosing UnionAll may
+  -- supply the authoritative output versions for otherwise missing columns.
+  if p.memo[n] then return p.memo[n] end
+  if n.support_level==3 or n.unsupported==true then
+    return p:err('SQL-LEVEL-003',
+      'Level-3 DATA-step operation has no semantics-preserving SQL plan',n)
+  end
+  p.active[n]=true
+  local d=p.dialect
+  local st
+  if n.kind=='OneRow' then
+    local aux=p:unique('one_row')
+    if d.compact_data_step then
+      st={columns={},bindings={},block={from='',where={},values={},computed={}}}
+    elseif type(d.one_row_select)~='function' then
+      p:err('DIA-ONE-ROW','Dialect must provide one_row_select(alias) for zero-input DATA steps',n)
+    else
+      local sql=d.one_row_select(quote(d,aux))
+      if type(sql)~='string' or sql=='' then
+        p:err('DIA-ONE-ROW','Dialect returned no one-row SELECT',n)
+      else
+        st=p:stage(sql,{{alias=aux,helper=true,name=aux}},nil)
+      end
+    end
+  elseif n.kind=='Values' then
+    local columns,rows,aliases,empty={},{},{},{}
+    for i,col in ipairs(n.columns) do
+      local alias=p:alias(col.version_id)
+      columns[i]={name=col.name,version_id=col.version_id,type=col.type,alias=alias}
+      aliases[i]=quote(d,alias)
+      empty[i]=d.render_null(col.type)..' AS '..aliases[i]
+    end
+    local artifact=p.ctx.datalines and p.ctx.datalines[n.id]
+    local sql
+    if artifact then
+      sql=datalines_csv.sql_source(artifact,d,columns)
+    else
+      for i,row in ipairs(n.rows) do
+        local values={}
+        for j,cell in ipairs(row) do
+          values[j]=cell.value~=nil and d.render_literal(cell.value,columns[j].type) or d.render_null(columns[j].type)
+        end
+        rows[i]='('..table.concat(values,', ')..')'
+      end
+      sql=#rows==0 and 'SELECT '..table.concat(empty,', ')..' WHERE FALSE' or
+        'SELECT * FROM VALUES '..table.concat(rows,', ')..' AS inline_data('..table.concat(aliases,', ')..')'
+    end
+    st=p:stage(sql,columns,n.order)
+  elseif n.kind=='Scan' then
+    local source=n.dataset or (n.source and (n.source.name or n.source.dataset))
+    local cols=n.columns or n.schema
+    if not source or type(cols)~='table' then
+      p:err('SQL-SCAN-001','Scan requires resolved dataset and schema',n)
+    else
+      local f,out,bound={}, {}, {}
+      local q=quote(d,'src')
+      for _,c in ipairs(cols) do
+        local v=version(c.version_id)
+        if not v or bound[v] then
+          p:err('SQL-SCAN-002','Invalid or duplicate input SSA version',n)
+          break
+        end
+        bound[v]=true
+        local a=d.compact_data_step and (c.source_name or c.name) or p:alias(v)
+        f[#f+1]=q..'.'..quote(d,c.source_name or c.name)..' AS '..quote(d,a)
+        out[#out+1]={version_id=v,name=c.name,type=c.type,alias=a,
+          helper=c.helper,is_helper=c.is_helper,compiler_generated=c.compiler_generated,
+          internal=c.internal,attributes=c.attributes,generated_by=c.generated_by,
+          temporary=c.temporary,automatic=c.automatic}
+      end
+      if not errors(p.diagnostics) then
+        if #f==0 then p:err('SQL-SCAN-003','Scan schema cannot be empty',n)
+        elseif d.compact_data_step then
+          local bindings,values={},{}
+          for _,col in ipairs(out) do
+            bindings[col.version_id]=col.alias
+            values[col.alias]=quote(d,col.alias)
+          end
+          st={columns=out,bindings=bindings,order=n.order,
+            block={from=' FROM '..table_name(d,source),where={},values=values,computed={},
+              label=p.readable and 'read_'..(source:match('[^.]+$') or source):lower():gsub('[^%w_]+','_'):sub(1,36)}}
+        else st=p:stage('SELECT '..table.concat(f,', ')..' FROM '..table_name(d,source)..' '..q,out,n.order) end
+      end
+    end
+  elseif n.kind=='Filter' then
+    local base=render(p,input(n))
+    if base then
+      -- Preserve the filter boundary after assignment evaluation.
+      if d.compact_data_step and base.block and next(base.block.computed) then base=p:materialize(base) end
+      local cond=p:predicate(n.condition or n.predicate,base,n)
+      if cond then
+        if cond=='TRUE' then st=base
+        elseif d.compact_data_step then st=p:compact_carry(base,nil,nil,'('..cond..')')
+        else st=p:carry(base,nil,'('..cond..')') end
+      end
+    end
+  elseif n.kind=='Compute' then
+    st=render(p,input(n))
+    if st then
+      local keep=p.assignments[n]
+      for i,a in ipairs(n.assignments or {}) do
+        if not keep or keep[i] then
+          local expression=a.expression or a.expr
+          if not expression then p:err('SQL-COMPUTE-001','Assignment expression absent',n); st=nil;break end
+          if d.compact_data_step and p:reads_computed(expression,st) then st=p:materialize(st) end
+          local sql=p:expr(expression,st,n)
+          if not sql then st=nil;break end
+          -- Only independent SSA assignments can share one SELECT.
+          if d.compact_data_step then st=p:compact_carry(st,a,sql)
+          else st=p:carry(st,{{version_id=a.version_id,type=a.type,name=a.name,sql=sql,node=n}}) end
+          if not st then break end
+        end
+      end
+    end
+  elseif n.kind=='MatchMerge' then
+    st=match_merge(p,n)
+  elseif n.kind=='CountedLoop' then
+    local base=render(p,input(n))
+    if base then st=counted_loop(p,n,base) end
+  elseif n.kind=='LoopRows' then
+    local base=render(p,input(n))
+    if base then
+      local state=base.loop_state
+      local src=quote(d,'src')
+      local fields,cols={},{}
+      for _,c in ipairs(state.stage.columns) do
+        if c.alias~=state.alias then
+          cols[#cols+1]=c
+          local alias=quote(d,c.alias)
+          fields[#fields+1]=src..'.'..alias..' AS '..alias
+        end
+      end
+      local row=quote(d,p:unique('do_row'))
+      for i,col in ipairs(n.columns) do
+        local alias=p:alias(col.version_id)
+        fields[#fields+1]=row..'.'..quote(d,'f'..i)..' AS '..quote(d,alias)
+        cols[#cols+1]={alias=alias,name=col.name,version_id=col.version_id,type=col.type}
+      end
+      local rows=src..'.'..quote(d,state.alias)..'.'..quote(d,'rows'..n.site)
+      st=p:stage('SELECT '..table.concat(fields,', ')..p:from(state.stage)..
+        ' LATERAL VIEW EXPLODE('..rows..') '..quote(d,p:unique('do_rows'))..' AS '..row,cols)
+    end
+  elseif n.kind=='Project' then
+    local child=input(n)
+    local direct=p.expansions[n]
+    local base
+    if direct then
+      local source=render(p,input(input(child)))
+      if source then base=expand_rows(p,n,source,direct) end
+    else base=render(p,child) end
+    if base then
+      if n.phase=='final_output' then
+        -- Output-time KEEP/DROP/RENAME has already been resolved by lowering.
+        -- Retain intermediate bindings for an optional Emit guard only;
+        -- Emit always performs an explicit final projection.
+        local outputs={}
+        for _,c in ipairs(n.columns or {}) do
+          local v=version(c.version_id or c.source_version_id)
+          if not v or not base.bindings[v] then
+            p:err('SQL-PROJECT-001',
+              'Final projection references unavailable version '..tostring(v),n);break
+          end
+          if not is_helper(c,p.internals,p.ctx.debug) then
+            outputs[#outputs+1]={name=c.name,version_id=v,type=c.type,
+              attributes=c.attributes}
+          end
+        end
+        if not errors(p.diagnostics) then
+          st=shallow(base);st.output_columns=outputs
+        end
+      else
+        local raw=n.columns or {}
+        local identity=d.compact_data_step and n.phase=='set_alignment' and not expected and #raw==#base.columns
+        if identity then
+          for i,c in ipairs(raw) do
+            local e,source=c.expression,base.columns[i]
+            if not e or e.kind~='variable' or version(e.version_id)~=source.version_id or
+                c.name~=source.name or c.version_id and version(c.version_id)~=source.version_id then
+              identity=false;break
+            end
+          end
+        end
+        if identity then
+          p.memo[n]=base
+          p.active[n]=nil
+          return base
+        end
+        local mapped, seen = {}, {}
+        local f,values={},{};local q=quote(d,'src')
+        for i,c in ipairs(raw) do
+          local target=(expected and expected[i]) or
+            (n.schema and n.schema[i]) or c
+          if expected and (not target or lower(target.name)~=lower(c.name)) then
+            p:err('SQL-PROJECT-002','SET alignment column order/name mismatch',n);break
+          end
+          local v=version(target.version_id or
+            (c.expression and c.expression.version_id))
+          if not v or seen[v] then
+            p:err('SQL-PROJECT-003','SET projection requires unique resolved output versions',n);break
+          end
+          seen[v]=true
+          local sql
+          if c.expression then
+            if c.expression.kind=='missing' or c.expression.kind=='Missing' then
+              sql=p:missing(c.expression,target.type or c.type,n)
+            else sql=p:expr(c.expression,base,n) end
+          elseif c.source_version_id then
+            local vsql=p:ref(base,c.source_version_id,n)
+            if vsql then sql=q..'.'..vsql end
+          elseif c.version_id then
+            local vsql=p:ref(base,c.version_id,n)
+            if vsql then sql=q..'.'..vsql end
+          else p:err('SQL-PROJECT-004','Projection expression/source missing',n) end
+          if not sql then break end
+          local alias=p:alias(v)
+          f[#f+1]=sql..' AS '..quote(d,alias)
+          values[alias]=sql
+          mapped[#mapped+1]={version_id=v,alias=alias,name=c.name,type=target.type or c.type}
+        end
+        if not errors(p.diagnostics) then
+          if #f==0 then p:err('SQL-PROJECT-005','Empty relational projection',n)
+          elseif expected and base.block and not next(base.block.computed) and n.phase=='set_alignment' then
+            local bindings={}
+            for _,c in ipairs(mapped) do bindings[c.version_id]=c.alias end
+            local block=shallow(base.block)
+            block.values=values
+            st={columns=mapped,bindings=bindings,order=base.order,block=block}
+          else st=p:stage('SELECT '..table.concat(f,', ')..p:from(base),mapped,base.order) end
+        end
+      end
+    end
+  elseif n.kind=='UnionAll' then
+    local branches={};local target_schema=n.schema or expected
+    if type(target_schema)~='table' then
+      p:err('SQL-UNION-001','UNION ALL requires a resolved aligned schema',n)
+    else
+      for i,child in ipairs(n.inputs or {}) do
+        local branch=render(p,child,
+          child.kind=='Project' and child.phase=='set_alignment' and target_schema or nil)
+        if not branch then break end
+        branches[#branches+1]=branch
+      end
+      if #branches>0 and #branches==#(n.inputs or {}) then
+        local select_parts={};local out={}
+        for j,t in ipairs(target_schema) do
+          if not t.version_id then
+            p:err('SQL-UNION-002','UNION output needs SSA versions',n);break
+          end
+          out[j]={version_id=version(t.version_id),name=t.name,type=t.type,
+            alias=p:alias(t.version_id)}
+        end
+        if not errors(p.diagnostics) then
+          local direct=d.compact_data_step and not n.alignment
+          for _,b in ipairs(branches) do direct=direct and b.block~=nil end
+          for i,b in ipairs(branches) do
+            local f={}
+            for j,t in ipairs(target_schema) do
+              local src
+              local align=n.alignment and n.alignment[j]
+              if align then
+                assert(align.version_id==t.version_id,'inconsistent validated UNION alignment')
+                local entry=assert(align.sources and align.sources[i],
+                  'validated UNION input missing alignment entry')
+                if entry.version_id then
+                  src=b.bindings[version(entry.version_id)]
+                elseif entry.filler then
+                  src=nil
+                else
+                  error('validated UNION alignment lacks source and missing filler')
+                end
+                if entry.filler then
+                  local ms=p:missing(entry.filler,t.type,n)
+                  if not ms then break end
+                  f[#f+1]=ms..' AS '..quote(d,out[j].alias)
+                else
+                  if not src then p:err('SQL-UNION-003','UNION source version unavailable',n);break end
+                  f[#f+1]=quote(d,'src')..'.'..quote(d,src)..' AS '..quote(d,out[j].alias)
+                end
+              else
+                src=b.bindings[version(t.version_id)]
+                if not src then
+                  p:err('SQL-UNION-004','Unaligned UNION source for '..tostring(t.name),n);break
+                end
+                local value=direct and b.block.values[src] or quote(d,'src')..'.'..quote(d,src)
+                f[#f+1]=value..' AS '..quote(d,out[j].alias)
+              end
+            end
+            if errors(p.diagnostics) then break end
+            select_parts[#select_parts+1]=direct and p:select_block(b.block,f) or
+              'SELECT '..table.concat(f,', ')..p:from(b)
+          end
+          if not errors(p.diagnostics) then
+            if direct then
+              local bindings={}
+              for _,col in ipairs(out) do bindings[col.version_id]=col.alias end
+              st={columns=out,bindings=bindings,order=n.order,union_branches=branches,
+                union_sql=table.concat(select_parts,'\nUNION ALL\n')}
+            else st=p:stage(table.concat(select_parts,'\nUNION ALL\n'),out,n.order) end
+          end
+        end
+      end
+    end
+  elseif n.kind=='Branch' then
+    st=render(p,input(n))
+  elseif n.kind=='BranchArm' then
+    local branch=input(n)
+    if not branch or branch.kind~='Branch' then
+      p:err('SQL-BRANCH-001','BranchArm must consume Branch',n)
+    else
+      local base=render(p,branch)
+      if base then
+        local pred=p:predicate(branch.test,base,branch)
+        if pred then
+          -- SQL NULL does not mean SAS true. CASE ensures complementary arms
+          -- for all rows, including an SQL NULL produced by expression policy.
+          local flag=(n.arm=='then') and '1' or '0'
+          if n.arm~='then' and n.arm~='else' then
+            p:err('SQL-BRANCH-002','Unknown branch arm',n)
+          else
+            local condition
+            if pred=='TRUE' or pred=='FALSE' then
+              condition=((pred=='TRUE')==(flag=='1')) and 'TRUE' or 'FALSE'
+            else condition='(CASE WHEN ('..pred..') THEN 1 ELSE 0 END = '..flag..')' end
+            st=p:carry(base,nil,condition,nil,p.live[n])
+          end
+        end
+      end
+    end
+  elseif n.kind=='BranchJoin' then
+    local l=render(p,n.then_input)
+    local r=render(p,n.else_input)
+    if l and r then
+      local schemas={};local seen={};local consumed={}
+      local needed=p.live[n]
+      for _,c in ipairs(l.columns) do
+        if c.version_id and r.bindings[c.version_id] and (not needed or needed[c.version_id]) then
+          schemas[#schemas+1]={version_id=c.version_id,type=c.type,name=c.name,
+            left=c.version_id,right=c.version_id}
+          seen[c.version_id]=true
+        end
+      end
+      local merges=n.merge_versions or {}
+      if #merges==0 and next(merges)~=nil then
+        p:err('SQL-BRANCH-003','BranchJoin merge_versions must be ordered mappings',n)
+      else
+        for _,m in ipairs(merges) do
+          local v=version(m.version_id)
+          local lv=version(m.then_version_id or m.then_version)
+          local rv=version(m.else_version_id or m.else_version)
+          if not needed or not v or needed[v] then
+            if not v or not lv or not rv or not l.bindings[lv] or not r.bindings[rv] then
+              p:err('SQL-BRANCH-004','Ambiguous or unresolved branch phi mapping',n);break
+            end
+            if seen[v] then
+              p:err('SQL-BRANCH-005','Duplicate branch result SSA version',n);break
+            end
+            seen[v]=true;consumed[lv]=true;consumed[rv]=true
+            schemas[#schemas+1]={version_id=v,left=lv,right=rv,name=m.name,type=m.type}
+          end
+        end
+      end
+      if not needed and not errors(p.diagnostics) then
+        for _,c in ipairs(l.columns) do
+          if c.version_id and not r.bindings[c.version_id] and not consumed[c.version_id] then
+            p:err('SQL-BRANCH-006','Unmerged then-arm SSA version '..c.version_id,n);break
+          end
+        end
+        for _,c in ipairs(r.columns) do
+          if c.version_id and not l.bindings[c.version_id] and not consumed[c.version_id] then
+            p:err('SQL-BRANCH-007','Unmerged else-arm SSA version '..c.version_id,n);break
+          end
+        end
+      end
+      if not errors(p.diagnostics) then
+        local sels={};local cols={}
+        for _,s in ipairs(schemas) do
+          cols[#cols+1]={version_id=s.version_id,alias=p:alias(s.version_id),
+            name=s.name,type=s.type}
+        end
+        for idx,branch in ipairs({l,r}) do
+          local f={}
+          for j,s in ipairs(schemas) do
+            local v=idx==1 and s.left or s.right
+            f[#f+1]=quote(d,'src')..'.'..quote(d,branch.bindings[v])..
+              ' AS '..quote(d,cols[j].alias)
+          end
+          sels[#sels+1]='SELECT '..(#f==0 and '1' or table.concat(f,', '))..p:from(branch)
+        end
+        st=p:stage(table.concat(sels,'\nUNION ALL\n'),cols,nil)
+      end
+    end
+  elseif stateful_kinds[n.kind] then
+    local base=render(p,input(n))
+    if base then
+      local spec=n.plan or n.spec or {}
+      local order=spec.order or n.order
+      assert(type(order)=='table' and type(order.keys)=='table' and #order.keys>0,
+        'internal invariant: '..n.kind..' lacks validated observation order keys')
+      if (order.guarantee~='derived' and order.guarantee~='verified') or
+         order.provenance==nil then
+        error('internal invariant: '..n.kind..
+          ' requires verified/derived observation order with provenance')
+      end
+      for _,k in ipairs(order.keys) do
+        local id=type(k)=='table' and k.version_id or k
+        assert(id and base.bindings[version(id)],
+          'internal invariant: '..n.kind..' order key lacks available SSA version '..tostring(id))
+      end
+      if spec.kind=='running_sum' or spec.kind=='by_prefix' or spec.kind=='queue' or spec.kind=='iteration_number' or
+          spec.kind=='retain' or spec.kind=='retain_sum' or spec.kind=='retain_fold' then
+        st=ordered_state(p,n,base,spec,order)
+      elseif (n.kind=='QueueState' or n.kind=='LagQueue') and
+        not (spec.queue_sql_safe or spec.sql_equivalent) then
+        p:err('SQL-STATE-QUEUE','SAS LAG queue is not certified SQL-window-equivalent',n)
+      elseif not d.stateful_items then
+        p:err('DIA-STATE-001','Dialect lacks a validated stateful plan renderer for '..n.kind,n)
+      else
+        local function ref(v) return p:ref(base,v,n) end
+        local adapter_ctx={dialect=d,order=order,bindings=base.bindings,
+          resolve_version=ref,columns=base.columns,plan=spec,
+          emit_expr=function(e) return p:expr(e,base,n) end}
+        local ok,items,extra=pcall(d.stateful_items,n,adapter_ctx)
+        if not ok then p:err('DIA-STATE-002',tostring(items),n)
+        else
+          for _,di in ipairs(extra or {}) do p.diagnostics[#p.diagnostics+1]=di end
+          if type(items)~='table' or #items==0 then
+            p:err('DIA-STATE-003','Stateful plan renderer returned no expressions',n)
+          else
+            st=base
+            for _,item in ipairs(items) do
+              if not item.version_id or type(item.sql)~='string' or item.sql=='' then
+                p:err('DIA-STATE-004','Invalid stateful expression specification',n);st=nil;break
+              end
+              st=p:carry(st,{{version_id=item.version_id,sql=item.sql,
+                type=item.type,name=item.name,node=n}},nil,order)
+              if not st then break end
+            end
+          end
+        end
+      end
+    end
+  elseif n.kind=='Sequence' then
+    local base=render(p,input(n))
+    if base then
+      assert(n.order and n.order.keys and #n.order.keys>0 and
+        (n.order.guarantee=='verified' or n.order.guarantee=='derived'),
+        'internal invariant: Sequence requires verified observation order')
+      st=shallow(base);st.order=n.order
+    end
+  elseif n.kind=='ExplicitOutput' then
+    p:err('SQL-OUTPUT-STATE','ExplicitOutput must lower to independent Emit roots',n)
+  else
+    p:err('SQL-NODE-001','Unsupported DATA-step IR operator '..tostring(n.kind),n)
+  end
+  p.active[n]=nil
+  if st then st=p:prune(st,p.live[n]) end
+  if st then p.memo[n]=st end
+  return st
+end
+
+local function group_roots(ir)
+  local roots={}
+  if ir.kind=='IRSubgraph' then
+    if ir.source_kind~='data_step' then return nil,'not a DATA-step subgraph' end
+    for _,r in ipairs(ir.roots or {}) do roots[#roots+1]=r end
+  elseif ir.kind=='IRProgram' then
+    for _,g in ipairs(ir.subgraphs or {}) do
+      if g.source_kind=='data_step' then
+        for _,r in ipairs(g.roots or {}) do roots[#roots+1]=r end
+      end
+    end
+  elseif ir.kind=='Program' then
+    for _,r in ipairs(ir.outputs or {}) do roots[#roots+1]=r end
+  else return nil,'Expected IRSubgraph, IRProgram or nodes.Program' end
+  local groups, ordered={},{}
+  for _,r in ipairs(roots) do
+    if r.kind~='Emit' and r.kind~='Output' then
+      return nil,'DATA step output root must be Emit or Output'
+    end
+    local target=r.target and (r.target.name or r.target.dataset or r.target.table)
+    if type(target)~='string' or target=='' then
+      return nil,'output root lacks resolved target name'
+    end
+    local id=lower(target)
+    if not groups[id] then
+      groups[id]={name=target,events={}};ordered[#ordered+1]=groups[id]
+    end
+    groups[id].events[#groups[id].events+1]=r
+  end
+  return ordered
+end
+-- A separate CREATE statement may replay common upstream logic. SQL results
+-- remain equivalent only when all shared expressions are replay-safe.
+-- We deliberately require positive purity metadata for function calls rather
+-- than inventing volatility facts about SAS functions.
+local function replay_issue(groups)
+  local seen={}
+  local function visit(n)
+    if type(n)~='table' or seen[n] then return nil end
+    seen[n]=true
+    if n.volatile or n.side_effect or n.nondeterministic or n.non_replayable then
+      return 'Non-replayable plan node '..tostring(n.kind)
+    end
+    if n.kind=='call' or n.kind=='Call' then
+      local semantics=n.semantics or {}
+      if semantics.volatile or semantics.side_effect or semantics.stateful or
+         semantics.order_sensitive or semantics.queue or semantics.lag_queue or
+         semantics.dif_queue or semantics.nondeterministic then
+        return 'Function call is explicitly stateful, volatile, or order-sensitive'
+      end
+      local proven=(n.pure==true or semantics.pure==true) and
+        (n.total==true or semantics.total==true) and
+        (n.deterministic==true or semantics.deterministic==true)
+      if not (semantics.replay_safe==true or proven) then
+        return 'Function call lacks a certified pure, total and deterministic replay proof'
+      end
+    end
+    local skip={origin=true,span=true,type=true,attributes=true,
+      source_span=true,origin_history=true}
+    for k,v in pairs(n) do
+      if not skip[k] then
+        local found=visit(v)
+        if found then return found end
+      end
+    end
+    return nil
+  end
+  for _,group in ipairs(groups) do
+    for _,root in ipairs(group.events) do
+      local issue=visit(root)
+      if issue then return issue end
+    end
+  end
+  return nil
+end
+
+local function outputs_from_root(p,root,st)
+  local final=st.output_columns
+  if not final then
+    final={}
+    for _,c in ipairs(root.schema or st.columns) do
+      local v=version(c.version_id)
+      if v and st.bindings[v] and not is_helper(c,p.internals,p.ctx.debug) then
+        final[#final+1]={name=c.name,version_id=v,type=c.type,
+          attributes=c.attributes}
+      end
+    end
+  end
+  if #final==0 then
+    return p:err('SQL-OUTPUT-001','Output dataset has no visible columns',root)
+  end
+  local used={}
+  for _,c in ipairs(final) do
+    if not c.name or not st.bindings[version(c.version_id)] then
+      return p:err('SQL-OUTPUT-002','Unresolved output column version',root)
+    end
+    local k=lower(name(c.name))
+    if used[k] then
+      return p:err('SQL-OUTPUT-003','Duplicate output column '..tostring(c.name),root)
+    end
+    used[k]=true
+  end
+  return final
+end
+local function event_select(p,root,base,cols,project)
+  -- A SQL table has no durable physical row order. An output-order request
+  -- must be implemented by a separate ordered SELECT, not silently presumed
+  -- from CTAS or the ordering used inside stateful window expressions.
+  local props=type(root.target)=='table' and root.target.properties or nil
+  if root.final_order or root.output_order_by or
+     (props and (props.final_order or props.order_by)) then
+    return p:err('DIA-ORDER-001',
+      'Physical output cannot guarantee stored row ordering; use an explicit sequence column',root)
+  end
+  if base.union_branches and not root.guard then
+    local queries={}
+    for _,branch in ipairs(base.union_branches) do
+      queries[#queries+1]=p:select_block(branch.block,p:block_fields(branch,cols))
+    end
+    return table.concat(queries,'\nUNION ALL\n')
+  end
+  if base.block and (not root.guard or not p:reads_computed(root.guard,base)) then
+    local condition
+    if root.guard then
+      condition=p:predicate(root.guard,base,root)
+      if not condition then return nil end
+      condition='('..condition..')'
+    end
+    return p:select_block(base.block,p:block_fields(base,cols,project),condition)
+  end
+  local q=quote(p.dialect,'src')
+  local f={}
+  for i,c in ipairs(cols) do
+    local ref=p:ref(base,c.version_id,root)
+    if not ref then return nil end
+    local value=q..'.'..ref
+    f[i]=project and project(i,c.name,value) or value..' AS '..quote(p.dialect,c.name)
+  end
+  local query='SELECT '..table.concat(f,', ')..p:from(base)
+  if root.guard then
+    local sql=p:predicate(root.guard,base,root)
+    if not sql then return nil end
+    query=query..' WHERE ('..sql..')'
+  end
+  return query
+end
+local function storage_statements(p, target, query, cols, sp, projected)
+  local d=p.dialect;local qtarget=table_name(d,target)
+  local c=p.ctx
+  local replacement=c.replace_targets and c.replace_targets[lower(target)]==true
+  local function call(method,...)
+    local ok,result=pcall(d[method],...)
+    if not ok then
+      p:err('DIA-OUTPUT-003','Dialect '..method..' failed: '..tostring(result),{span=sp})
+      return nil
+    end
+    if type(result)~='string' or result=='' then
+      p:err('DIA-OUTPUT-002','Dialect '..method..' returned no SQL',{span=sp})
+      return nil
+    end
+    return result
+  end
+  if replacement then
+    -- Two distinct SAS DATA steps targeting one dataset overwrite it in
+    -- program order. They must NOT be coalesced into one UNION ALL result.
+    -- Require a dialect-owned replacement strategy; CREATE alone would fail.
+    if type(d.replace_table_as)=='function' then
+      local sql=call(projected and 'replace_projected_table_as' or 'replace_table_as',qtarget,query,cols,c)
+      return sql and {{target=target,kind='replace',sql=sql,source_span=sp}} or nil
+    end
+    if type(d.drop_table)=='function' then
+      local sql=call('drop_table',qtarget,c)
+      if not sql then return nil end
+      local saved=c.replace_targets
+      c.replace_targets=nil
+      local next_statements=storage_statements(p,target,query,cols,sp,projected)
+      c.replace_targets=saved
+      if not next_statements then return nil end
+      local result={{target=target,kind='drop',sql=sql,source_span=sp}}
+      for _,stmt in ipairs(next_statements) do result[#result+1]=stmt end
+      return result
+    end
+    p:err('DIA-OUTPUT-REDEFINE',
+      'Later DATA step overwrites '..target..'; dialect must provide replace_table_as or drop_table',
+      {span=sp})
+    return nil
+  end
+  if d.create_table_as then
+    local sql=call(projected and 'create_projected_table_as' or 'create_table_as',qtarget,query,cols,c)
+    return sql and {{target=target,kind='ctas',sql=sql,source_span=sp}} or nil
+  elseif d.select_into then
+    local sql=call('select_into',qtarget,query,cols,c)
+    return sql and {{target=target,kind='select_into',sql=sql,source_span=sp}} or nil
+  elseif d.create_table and d.insert_select then
+    local create=call('create_table',qtarget,cols,c)
+    local insert=create and call('insert_select',qtarget,query,cols,c)
+    return insert and {
+      {target=target,kind='create',sql=create,source_span=sp},
+      {target=target,kind='insert',sql=insert,source_span=sp},
+    } or nil
+  end
+  p:err('DIA-OUTPUT-001',
+    'Dialect must provide CTAS, SELECT INTO, or CREATE + INSERT strategy',
+    {span=sp})
+  return nil
+end
+
+local function merge_prefix(groups)
+  local paths={}
+  for _,group in ipairs(groups) do
+    if #group.events~=1 then return nil end
+    local path={}
+    local n=input(group.events[1])
+    while n do
+      path[#path+1]=n
+      if n.kind~='Project' and n.kind~='Compute' and n.kind~='Branch' and
+          n.kind~='BranchArm' and n.kind~='Filter' and n.kind~='BranchJoin' then break end
+      n=n.input
+    end
+    paths[#paths+1]=path
+  end
+  local common={}
+  for i,path in ipairs(paths) do
+    for _,n in ipairs(path) do
+      if i==1 or common[n]==i-1 then common[n]=i end
+    end
+  end
+  local function contains_merge(n,seen)
+    if not n or seen[n] then return false end
+    if n.kind=='MatchMerge' then return true end
+    seen[n]=true
+    return contains_merge(n.input,seen) or contains_merge(n.then_input,seen) or
+      contains_merge(n.else_input,seen)
+  end
+  for _,n in ipairs(paths[1]) do
+    if common[n]==#groups and contains_merge(n,{}) then return n end
+  end
+end
+
+local function stage_merge(p,graph,groups)
+  local id=p.ctx.options.spark_stage_run_id
+  local prefix=merge_prefix(groups)
+  if not prefix then return nil end
+  local events={}
+  for _,g in ipairs(groups) do events[#events+1]=g.events[1] end
+  plan_projections(p,events)
+  local st=render(p,prefix)
+  if not st then return nil end
+  local scope=groups[1].name:match('^(.*%.)') or ''
+  local target=scope..'__sas_stage_'..id..'_'..(p.ctx.stage_step or 1)
+  if p.reserved[lower(target)] then
+    p:err('SQL-OUTPUT-STAGE-NAME','Run ID produces a staging name already used by the DATA step',graph)
+    return nil
+  end
+  local q=quote(p.dialect,'src')
+  local fields=p:columns_sql(st,q)
+  local query='SELECT '..(#fields==0 and '1 AS '..quote(p.dialect,'__sas_row') or table.concat(fields,', '))..
+    p:from(st)
+  if #p.ctes>0 then query='WITH '..table.concat(p.ctes,',\n')..'\n'..query end
+  local quoted=table_name(p.dialect,target)
+  local sp=span(graph)
+  return {prefix=prefix,relation={table_relation=target,columns=st.columns,bindings=st.bindings},
+    create={sql=p.dialect.create_staging_table_as(quoted,query),kind='stage_create',source_span=sp},
+    cleanup={sql='DROP TABLE '..quoted..';',kind='stage_drop',source_span=sp}}
+end
+
+-- Use the same typed expression emitter and SSA bindings in DataFrame plans.
+-- A graph is either emitted in full here or left to the SQL emitter.
+function M.dataframe(graph, ctx, tables)
+  if #graph.roots~=1 or #tables~=1 or ctx.options.spark_output_policy=='replace' then return end
+  local root=graph.roots[1]
+  local project=root.input
+  if root.kind~='Emit' or root.guard or project.kind~='Project' or
+      project.phase~='final_output' then return end
+  local source=project.input
+  if ctx.options.spark_loop_strategy=='auto' and source.kind=='LoopRows' and
+      expansion(source.input.plan,source,project.columns) then return end
+  local p=planner(ctx,graph,{})
+  p.expressions=p.expressions or require('sas2pyspark.transpilers.expressions')
+  local d=ctx.dialect
+  local clean=ctx.options.spark_code_style=='clean'
+  local lines={}
+  local function add(line) lines[#lines+1]=line end
+  local function call(name,args)
+    return clean and python.call(name,args) or name..'('..table.concat(args,', ')..')'
+  end
+  local function expression(sql)
+    if clean then sql=spark_layout.format(sql,true) end
+    return python.sql_string(sql,clean)
+  end
+  local delta=ctx.options.spark_profile=='minio-delta'
+  local deployment=delta or ctx.options.spark_profile=='minio-hive'
+  local current='df'
+  local sequence=0
+  local function transform(label,rhs)
+    sequence=sequence+1
+    if deployment then
+      current=('df_%s_%s_%d'):format(root.target.name:lower():gsub('[^%w_]', '_'),label,sequence)
+    end
+    add(current..' = '..rhs)
+  end
+  local function select(fields)
+    local args={}
+    for i,field in ipairs(fields) do args[i]=expression(field) end
+    transform('projected',call(current..'.selectExpr',args))
+  end
+  local function with_column(alias,sql)
+    transform('derived',call(current..'.withColumn',{py_literal(alias),call('F.expr',{expression(sql)})}))
+  end
+  local function flush(state)
+    local pending=state.pending
+    if not pending then return end
+    if #pending==1 then
+      with_column(pending[1].alias,pending[1].sql)
+    else
+      local entries={}
+      for i,item in ipairs(pending) do entries[i]=py_literal(item.alias)..': F.expr('..expression(item.sql)..')' end
+      transform('derived',current..'.withColumns({\n    '..table.concat(entries,',\n    ')..',\n})')
+    end
+    state.pending,state.pending_versions=nil,nil
+  end
+  local function bind_column(state,column,sql,batch)
+    local alias=p:alias(column.version_id,column.name)
+    if clean and batch then
+      state.pending=state.pending or {}
+      state.pending_versions=state.pending_versions or {}
+      state.pending[#state.pending+1]={alias=alias,sql=sql}
+      state.pending_versions[column.version_id]=true
+    else
+      with_column(alias,sql)
+    end
+    state.bindings[column.version_id]=alias
+  end
+  local runtime_calls={ROUND=true,INT=true,SUM=true,MEAN=true,MIN=true,MAX=true,
+    COALESCE=true,N=true,NMISS=true,RANGE=true,MDY=true,DATEPART=true,TIMEPART=true}
+  for name in pairs(require('sas2pyspark.dialects.spark_numeric').functions) do runtime_calls[name]=true end
+  local function runtime_expression(e,state,n)
+    local name=e.function_id
+    if not (delta and e.kind=='call' and runtime_calls[name]) then return end
+    local args={}
+    for i,arg in ipairs(e.args) do
+      local sql=p:expr(arg,state,n)
+      if not sql then return end
+      args[i]=call('F.expr',{expression(sql)})
+    end
+    return call('SAS.'..name:lower(),args)
+  end
+  local function relation(n,expected)
+    if n.kind=='Scan' then
+      transform('source','spark.table('..py_literal(table_name(d,n.dataset))..')')
+      local fields,bindings={},{}
+      for i,c in ipairs(n.columns) do
+        local physical=c.source_name or c.name
+        local alias=clean and physical or p:alias(c.version_id)
+        fields[i]=clean and quote(d,physical) or quote(d,physical)..' AS '..quote(d,alias)
+        bindings[c.version_id]=alias
+      end
+      select(fields)
+      return {bindings=bindings}
+    elseif n.kind=='Values' and ctx.datalines and ctx.datalines[n.id] then
+      local artifact=ctx.datalines[n.id]
+      local options={'header="true"'}
+      for _,entry in ipairs(datalines_csv.options) do
+        options[#options+1]=entry[1]..'='..py_literal(entry[2])
+      end
+      local reader='spark.read.schema('..py_literal(artifact.schema)..')'
+      transform('csv',call(reader..'.options',options)..'.csv('..py_literal(artifact.path)..')')
+      local bindings={}
+      for i,c in ipairs(n.columns) do bindings[c.version_id]=artifact.names[i] end
+      return {bindings=bindings}
+    elseif n.kind=='Values' and deployment then
+      local fields,bindings,rows={},{},{}
+      for i,c in ipairs(n.columns) do
+        fields[i]=quote(d,c.name)..(c.type.kind=='character' and ' STRING' or ' DOUBLE')
+        bindings[c.version_id]=c.name
+      end
+      for i,row in ipairs(n.rows) do
+        local cells={}
+        for j,cell in ipairs(row) do
+          local value=cell.value
+          if type(value)=='number' then
+            cells[j]=('%.17g'):format(value)
+            if not cells[j]:find('[.eE]') then cells[j]=cells[j]..'.0' end
+          else cells[j]=value==nil and 'None' or py_literal(value) end
+        end
+        rows[i]='    ('..table.concat(cells,', ')..(#cells==1 and ',' or '')..')'
+      end
+      transform('rows',call('spark.createDataFrame',{#rows==0 and '[]' or '[\n'..table.concat(rows,',\n')..',\n]',
+        'schema='..py_literal(table.concat(fields,', '))}))
+      return {bindings=bindings}
+    elseif n.kind=='OneRow' then
+      transform('seed','spark.range(1)')
+      return {bindings={}}
+    elseif n.kind=='CountedLoop' or n.kind=='LoopRows' then
+      local snapshots=n.kind=='LoopRows'
+      local loop=snapshots and n.input or n
+      local state=relation(loop.input)
+      if not state then return end
+      flush(state)
+      local expr=counted_loop_expression(p,loop,state)
+      if not expr then return end
+      local result=p:unique('do_result')
+      with_column(result,expr)
+      if snapshots then
+        local row=p:unique('do_row')
+        local array=loop_field(d,result,'rows'..n.site)
+        transform('expanded',current..'.withColumn('..py_literal(row)..', F.explode(F.col('..py_literal(array)..')))')
+        for i,col in ipairs(n.columns) do
+          bind_column(state,col,loop_field(d,row,'f'..i),true)
+        end
+      else
+        for i,entry in ipairs(loop.plan.fields) do
+          bind_column(state,entry.final,loop_field(d,result,'f'..i),true)
+        end
+      end
+      return state
+    elseif n.kind=='UnionAll' and not n.alignment then
+      local union=p:unique('df_union')
+      local state
+      for i,child in ipairs(n.inputs) do
+        state=relation(child,n.schema)
+        if not state then return end
+        flush(state)
+        add(i==1 and union..' = '..current or union..' = '..union..'.unionByName('..current..')')
+      end
+      transform('union',union)
+      return state
+    elseif n.kind~='Filter' and n.kind~='Compute' and
+        (n.kind~='Project' or n.phase~='set_alignment') then
+      return
+    end
+    local state=relation(n.input)
+    if not state then return end
+    if n.kind=='Filter' then
+      flush(state)
+      local predicate=p:predicate(n.condition,state,n)
+      if not predicate then return end
+      transform('filtered',call(current..'.filter',{call('F.expr',{expression(predicate)})}))
+    elseif n.kind=='Compute' then
+      for _,a in ipairs(n.assignments) do
+        local e=a.expression
+        local batch=e.kind=='literal' or e.kind=='variable' or e.kind=='missing'
+        if state.pending and (not batch or state.pending_versions[e.version_id]) then flush(state) end
+        local runtime=runtime_expression(e,state,n)
+        if runtime then
+          local alias=p:alias(a.version_id,a.name)
+          transform('derived',call(current..'.withColumn',{py_literal(alias),runtime}))
+          state.bindings[a.version_id]=alias
+        else
+          local expr=p:expr(a.expression,state,n)
+          if not expr then return end
+          bind_column(state,a,expr,batch)
+        end
+      end
+    else
+      flush(state)
+      if clean and not expected then
+        local identity=true
+        for _,c in ipairs(n.columns) do
+          local e=c.expression
+          if e.kind~='variable' or (c.version_id and c.version_id~=e.version_id) then identity=false;break end
+        end
+        if identity then return state end
+      end
+      local fields,bindings={},{}
+      for i,c in ipairs(n.columns) do
+        local v=expected and expected[i].version_id or c.version_id or c.expression.version_id
+        if not v then return end
+        local expr=c.expression.kind=='missing' and p:missing(c.expression,c.type,n) or
+          p:expr(c.expression,state,n)
+        if not expr then return end
+        local alias=p:alias(v)
+        fields[i]=expr..' AS '..quote(d,alias)
+        bindings[v]=alias
+      end
+      select(fields)
+      state.bindings=bindings
+    end
+    return state
+  end
+  local state=relation(project.input)
+  if not state then return end
+  flush(state)
+  local fields={}
+  for i,c in ipairs(project.columns) do
+    local expr=p:ref(state,c.version_id,project)
+    if not expr then return end
+    fields[i]=spark_output.field(d,expr,tables[1].columns[i])
+  end
+  select(fields)
+  if deployment then
+    add(python.output_call(ctx.options.spark_profile,current,root.target.name))
+  else
+    add('df.write.format('..py_literal(ctx.options.spark_table_provider or 'parquet')..
+    ').mode("error").saveAsTable('..py_literal(table_name(d,root.target.name))..')')
+  end
+  return lines
+end
+
+--- @param ir table Validated lowering IRSubgraph/IRProgram or nodes.Program
+--- @param ctx table {dialect, expressions?, debug?, missing_policy?, options?}
+--- @return table SqlBundle {statements,metadata}
+--- @return table Diagnostic[]
+function M.emit(ir,ctx)
+  local ds={}
+  local bundle={statements={},metadata={authoritative=false,output_count=0,
+    cte_count=0,duplicated_upstream=false,shared_materialization=false,
+    performance_notes={}}}
+  if type(ctx)~='table' or type(ctx.dialect)~='table' then
+    return bundle,{diagnostic('DIA-001','DATA-step emitter requires ctx.dialect',span(ir))}
+  end
+  local d=ctx.dialect
+  if type(d.quote_identifier)~='function' then
+    return bundle,{diagnostic('DIA-002','Dialect missing quote_identifier',span(ir))}
+  end
+  if ctx.expressions==nil then
+    local ok,mod=pcall(require,'sas2pyspark.transpilers.expressions')
+    if ok then ctx=shallow(ctx);ctx.expressions=mod end
+  end
+  if not ctx.expressions or type(ctx.expressions.emit)~='function' then
+    return bundle,{diagnostic('SQL-EXPR-001',
+      'Missing expressions.emit: supply sas2pyspark.transpilers.expressions or ctx.expressions',span(ir))}
+  end
+  if type(ir)~='table' then
+    return bundle,{diagnostic('SQL-IR-001','Expected validated DATA-step IR graph')}
+  end
+  if ir.kind=='IRProgram' and (ir.validated~=true or ir.authoritative~=true) then
+    return bundle,{diagnostic('SQL-IR-002','Refusing unvalidated/non-authoritative IRProgram',span(ir))}
+  end
+  ctx=shallow(ctx)
+  local requested_policy=ctx.missing_policy or (ctx.options and ctx.options.missing_policy)
+  if ir.kind=='IRProgram' and ir.missing_policy and requested_policy and
+     ir.missing_policy~=requested_policy then
+    return bundle,{diagnostic('SQL-POLICY-001',
+      'Emission missing-value policy disagrees with validated lowering policy',span(ir))}
+  end
+  ctx.missing_policy=requested_policy or ir.missing_policy
+  ctx.debug=ctx.debug or (ctx.options and ctx.options.debug)
+  if ir.kind=='IRProgram' then
+    -- One lowered subgraph corresponds to ONE SAS DATA step. Repeated target
+    -- names in different steps are replacement events, never extra OUTPUT
+    -- observations. Keep step-local helper registries and CTE plans isolated.
+    local seen_targets={}
+    local data_steps=0
+    local collected={}
+    for _,g in ipairs(ir.subgraphs or {}) do
+      if g.source_kind~='data_step' then
+        return bundle,{diagnostic('SQL-IR-MIXED','Use the program emitter for non-DATA subgraphs',span(g))}
+      end
+      if g.source_kind=='data_step' then
+        data_steps=data_steps+1
+        local subctx=shallow(ctx)
+        subctx.replace_targets=shallow(seen_targets)
+        subctx.stage_step=data_steps
+        local result,issues=M.emit(g,subctx)
+        for _,issue in ipairs(issues or {}) do ds[#ds+1]=issue end
+        if errors(ds) then return bundle,ds end
+        for _,stmt in ipairs(result.statements) do
+          collected[#collected+1]=stmt
+        end
+        local meta=result.metadata
+        bundle.metadata.output_count=bundle.metadata.output_count+meta.output_count
+        bundle.metadata.cte_count=bundle.metadata.cte_count+meta.cte_count
+        bundle.metadata.duplicated_upstream=bundle.metadata.duplicated_upstream or
+          meta.duplicated_upstream
+        bundle.metadata.shared_materialization=bundle.metadata.shared_materialization or
+          meta.shared_materialization
+        for _,note in ipairs(meta.performance_notes or {}) do
+          bundle.metadata.performance_notes[#bundle.metadata.performance_notes+1]=note
+        end
+        for _,r in ipairs(g.roots or {}) do
+          if r.kind=='Emit' and type(r.target)=='table' and
+             type(r.target.name)=='string' then
+            seen_targets[lower(r.target.name)]=true
+          end
+        end
+      end
+    end
+    if data_steps==0 then
+      return bundle,{diagnostic('SQL-OUTPUT-004','IRProgram has no DATA steps',span(ir))}
+    end
+    bundle.statements=collected
+    bundle.metadata.authoritative=true
+    bundle.metadata.data_step_count=data_steps
+    return bundle,ds
+  end
+  local groups,err=group_roots(ir)
+  if not groups then
+    return bundle,{diagnostic('SQL-IR-003',err,span(ir))}
+  end
+  if #groups==0 then
+    return bundle,{diagnostic('SQL-OUTPUT-004','DATA step has no output roots',span(ir))}
+  end
+  local shared_hook=type(d.emit_shared_outputs)=='function' and d.emit_shared_outputs or nil
+  if shared_hook and ctx.replace_targets and
+      d.shared_outputs_support_replacement~=true then
+    for _,group in ipairs(groups) do
+      if ctx.replace_targets[lower(group.name)] then
+        return bundle,{diagnostic('DIA-OUTPUT-REDEFINE',
+          'Shared-output dialect hook has not certified target replacement',
+          span(group.events[1]))}
+      end
+    end
+  end
+  local event_count=0
+  for _,group in ipairs(groups) do event_count=event_count+#group.events end
+  if event_count>1 and not shared_hook then
+    local issue=replay_issue(groups)
+    if issue then
+      return bundle,{diagnostic('SQL-OUTPUT-REPLAY',
+        issue..'; multiple output tables require shared materialization or replay proof',span(ir))}
+    end
+  end
+  local stage,cte_total=nil,0
+  if not shared_hook and #groups>1 and d.create_staging_table_as and
+      ctx.options and ctx.options.spark_stage_run_id then
+    local staging=planner(ctx,ir,ds)
+    stage=stage_merge(staging,ir,groups)
+    cte_total=#staging.ctes
+  end
+  if errors(ds) then return bundle,ds end
+  local statement_sets={}
+  local shared_plans={}
+  for _,group in ipairs(groups) do
+    local p=planner(ctx,ir,ds)
+    plan_projections(p,group.events)
+    if stage then
+      for _,c in ipairs(stage.relation.columns) do p.reserved[lower(c.alias)]=true end
+      p.memo[stage.prefix]=p:prune(stage.relation,p.live[stage.prefix])
+    end
+    local queries,reference_columns,projected={},nil,false
+    for _,root in ipairs(group.events) do
+      local st=render(p,input(root))
+      if not st then break end
+      local cols=outputs_from_root(p,root,st)
+      if not cols then break end
+      if not reference_columns then reference_columns=cols
+      else
+        if #cols~=#reference_columns then
+          p:err('SQL-OUTPUT-005','Multiple OUTPUT events have incompatible output schemas',root);break
+        end
+        for j,c in ipairs(cols) do
+          local prev=reference_columns[j]
+          if lower(name(prev.name))~=lower(name(c.name)) or
+             (prev.type and c.type and prev.type.kind~=c.type.kind) then
+            p:err('SQL-OUTPUT-006','OUTPUT events have different names/types',root);break
+          end
+        end
+        if errors(ds) then break end
+      end
+      local project
+      if d.project_output_field and #group.events==1 and not st.union_branches and not shared_hook then
+        local target=table_name(d,group.name)
+        project=function(i,name,value) return d.project_output_field(target,i,name,value) end
+        projected=true
+      end
+      local query=event_select(p,root,st,cols,project)
+      if not query then break end
+      queries[#queries+1]=query
+    end
+    if errors(ds) then break end
+    if #queries>0 then
+      local combined=table.concat(queries,'\nUNION ALL\n')
+      if #p.ctes>0 then combined='WITH '..table.concat(p.ctes,',\n')..'\n'..combined end
+      shared_plans[#shared_plans+1]={target=group.name,query=combined,
+        columns=reference_columns,source_span=span(group.events[1])}
+      local statements
+      if not shared_hook then
+        statements=storage_statements(p,group.name,combined,
+          reference_columns,span(group.events[1]),projected)
+      else
+        statements={}
+      end
+      if errors(ds) then break end
+      -- Output-statement generation may return nil for unavailable strategies.
+      if statements then
+        for _,s in ipairs(statements) do
+          if type(s.sql)~='string' or s.sql=='' then
+            p:err('DIA-OUTPUT-002','Dialect returned empty SQL',group.events[1]);break
+          end
+        end
+        if errors(ds) then break end
+        statement_sets[#statement_sets+1]=statements
+      end
+      cte_total=cte_total+#p.ctes
+    end
+  end
+  if errors(ds) then return bundle,ds end
+  if shared_hook then
+    local ok,shared,extra=pcall(shared_hook,shared_plans,ctx)
+    if not ok then
+      return bundle,{diagnostic('DIA-OUTPUT-SHARED',tostring(shared),span(ir))}
+    end
+    for _,di in ipairs(extra or {}) do ds[#ds+1]=di end
+    if errors(ds) then return bundle,ds end
+    if type(shared)~='table' or #shared==0 then
+      return bundle,{diagnostic('DIA-OUTPUT-SHARED',
+        'Dialect shared output hook returned no statements',span(ir))}
+    end
+    for _,stmt in ipairs(shared) do
+      if type(stmt.sql)~='string' or stmt.sql=='' then
+        return bundle,{diagnostic('DIA-OUTPUT-SHARED',
+          'Dialect shared output hook returned invalid statements',span(ir))}
+      end
+      bundle.statements[#bundle.statements+1]=stmt
+    end
+    bundle.metadata.shared_materialization=true
+  else
+    if stage then bundle.statements[#bundle.statements+1]=stage.create end
+    for _,group in ipairs(statement_sets) do
+      for _,stmt in ipairs(group) do bundle.statements[#bundle.statements+1]=stmt end
+    end
+    if stage then
+      bundle.statements[#bundle.statements+1]=stage.cleanup
+      bundle.metadata.shared_materialization=true
+    end
+  end
+  bundle.metadata.authoritative=true
+  bundle.metadata.output_count=#groups
+  bundle.metadata.cte_count=cte_total
+  if #groups>1 and not shared_hook and not stage then
+    bundle.metadata.duplicated_upstream=true
+    bundle.metadata.performance_notes[1]='Separate CTAS/INSERT statements repeat upstream evaluation unless the dialect supports safe multi-target materialization.'
+    ds[#ds+1]=diagnostic('SQL-PERF-001',bundle.metadata.performance_notes[1],
+      span(ir),'info')
+  end
+  return bundle,ds
+end
+return M

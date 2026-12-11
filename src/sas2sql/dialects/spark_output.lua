@@ -1,0 +1,79 @@
+--- Spark table storage policy. SAS descriptors remain alongside physical types.
+local M = {}
+local spark_types = {numeric='DOUBLE', character='STRING', boolean='BOOLEAN'}
+local temporal_units = {
+  date={unit='days', epoch='1960-01-01'},
+  datetime={unit='seconds', epoch='1960-01-01T00:00:00'},
+  time={unit='seconds', epoch='midnight'},
+}
+local format_kinds = {
+  DATE='date', DDMMYY='date', MMDDYY='date', YYMMDD='date', YYMMDDN='date',
+  WORDDATE='date', WEEKDATE='date', JULIAN='date', MONYY='date',
+  E8601DA='date', B8601DA='date', DATETIME='datetime', DATEAMPM='datetime',
+  E8601DT='datetime', B8601DT='datetime', TIME='time', TIMEAMPM='time',
+  HHMM='time', TOD='time', E8601TM='time', B8601TM='time',
+}
+
+local function format_kind(format)
+  local name=type(format)=='string' and format:upper():match('^(.-)%d*%.%d*$')
+  return name and format_kinds[name]
+end
+
+local function map_column(column)
+  local sas={type=column.type,length=column.length,format=column.format,informat=column.informat}
+  if column.type=='numeric' then
+    local kind=column.semantic_kind or format_kind(column.format) or format_kind(column.informat)
+    local units=temporal_units[kind]
+    if units then
+      sas.temporal={kind=kind,unit=units.unit,epoch=units.epoch}
+    end
+  end
+  return {name=column.name,position=column.varnum,spark_type=assert(spark_types[column.type]),sas=sas}
+end
+
+function M.field(dialect,value,column)
+  return 'CAST('..value..' AS '..column.spark_type..') AS '..dialect.quote_identifier(column.name)
+end
+
+function M.bind(dialect,outputs,clean)
+  local tables,projections,descriptors={},{},{}
+  local quote=dialect.quote_identifier
+  for _,output in ipairs(outputs) do
+    local name,columns,fields,parts={},{},{},{}
+    for part in output.name:gmatch('[^.]+') do
+      name[#name+1]=quote(part)
+      parts[#parts+1]=part
+    end
+    for i,column in ipairs(output.columns) do
+      local mapped=map_column(column)
+      columns[i]=mapped
+      fields[i]=M.field(dialect,'`__sas_output`.'..quote(mapped.name),mapped)
+    end
+    tables[#tables+1]={name_parts=parts,columns=columns}
+    local target=table.concat(name,'.')
+    projections[target]=table.concat(fields,', ')
+    descriptors[target]=columns
+  end
+  local adapter={}
+  for key,value in pairs(dialect) do adapter[key]=value end
+  local function wrap(create)
+    return function(target,query,...)
+      local fields=assert(projections[target],'No Spark output schema for '..target)
+      return create(target,'SELECT '..fields..'\nFROM (\n'..query..'\n) AS `__sas_output`',...)
+    end
+  end
+  adapter.create_table_as=wrap(dialect.create_table_as)
+  if dialect.replace_table_as then adapter.replace_table_as=wrap(dialect.replace_table_as) end
+  if clean then
+    adapter.project_output_field=function(target,i,name,expression)
+      local column=assert(descriptors[target] and descriptors[target][i],'Missing Spark output column')
+      assert(column.name==name,'Spark output projection differs from its descriptor')
+      return M.field(dialect,expression,column)
+    end
+    adapter.create_projected_table_as=dialect.create_table_as
+    adapter.replace_projected_table_as=dialect.replace_table_as
+  end
+  return adapter,tables
+end
+
+return M

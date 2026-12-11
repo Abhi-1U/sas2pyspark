@@ -1,0 +1,122 @@
+--- Compile the supported SAS character operations to Spark scalar expressions.
+local M={functions={}}
+local signatures={
+  SCAN={min=2,max=4,kinds={'character','numeric','character','character'},length=200},
+  SUBSTR={min=2,max=3,kinds={'character','numeric','numeric'},length='source'},
+  COMPRESS={min=1,max=3,kinds={'character','character','character'},length='source'},
+  CATX={min=2,max=32767,kinds={'character'},length=200},
+  INDEX={min=2,max=2,kinds={'character','character'}},
+  PRXMATCH={min=2,max=2,kinds={'character','character'}},
+}
+local classes={a='A-Za-z',d='0-9',s='\\x09-\\x0D ',p='\\x21-\\x2F\\x3A-\\x40\\x5B-\\x60\\x7B-\\x7E',
+  l='a-z',u='A-Z',x='0-9A-Fa-f',c='\\x00-\\x1F\\x7F',w='\\x20-\\x7E',
+  f='A-Za-z_',n='A-Za-z0-9_',h='\\x09'}
+
+local function constant(arg,reject,node)
+  if not arg then return nil end
+  if arg.kind~='literal' then reject(node,'FUNC-CHAR-CONSTANT','Expected a constant character option') end
+  return arg.value
+end
+
+local function char_class(chars,modifiers,allowed,reject,node)
+  local members={}
+  for offset=1,#chars do
+    local byte=chars:byte(offset)
+    if byte>127 then reject(node,'FUNC-CHAR-ASCII','Delimiter and character lists require ASCII') end
+    members[#members+1]=('\\x%02X'):format(byte)
+  end
+  for modifier in modifiers:gmatch('.') do
+    if classes[modifier] then members[#members+1]=classes[modifier]
+    elseif not allowed[modifier] then reject(node,'FUNC-CHAR-MODIFIER','Unsupported character modifier '..modifier) end
+  end
+  local keep=modifiers:find('k',1,true)
+  if #members==0 then return keep and '(?s:.)' or '(?!)' end
+  return (modifiers:find('i',1,true) and '(?i)' or '')..
+    '['..(keep and '^' or '')..table.concat(members)..']'
+end
+
+function M.resolve(node,name,arguments,resolve,reject)
+  local spec=signatures[name]
+  if #arguments<spec.min or #arguments>spec.max then reject(node,'FUNC-ARITY','Invalid '..name..' argument count') end
+  local args={}
+  for i,argument in ipairs(arguments) do
+    local arg=resolve(argument)
+    if arg.type.kind~=(spec.kinds[i] or 'character') then
+      reject(argument,'FUNC-TYPE',name..' argument '..i..' requires SAS '..(spec.kinds[i] or 'character'))
+    end
+    args[i]=arg
+  end
+  local extra={}
+  if name=='SCAN' or name=='COMPRESS' then
+    local scan=name=='SCAN'
+    local chars=constant(args[scan and 3 or 2],reject,node) or (scan and ' !$%&()*+,-./;<^|' or ' ')
+    local modifiers=(constant(args[scan and 4 or 3],reject,node) or ''):lower()
+    extra.pattern=char_class(chars,modifiers,{i=true,k=true,o=true,m=scan},reject,node)
+    extra.keep_empty=scan and modifiers:find('m',1,true)~=nil
+  elseif name=='PRXMATCH' then
+    local pattern=constant(args[1],reject,node)
+    local body,flags=pattern:match('^/(.*)/([imsx]*)$')
+    if not body or body:find('(?P',1,true) or body:find('(?(',1,true) or body:find('\\K',1,true) then
+      reject(node,'FUNC-PRX','Expected a Java-compatible SAS /pattern/ with optional i, m, s, or x flags')
+    end
+    extra.pattern=(flags~='' and '(?'..flags..')' or '')..body
+  end
+  local length=spec.length=='source' and args[1].type.length or spec.length
+  return {kind='call',function_id=name,args=args,
+    type=length and {kind='character',length=length} or {kind='numeric'},
+    resolved_signature=extra,span=node.span,semantics={replay_safe=true}}
+end
+
+local function str(sql) return "COALESCE("..sql..", '')" end
+
+function M.functions.SUBSTR(args)
+  local src,pos,len=table.unpack(args)
+  src=str(src)
+  pos='TRY_CAST('..pos..' AS INT)'
+  local rest='SUBSTRING('..src..', '..pos..')'
+  if len then
+    len='TRY_CAST('..len..' AS INT)'
+    rest='CASE WHEN '..len..' > 0 THEN SUBSTRING('..src..', '..pos..', '..len..') ELSE '..rest..' END'
+  end
+  return 'CASE WHEN '..pos..' >= 1 THEN '..rest.." ELSE '' END"
+end
+
+function M.functions.INDEX(args)
+  local source=str(args[1])
+  local excerpt="COALESCE(NULLIF("..args[2]..", ''), ' ')"
+  return "ELEMENT_AT(TRANSFORM(ARRAY(NAMED_STRUCT('source', "..source..", 'match_pos', INSTR("..
+    source..', '..excerpt..'))), location -> CASE WHEN location.match_pos = 0 THEN 0 '..
+    'ELSE OCTET_LENGTH(SUBSTRING(location.source, 1, location.match_pos - 1)) + 1 END), 1)'
+end
+
+function M.functions.CATX(args)
+  local fields={}
+  for i=2,#args do fields[#fields+1]="NULLIF(TRIM("..args[i].."), '')" end
+  return 'SUBSTRING(CONCAT_WS('..str(args[1])..', '..table.concat(fields,', ')..'), 1, 200)'
+end
+
+function M.functions.COMPRESS(args,node,ctx)
+  local pattern=ctx.dialect.render_literal(node.resolved_signature.pattern,{kind='character'})
+  return 'REGEXP_REPLACE('..str(args[1])..', '..pattern..", '')"
+end
+
+function M.functions.SCAN(args,node,ctx)
+  local spec=node.resolved_signature
+  local pattern=ctx.dialect.render_literal(spec.pattern,{kind='character'})
+  local src=str(args[1])
+  local index='TRY_CAST('..args[2]..' AS INT)'
+  local split='SPLIT('..src..', '..pattern..', -1)'
+  if not spec.keep_empty then split="FILTER("..split..", x -> x <> '')" end
+  return "COALESCE(SUBSTRING(TRY_ELEMENT_AT("..split..', NULLIF('..index..", 0)), 1, 200), '')"
+end
+
+function M.functions.PRXMATCH(args,node,ctx)
+  local pattern=ctx.dialect.render_literal(node.resolved_signature.pattern,{kind='character'})
+  return 'REGEXP_INSTR('..str(args[2])..', '..pattern..')'
+end
+
+function M.functions.SAS_RESIZE(args,node)
+  return 'RPAD(COALESCE('..args[1]..", ''), "..node.resolved_signature.length..", ' ')"
+end
+
+return M

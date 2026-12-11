@@ -1,0 +1,965 @@
+# sas2pyspark
+
+A Lua library for translating SAS DATA steps and procedures into SQL or a PySpark function. The public entry point is `require('sas2pyspark')`. A successful compilation returns ordered SQL statements and, for the PySpark target, Python source. Diagnostics carry original SAS byte spans.
+
+## Install and run
+
+Use Lua 5.3 or 5.4 with LPeg 1.0 or later. From the unpacked package directory, install with LuaRocks.
+
+```sh
+luarocks make
+```
+
+Run `./cli/sas2pyspark --help` from the source tree to see the CLI options. The
+Python distribution is also named `sas2pyspark`. Generated jobs import the
+runtime through `sas_runtime`.
+
+To use the source tree directly, set the module path before starting Lua.
+
+```sh
+export LUA_PATH='./src/?.lua;./src/?/init.lua;;'
+lua
+```
+
+```lua
+local sas2pyspark = require('sas2pyspark')
+local result = sas2pyspark.transpile([[
+  data adjusted;
+    set invoices;
+    net = amount - discount;
+    doubled = net * 2;
+    net = net + 1;
+    keep id net doubled;
+  run;
+]], {
+  dialect = 'postgres',
+  schema_provider = {
+    ['work.invoices'] = {
+      {name='id', type='numeric'},
+      {name='amount', type='numeric'},
+      {name='discount', type='numeric'},
+    },
+  },
+})
+
+if result.ok then
+  for _, statement in ipairs(result.sql.statements) do
+    print(statement.sql)
+  end
+else
+  for _, d in ipairs(result.diagnostics) do
+    local where = d.span and ('line %d, column %d'):format(d.span.start_line, d.span.start_col) or 'compiler'
+    print(where, d.code, d.message)
+  end
+end
+```
+
+For an invoice with amount 10 and discount 3, the output has net 8 and doubled 14. Each assignment reads the variable version available at that point in the SAS step.
+
+## Core language subset
+
+| Area | Public compiler behavior |
+| --- | --- |
+| DATA input and output | One new output table and either one unconditional SET input or a single implicit observation. Earlier outputs supply their schemas to later steps in the same program. |
+| Assignments | Numeric literals, parentheses, unary signs, addition, subtraction, multiplication and division. Zero divisors produce missing values. PostgreSQL and Spark also map overflowing binary arithmetic to ordinary missing. Character literals and references can be copied when established lengths agree. |
+| Filters | WHERE resolves input columns before DATA-step execution. Subsetting IF sees earlier assignments. Numeric comparisons involving SAS missing values use the explicit collapse policy. |
+| Projection | KEEP or DROP with explicit variable names. The output retains PDV column order. SAS name literals are decoded and SQL identifiers are quoted per dialect. |
+| DATA-step functions | Row-wise SUM and MEAN with numeric arguments and the collapse policy. A sum statement such as `total + amount;` needs retained state and receives a diagnostic. |
+| PROC SORT | An explicitly named input and a new `OUT=` table with ordinary BY keys. Input and output KEEP, DROP, and RENAME projections are supported. |
+| PROC SQL | Single-table SELECT and CREATE TABLE AS SELECT with named columns, aliases or `*`. The compiler expands the wildcard from the source schema. |
+| Dialects | PostgreSQL (`postgres` or `postgresql`), SQL Server (`sqlserver`), Oracle (`oracle`) and Snowflake (`snowflake`). SQL Server materializes with SELECT INTO. |
+
+The parser recognizes more syntax than the portable compiler can translate.
+The Spark section covers the supported ordered DATA-step operations.
+
+`PROC SORT` handles numeric BY keys on all targets and character BY keys on Spark.
+The generated query orders by the requested keys with SAS ordinary missing
+ordering. A consuming SQL query should use its own ORDER BY for row order.
+Spark supports stable deduplication when the input observation order is declared.
+
+## Spark SQL and PySpark 3.5
+
+Pass `dialect = 'spark'` or `dialect = 'pyspark'` to the same Lua API.
+Both targets expose `result.sql.statements` for `SparkSession.sql(statement)`.
+Execute each entry separately in order. The PySpark target additionally exposes
+`result.sql.python`, which defines a callable `run(spark)`. Two-level SAS dataset names are rendered as Spark
+namespace and table names in the active catalog. For example, `work.orders`
+resolves to `work`.`orders`. Load the source `.sas7bdat` data into Spark tables
+and pass their ordered SAS column metadata through `schema_provider`.
+
+```sh
+lua cli/sas2pyspark --input program.sas --schema inputs.csv --target pyspark --output generated.py
+```
+
+The CLI defaults PySpark jobs to the `minio-hive` profile. Pentaho can invoke the
+generated file directly. Supply `MINIO_ACCESS_KEY` and `MINIO_SECRET_KEY` in
+the driver environment. Set the partition columns for **each output table**
+using the names after lowercase normalization. For example, for a program
+that writes only `curated.daily_region_sales`:
+
+```sh
+export SAS2SQL_PARTITIONS='{"curated.daily_region_sales":["order_date"]}'
+spark-submit --packages org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.262 generated.py
+```
+
+The job configures Spark 3.5.1 with Hadoop AWS 3.3.4 and AWS SDK bundle
+1.12.262, uses path-style S3A at `http://minio:9000`, and registers external
+Hive Parquet tables at `s3a://warehouse/<database>/<table>` through
+`thrift://hive-metastore:9083`. Unqualified names use Spark's current database
+(initially `default`). Trino's Hive connector and Pentaho via Trino JDBC can
+then query the registered tables. Spark writes timestamps in microseconds
+and the standalone job uses UTC. The compiler retains SAS numeric dates and
+times as described in the output manifest.
+
+The writer checks the catalog location, storage format, schema and ordered
+partition keys before inserting in catalog column order. Supply complete
+contents for each partition represented in the input. An empty result leaves
+existing partitions in place. Hive requires at least one data column in
+addition to the partition columns. Each partition should have a single writer
+at a time. Plain Parquet on S3A has no transaction spanning a partition
+replacement or multiple output tables. The profile reports a compilation error for
+PROC APPEND because its SAS semantics would duplicate rows on replay.
+
+For Lua embedding, pass `spark_profile='minio-hive'` to generate the same
+job. Call its `run` with an existing MinIO/Hive SparkSession and an optional
+partition mapping:
+
+```python
+from generated import run
+
+queries = run(spark, partitions={"curated.daily_region_sales": ["order_date"]})
+```
+
+The Lua API defaults to its existing embedded runner, available from the CLI
+with `--spark-profile generic`. Explicit Iceberg, output-policy and persistent
+staging options retain their existing generic behavior.
+
+The function writes output tables and returns an ordered list of DataFrames for
+standalone PROC SQL SELECT queries. DATA steps, CREATE TABLE AS SELECT and
+PROC SQL NOPRINT produce no entries in that list. A program that only writes
+tables or captures macro variables returns `[]`. Scans, projections, filters, scalar assignments,
+aligned SET unions, and eligible counted DO steps can use the DataFrame API.
+They reuse the compiler's
+typed expressions via `F.expr` and `selectExpr`. One graph uses one execution
+path. Other stateful steps, procedure queries, staging, and Iceberg replacement use
+the Spark SQL renderer within the function. A statement failure stops the
+function. Tables already written are visible to the caller. Query DataFrames
+follow Spark's lazy execution model.
+
+Use `--output-format sql` to export SQL explicitly from either Spark target.
+
+### Local Docker lakehouse
+
+The [Docker Compose stack](docker/lakehouse/compose.yaml) runs Spark 3.5.1
+with Delta Lake 3.2.0, MinIO, Hive Metastore, PostgreSQL for metastore
+persistence, and Trino 474. Its named volumes and loopback ports are separate
+from other Compose projects.
+
+```sh
+docker compose -f docker/lakehouse/compose.yaml build
+docker compose -f docker/lakehouse/compose.yaml up -d --wait --wait-timeout 180
+bash docker/lakehouse/smoke-test.sh
+```
+
+| Local endpoint | Purpose |
+| --- | --- |
+| http://127.0.0.1:18080 | Trino SQL and web UI, with a catalog named `delta` |
+| http://127.0.0.1:19000 | MinIO S3 API |
+| http://127.0.0.1:19001 | MinIO console |
+
+The default MinIO user is `lakehouse` and the local development password is
+`local-lakehouse-dev`. Set `LAKEHOUSE_MINIO_USER` and
+`LAKEHOUSE_MINIO_PASSWORD` before startup to override them. Port overrides
+are `LAKEHOUSE_TRINO_PORT`, `LAKEHOUSE_S3_PORT`, and
+`LAKEHOUSE_CONSOLE_PORT`.
+
+The smoke test compiles a SAS job, writes its Delta tables to MinIO through
+Spark, then checks the results in Trino. To query that sample or open a
+PySpark shell with the same catalog settings, run:
+
+```sh
+docker compose -f docker/lakehouse/compose.yaml exec trino trino --execute \
+  'SELECT * FROM delta.lakehouse_smoke.totals'
+docker compose -f docker/lakehouse/compose.yaml exec spark pyspark
+```
+
+Use `docker compose -f docker/lakehouse/compose.yaml down` to stop the
+stack and retain its MinIO and PostgreSQL data.
+
+### PySpark 3.5.1 with Delta Lake on MinIO
+
+Select the opt-in Delta profile to generate a job that imports the companion
+Python package. The Lua API equivalent is
+`dialect='pyspark', spark_profile='minio-delta'`.
+
+```sh
+python -m pip install '.[delta]'
+lua cli/sas2pyspark --input program.sas --target pyspark \
+  --spark-profile minio-delta --output generated.py
+spark-submit --packages io.delta:delta-spark_2.12:3.2.0,org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.262 generated.py
+```
+
+The standalone job accepts these driver environment variables.
+
+| Setting | Use |
+| --- | --- |
+| `SAS_RUNTIME_WAREHOUSE` | Spark warehouse URI, for example `s3a://warehouse/delta`. |
+| `SAS_RUNTIME_METASTORE_URI` | Thrift URI of the Hive metastore used for persistent catalog registration. |
+| `MINIO_ENDPOINT` | Spark-reachable MinIO S3 endpoint. The session enables S3 path-style access. |
+| `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY` | Optional when Spark already has an S3A credentials provider. |
+| `SAS_RUNTIME_TIMEZONE` | Spark session time zone, defaulting to UTC. |
+| `SAS2SQL_PARTITIONS` | Optional JSON object of physical `schema.table` names to ordered partition columns. |
+
+You can also call `run(spark, partitions=...)` with an already configured
+Delta SparkSession. The Python profile executes SELECTs and publishes their
+outputs through `SasSession.write`. Generated output replaces the entire
+target table, including when the result is empty. The writer checks the
+existing Delta schema and any declared partition layout. Each commit covers
+one table. Use a single writer per target with this profile. PROC APPEND in
+generated Delta jobs is deferred pending a replay policy.
+
+On Trino 474, configure a catalog with `connector.name=delta_lake`,
+`hive.metastore.uri`, `fs.native-s3.enabled=true`, and the S3 endpoint,
+region, path-style access, and credentials for that catalog. The Trino endpoint
+must be reachable from Trino. Shared Hive metastore registration and reading
+existing Delta tables are covered by the [Trino 474 Delta connector
+documentation](https://raw.githubusercontent.com/trinodb/trino/474/docs/src/main/sphinx/connector/delta-lake.md)
+and [Trino 474 S3 configuration](https://raw.githubusercontent.com/trinodb/trino/474/docs/src/main/sphinx/object-storage/file-system-s3.md).
+
+The runtime is also callable directly from PySpark.
+
+```python
+from pyspark.sql import functions as F
+from sas_runtime import SasSession, functions as S
+
+sas = SasSession(spark)
+sas.libname("raw", "insurance")
+policies = sas.read("raw.policies")
+rated = policies.withColumn("premium", S.round(F.col("unrounded_premium"), 0.05))
+rated = rated.withColumn("renewal", S.intnx("year", F.col("inception"), 1, "same"))
+sas.write(rated, "insurance.rated_policies")
+```
+
+The initial Python function coverage includes numeric and rounding functions,
+row-wise missing handling and statistics, character and word operations,
+SAS numeric date/time functions, and date/datetime versions of DAY, WEEK,
+MONTH, QTR, SEMIYEAR, and YEAR intervals. The interval implementation supports
+multipliers, shifts, alignments, and discrete or continuous counts for these
+families. Character modifiers have an ASCII subset. Ordinary numeric missing
+uses Spark NULL. The Lua Spark SQL path still supplies the existing broader
+interval and format support, including PUT and INPUT. Functions in this release
+have Spark regression coverage for selected cases. SAS parity remains unverified.
+
+Run the Delta regression with the Delta JAR on Spark's classpath.
+
+```sh
+PYTHONPATH=. SPARK_LOCAL_IP=127.0.0.1 spark-submit --master 'local[2]' \
+  --packages io.delta:delta-spark_2.12:3.2.0 \
+  --conf spark.sql.shuffle.partitions=2 \
+  --conf spark.databricks.delta.snapshotPartitions=2 \
+  tests/integration/spark_delta_runtime.py
+```
+
+To run the same test on MinIO, add the matching S3A JARs and set
+`SAS_RUNTIME_TEST_MINIO_ROOT` to a test bucket or prefix. The test creates
+and removes its own unique subdirectory. Use an isolated Spark catalog for this
+test.
+
+### Clean Spark output
+
+Set `--spark-code-style clean` or pass `spark_code_style = 'clean'` to Lua.
+The default `raw` style remains available when comparing generated text.
+
+```sh
+lua cli/sas2pyspark --input program.sas --schema inputs.csv --target pyspark \
+  --spark-code-style clean --output generated.py
+```
+
+Clean mode names intermediate columns after the SAS variables they represent
+and labels stages such as input reads and MERGE. It binds the input and scaled
+value once in literal-unit ROUND while retaining the SAS rounding formula.
+Eligible row-level PROC SQL projections reference preceding `CALCULATED`
+columns by name. The compiler gives a producer an unambiguous intermediate
+name when a source column already uses its SAS name.
+
+The compiler also combines independent DataFrame assignments and removes an
+outer type-casting SELECT for eligible DATA-step writes and plain PROC SORT.
+Spark sort keys use explicit null placement and still order by the input
+values before the output casts. The formatter groups adjacent pass-through
+columns and separates long CASE branches and lambda bodies. Generated Python
+labels steps with SAS source lines and uses multiline SQL blocks where
+indentation is safe. Use `--target spark` with the same style for standalone SQL.
+
+Spark uses `CREATE TABLE ... USING PARQUET AS SELECT` by default. Set
+`spark_table_provider = 'iceberg'` for output in an Iceberg-enabled catalog.
+Set `spark_output_policy = 'replace'` with Iceberg to emit
+`CREATE OR REPLACE TABLE` for final outputs. The corresponding CLI options are
+`--spark-table-provider iceberg --spark-output-policy replace`.
+Use a Spark catalog that supports Iceberg replacement.
+In the Docker lakehouse, configure the Spark session for that catalog and set it
+as the active catalog before executing the generated statements.
+
+The Spark path supports the supplied examples for input and output
+KEEP/DROP/RENAME, input WHERE, aligned multi-table SET, conditional assignment
+to one variable, subsetting IF, and explicit OUTPUT. PROC SQL supports named
+sources, JOIN ... ON, DISTINCT, scalar temporal calls, HAVING, ORDER BY, UNION
+and UNION ALL.
+
+Copies, projections, input filters and independent assignments share a SELECT
+where possible. Aligned SET branches project directly into UNION ALL. Dependent
+assignments and filters that consume calculated columns retain their staging
+boundaries so successive SAS reads see the expected values.
+
+Spark DATA steps accept mixed `LENGTH` groups such as
+`length Deposit_ID Customer_ID 8 Customer_Name $40;`. Declare variables before
+their first definition. Numeric declarations use eight-byte SAS storage.
+Declarations over SET or MERGE inputs require matching types and lengths.
+
+An `IF ... THEN DO; ... END;` group can combine assignments, nested IFs and
+explicit OUTPUT. Assignments take effect in source order. Each OUTPUT captures
+the values at that statement, and the branch selection stays fixed for the group.
+Spark DATA steps support grouped FORMAT declarations, row-wise `NMISS` on numeric
+arguments, and `IN` lists of comma- or space-separated literals.
+
+Spark DATA steps and PROC SQL support `ROUND(value [, unit])`. The optional
+positive unit is the rounding multiple. For example, `ROUND(balance, 0.01)`
+rounds to cents, and the default unit rounds to a whole number. A missing
+argument or nonpositive unit supplied at runtime yields a missing result.
+
+### Counted DATA-step DO loops
+
+```sas
+data work.expanded;
+  set work.orders;
+  do visit = 1 to visits;
+    line_total = amount * visit;
+    output;
+  end;
+run;
+```
+
+`DO index=start TO stop [BY increment]` accepts integer literals or per-row
+numeric expressions for the bounds and increment. The increment defaults to
+1 and can be negative. The range includes its endpoint when the increment
+lands on it. Nested counted loops, sequential assignments, and conditional
+OUTPUT use the values at the point of execution. After a loop, its index
+holds the first value past the range, or its start value if it ran zero times.
+Spark uses `SEQUENCE` and a per-row accumulator by default. Set
+`spark_loop_strategy = 'auto'` or pass `--spark-loop-strategy auto` to emit
+`SEQUENCE` and `EXPLODE` directly for proven independent OUTPUT iterations.
+The PySpark target can compute the same accumulator with `withColumn` and
+expand an OUTPUT snapshot with `F.explode` when the DATA step has one output
+event. The independent expansion selected by `auto` uses the SQL path.
+The compiler keeps the accumulator when a later iteration reads a prior value,
+an OUTPUT snapshot can contain prior-iteration state, or code reads the PDV
+after the loop. For independent nested loops, each output query evaluates the
+bounds on the path to its own OUTPUT site. If a later path has invalid bounds,
+an earlier output table may already exist.
+
+Loop bounds must be exact integers with magnitude up to 9,007,199,254,740,991.
+Spark raises an execution error for invalid dynamic bounds or a zero step.
+WHILE/UNTIL, list ranges, LEAVE/CONTINUE and changes to an active loop index
+are outside the supported subset. Use a query with ORDER BY when consuming
+loop output in a specific order.
+
+### DATA-step arrays
+
+Both Spark SQL and PySpark support one-dimensional arrays in indexed
+`DO` loops. An array can refer to existing columns or declare new ones.
+Indexed writes update those columns immediately, and later reads and
+`OUTPUT` statements see the updated values.
+
+```sas
+data work.adjusted;
+  set work.sales;
+  array sales_by_month[*] jan feb mar;
+  do i = 1 to dim(sales_by_month);
+    sales_by_month[i] = coalesce(sales_by_month[i], 0) * 1.05;
+  end;
+  drop i;
+run;
+```
+
+Use `[*]` to infer the size, a fixed size, or explicit bounds such as
+`{0:11}`. Use `DIM`, `LBOUND`, and `HBOUND` in loop bounds. Element lists
+can contain names, numbered ranges like `sales1-sales12`, or previously
+defined variables selected by `_NUMERIC_`, `_CHARACTER_`, and `_ALL_`.
+Character members must share a storage width. Out-of-range dynamic
+subscripts raise a Spark execution error.
+
+`_TEMPORARY_` arrays stay out of the output schema. They can be updated in
+inputless DATA steps or used as read-only lookups in input-backed steps.
+Initialized named arrays are supported in inputless steps. Multidimensional
+arrays and array updates that require state across input observations are
+outside the supported subset.
+
+### Shared MERGE staging
+
+Set `spark_stage_run_id` or pass `--spark-stage-run-id <unique-run-id>` to
+materialize an eligible common MERGE prefix before writing its output tables.
+The run ID accepts 1–40 ASCII letters, digits, or underscores. This applies to
+branches with one OUTPUT event per target and uses a staging table in the
+first target's namespace. Execute the generated statements in order and stop
+on failure. The last statement drops the staging table after the final writes.
+If execution stops after staging, check which final tables were written.
+Use a fresh run ID for the retry or drop that run's staging table before
+retrying. Staging requires create and drop access in that namespace.
+
+### DATA-step iteration counter
+
+Spark SQL and PySpark support reading `_N_` as the one-based DATA-step
+iteration number. It counts rows admitted by input `WHERE`, including
+iterations later skipped by a subsetting `IF`. Counted `DO` loops and repeated
+`OUTPUT` statements in the same iteration share its value.
+
+```sas
+data work.numbered;
+  set work.orders;
+  iteration = _N_;
+run;
+```
+
+`_N_` is automatic and stays out of the output schema. Copy it to a named
+variable as shown to retain it. It can be used in executable expressions.
+Assignments to `_N_` and uses in input `WHERE` receive diagnostics.
+
+A single `SET` needs a verified input sequence, such as the column supplied
+by `--observation-order` or a sequence inherited from a prior PROC SORT.
+The compiler can read that sequence privately when SET excludes it with
+`KEEP=` or `DROP=`. Eligible two-input match MERGEs count the merged
+observations before any subsetting IF and also require a verified order.
+DATALINES uses the input ordinals, and a step without input uses 1.
+Concatenated SET inputs with `_N_` require a concatenation order and currently
+receive a diagnostic.
+
+### Running totals and BY-group flags
+
+```sas
+data work.totals;
+  set work.orders;
+  by region customer;
+  retain grand_total 100;
+  grand_total + amount;
+  if first.customer then total=0;
+  total + amount;
+  end_of_customer = last.customer;
+run;
+```
+
+A sum statement creates a numeric accumulator initialized to zero, with missing
+contributions counted as zero. Spark evaluates the cumulative sum over the
+observation sequence with an explicit `ROWS` frame. `RETAIN total 100;` sets an
+initial value before any rows are read. A single assignment or one-arm IF
+assignment before that accumulator's sum statement can reset it. An unconditional
+assignment resets it on every observation. The supported form has one
+unconditional sum statement per new accumulator and at most one reset before
+it. An intervening subsetting IF or OUTPUT receives a diagnostic.
+
+Outside sum statements, RETAIN supports numeric or character initial values,
+one overwrite, and carrying a value forward from one conditional assignment.
+A simple self-addition or subtraction such as `balance=balance+amount;` is
+also supported. The update can be wrapped in `ROUND` with a constant unit.
+A conditional reset before that update can share an `IF ... THEN DO` block
+with a sum-statement reset. Ordinary numeric missing propagates through
+subsequent balances until the next reset. Rounded updates replay each ordered
+prefix to preserve per-observation rounding, so large groups can be expensive.
+
+`LAG`, `LAGn`, `DIF`, and `DIFn` work in unconditional DATA-step assignments.
+Each call site reads its own queue in the observation sequence, even across BY
+boundaries. A subsetting IF before the assignment changes which rows reach the
+queue. Conditional and loop-scoped calls receive diagnostics.
+
+`FIRST.customer` and `LAST.customer` compare the `(region, customer)` prefix
+against the preceding or following observation. A change in region starts a
+new customer group. Numeric missing keys compare equal, and Spark compares
+character keys under SAS trailing-blank rules. Ordinary BY requires the
+declared source sort order. BY NOTSORTED keeps contiguous runs in original
+observation order, including a new run when the same key reappears.
+
+Provide the SAS row sequence as a real, non-null, unique numeric column whose
+ascending values give the original observation order.
+Use the physical sequence column name in `observation_order.key` and declare
+its provenance. For an ordinary BY, also list the source sort keys in order.
+PROC SORT can use this sequence for first-row deduplication even when an input
+`KEEP=` excludes the sequence column from the output.
+
+```lua
+observation_order = {
+  ['work.orders'] = {
+    key = 'obs_seq', stable = true, unique = true, source = 'metadata',
+    sorted_by = {'region', 'customer'},
+    synthetic = true,
+  },
+  ['work.customer_details'] = {
+    sorted_by = {'region', 'customer'},
+    unique_by = {'region', 'customer'},
+  },
+}
+```
+
+This metadata describes the order and key properties of the loaded SAS inputs.
+A descending sort key is written as `{name='customer', descending=true}`.
+The sequence must be available in the effective input projection. Use
+`drop obs_seq;` to omit it from DATA-step output. Use `ORDER BY` when a consuming
+query needs a particular row order.
+
+Set `synthetic=true` if the import added the sequence column outside the SAS
+record. PROC SORT NODUP then excludes it from record equality. A PROC SORT
+output carries its order forward when its projected columns still identify the
+sorted observations uniquely.
+
+### Common procedures
+
+| Procedure | Spark output |
+| --- | --- |
+| SORT | `DATA=`, `OUT=`, ordinary `BY` or `BY _ALL_`, and stable `NODUPKEY`, `NODUP` or `NODUPRECS`. NODUPKEY keeps the first row per key. NODUP compares adjacent records in sorted order. |
+| MEANS and SUMMARY | Explicit `VAR` and `OUTPUT OUT=` with optional BY, CLASS, NWAY, and MISSING. Provide output names for N, NMISS, SUM, MEAN, MIN, MAX, STD, VAR, and MEDIAN. With no explicit output statistics, the table includes default statistics under `_STAT_`. The table includes `_TYPE_` and `_FREQ_`. |
+| FREQ | One one-way or two-way `TABLES` request with `OUT=`; COUNT and PERCENT, optional MISSING and cross-tab OUTPCT. |
+| TRANSPOSE | Explicit `VAR`, one `ID`, optional BY and LET. Supply the ordered ID domain with final output column names. Spark checks unknown IDs and duplicate IDs within each group. LET selects the last occurrence using the declared observation order. |
+| APPEND | Appends DATA= to an existing BASE= with compatible descriptors. BASE= controls column order and storage attributes. BASE= variables absent from DATA= receive SAS missing values. |
+
+The procedure subset uses unformatted grouping keys for CLASS, FREQ, and
+TRANSPOSE ID. SAS options such as WEIGHT, FREQ weighting, multilabel formats,
+and APPEND FORCE receive diagnostics. [SAS PROC SORT duplicate behavior](https://support.sas.com/kb/1/566.html)
+
+For PROC TRANSPOSE, give the Lua API a map keyed by normalized source dataset
+and ID column.
+
+```lua
+transpose_domains = {
+  ['work.orders'] = {
+    year = {
+      {value=2024, column_name='_2024'},
+      {value=2025, column_name='_2025'},
+    },
+  },
+}
+```
+
+The CLI reads the same metadata using `--observation-order order.csv` and
+`--transpose-domains domains.csv`. The optional order fields are blank when
+unused. Use a pipe-separated column list and a leading minus for descending
+sort keys.
+
+```csv
+dataset,sequence,sorted_by,unique_by,synthetic
+work.orders,obs_seq,region|-customer,,true
+work.customer_details,,region|-customer,region|customer,
+```
+
+```csv
+dataset,id,type,value,column_name
+work.orders,year,numeric,2024,_2024
+work.orders,year,numeric,2025,_2025
+```
+
+### Macros and inline data
+
+Before parsing DATA steps and PROCs, both Spark targets expand macro calls
+from definitions in the source. Definitions and variable names are
+case-insensitive. Calls bind positional or named arguments and defaults,
+substitute references such as `&name.`, and can call other macros from
+their bodies. The expanded SAS is then compiled as one program.
+
+With `--spark-profile minio-hive`, numeric scalar literals supplied by a macro
+and references inside double-quoted string literals can become typed,
+keyword-only Python arguments. The generated job binds their values with
+`spark.sql(..., args=sql_parameters)`. For the pricing example:
+
+```python
+run(spark, partitions=layouts, sas_min_qty=2, sas_max_discount=0.10)
+```
+
+The same overrides work as application arguments after the script name in
+`spark-submit 01_pricing_X.py --sas-min-qty 2 --sas-max-discount 0.10`.
+Run the script with `--help` to list its parameters. Omitting an argument
+uses the corresponding module-level Python variable, such as `SAS_MIN_QTY`
+or `SAS_MAX_DISCOUNT`. Edit these assignments at the top of the generated script
+to set defaults for subsequent launches. Regenerating the script restores the
+values from SAS. Each distinct invocation of a parameterized
+branch such as `%tier_rule` can supply its own tier and rate. A macro whose
+entire expansion is an eligible ascending PROC SORT generates a reusable
+DataFrame function such as `macro_sort_by`.
+
+The parser tracks the origin of each scalar reference. A single-quoted
+`'Invalid price (&unit)'` stays literal. SAS identifiers, macro control flow,
+and expressions that determine the compiled program structure still resolve
+during compilation. Recompile after changing those. The raw SQL sidecar
+contains the compiled defaults.
+
+`%local` declares blank variables in the current call and shadows names
+in outer scopes. A declaration preserves any value already set in the
+current call, including parameters. `%let` updates the nearest existing
+variable or creates it in the current scope.
+
+The pre-pass supports `%if/%then/%else`, grouped and counted `%do/%end`,
+optional `%by`, and `%do %while(...)`. Conditions accept integer truth and
+scalar comparisons. Nested macro functions can use `%length(text)`,
+`%scan(text, index[, delimiters])` with ASCII delimiters, and
+`%eval(expression)` with decimal integers, parentheses, and `+ - * /`.
+`%sysfunc` supports `MDY(month,day,year)` with a four-digit year,
+`PUTN(value,DATE9.)`, and `COUNTW(text[,delimiters])` with ASCII delimiters.
+Macro quoting, indirect references, and SAS session-dependent macro functions
+receive diagnostics.
+
+`PROC SQL NOPRINT` can assign one unformatted numeric scalar to
+`INTO :name [TRIMMED]` in PySpark Python output. For example, a single
+`MAX(Order_Date)` without GROUP BY is evaluated before a later DATA step
+reads `&name` as a numeric operand. A missing scalar is carried as SQL NULL.
+Runtime values are unavailable to the compile-time macro pass, and the Spark
+SQL-only target diagnoses this form. For Lua API callers, the PySpark bundle
+sets `result.sql.requires_python` and its SQL statements contain runtime
+parameters. Execute `result.sql.python` for these programs.
+
+When expansion changes the source, `result.ast.expanded_source` contains the
+text fed to the parser. Each `result.ast.source_map` entry has
+`expanded_start`, `expanded_end`, `source_start`, and `source_end` byte offsets.
+`direct` identifies bytes copied verbatim. The compiler maps parser and
+semantic diagnostics back to the original SAS input.
+
+Spark supports DATALINES, DATALINES4, CARDS and CARDS4 with one list INPUT record
+per line. Whitespace is the default delimiter. Use `INFILE DATALINES DLM='|'
+DSD;` for quoted pipe-delimited data. `DSD` also handles empty fields. Use
+`TRUNCOVER` or `MISSOVER` to fill missing trailing fields on short lines.
+INPUT supports bare `$` and colon-modified character, date, and basic numeric
+informats such as `:$40.`, `:date9.`, and `:comma14.2`. Put any separate
+INFORMAT declaration before INPUT. Character data uses ASCII byte lengths.
+Use `:$CHAR3.` to keep a literal period as a character value padded to
+three bytes. With the ordinary `:$3.` informat, a lone period becomes blank.
+The compiler diagnoses unsupported input forms such as fixed-column input.
+
+```sas
+data work.example;
+  length city $12;
+  input id city $;
+  datalines;
+1 Boston
+2 Toronto
+;
+run;
+```
+
+Writing a Spark SQL or generic PySpark file also writes one CSV per block under
+`<output>.datalines/`. The files contain the SAS column names, typed input
+values, and an internal observation ordinal for order-sensitive SAS operations.
+Ordinary numeric missing values become empty CSV cells and SAS dates retain
+their numeric day counts. Spark SQL reads the file and parses the records with
+`FROM_CSV`. Eligible PySpark steps use `spark.read.schema(...).csv(...)`.
+[Spark 3.5 CSV reader options](https://spark.apache.org/docs/3.5.7/sql-data-sources-csv.html)
+
+```sh
+lua cli/sas2pyspark --input ../sas_sample/01_inputs.sas --target pyspark --output 01_inputs.py
+```
+
+The MinIO/Hive profile embeds typed DATALINES by default. Pass
+`--datalines-uri s3a://raw/import` to emit CSV sidecars with that runtime prefix.
+
+Use `--target spark --output 01_inputs.sql` for SQL. Programs with only inline
+inputs can omit `--schema`. The default paths are absolute local file URLs.
+Use `--datalines-dir` to choose where the compiler writes the CSVs. For a
+distributed Spark run, use `--datalines-uri` to point the generated code at a
+directory accessible to the cluster, and copy the emitted CSVs there with
+their original filenames. Plain standard output uses inline VALUES unless you
+specify `--datalines-dir`.
+
+For Lua embedding, set `spark_datalines_uri` to enable CSV output and write
+each entry's `content` from `result.sql.datalines_files` at its indicated
+`path`. Each entry also has a filename in `name`. The Lua API performs no
+file writes and retains inline VALUES by default.
+
+### Row-wise functions
+
+Both Spark targets support explicit argument lists for `MIN`, `MAX`,
+`COALESCE`, `COALESCEC`, `SUM`, `MEAN`, `N`, `NMISS`, `CMISS`, and
+`RANGE` in DATA steps and PROC SQL. For example, `min(rate, 0.15)` caps a
+rate at 0.15 and returns 0.15 if the rate is missing. `coalesce(rate, 0)`
+supplies a default. Ordinary numeric missing values map to Spark NULL.
+`COALESCEC` skips blank strings and honors the declared DATA-step target
+length, with a default of 200. PROC SQL also accepts character arguments
+to `COALESCE` when all arguments have the same SAS type.
+
+In PROC SQL, `min(rate)`, `max(rate)`, `sum(rate)`, `mean(rate)`,
+`n(rate)`, `nmiss(rate)`, and `range(rate)` summarize rows across the
+current group or query. Their multi-argument forms operate on the current
+row and can also be nested in aggregate calls, as in `max(min(rate, 0.15))`.
+Use comma-separated arguments. [SAS PROC SQL summary functions](https://support.sas.com/documentation/cdl/en/sqlproc/63043/HTML/default/p0xwc73ekemkapn1byhceqrwrisb.htm)
+
+### Character functions, formats, and informats
+
+The Spark SQL target implements SCAN, SUBSTR on the right-hand side, COMPRESS,
+CATX, INDEX, and PRXMATCH in DATA steps and PROC SQL. Its SCAN and COMPRESS
+support a subset of SAS modifiers with constant character lists. Its CATX
+accepts character arguments. Its PRXMATCH accepts a constant SAS `/pattern/`
+with Java-compatible syntax and optional `i`, `m`, `s`, or `x` flags.
+INDEX returns a one-based byte offset for UTF-8 text and zero when there is no
+match. Spark string literals preserve SAS text such as `'${name}'` regardless
+of Spark SQL variable substitution.
+
+PUT and INPUT accept constant SAS format specifications such as `date9.`,
+`yymmdd10.`, `comma14.2`, and `$char12.`. PROC FORMAT VALUE and INVALUE
+definitions support exact values, inclusive ranges, and OTHER. The compiler
+emits CASE expressions for custom mappings. An undefined format,
+overlapping ranges, or an unsupported format option receives a diagnostic.
+DATA-step FORMAT and INFORMAT declarations are available to downstream
+steps and are recorded in the output manifest alongside storage metadata.
+
+### Python-backed SAS functions
+
+The PySpark Python target registers the required `sas_runtime` functions
+at the start of each generated job. The same scalar calls work in DATA-step
+expressions and PROC SQL, including nested calls and predicates. The Python
+package must be available on the Spark driver and executors. Use
+`from sas_runtime import functions as S` to call the functions directly with
+PySpark Columns or Python literals. SQL-only export is unavailable for jobs
+that use these Python-backed functions.
+
+| Family | Supported calls |
+| --- | --- |
+| Numeric and rounding | `MOD`, `MODZ`, `DIVIDE`, `FUZZ`, `TRUNC`, `COMPFUZZ`, `CONSTANT`, `ROUNDE`, `ROUNDZ`, `INTZ`, `CEIL`, `CEILZ`, `FLOOR`, `FLOORZ`, `FACT`, `GAMMA`, `LGAMMA`, `DIGAMMA`, `TRIGAMMA`, `BETA`, `LBETA`, `ERF`, `ERFC`, `AIRY`, `DAIRY` |
+| Calendar | `YYQ`, `DATEJUL`, `JULDATE`, `JULDATE7`, `QTR`, `WEEK`, `DATDIF`, `YRDIF`, `NWKDOM`, `HOLIDAY`, IANA-based `TZONEID`, `TZONENAME`, `TZONEOFF`, `TZONES2U`, `TZONEU2S` |
+| Intervals | Column-valued `INTNX`/`INTCK` interval names or options for DAY, WEEK, MONTH, QTR, SEMIYEAR, YEAR and their DT forms. The same families underpin `INTTEST`, `INTCYCLE`, `INTSHIFT`, `INTSEAS`, `INTINDEX`, `INTCINDEX`, `INTFMT`, `INTFIT`, and `INTGET`. Existing literal intervals retain the broader native Lua coverage. |
+| Character | `LEFT`, `RIGHT`, `TRIM`, `TRIMN`, `STRIP`, `UPCASE`, `LOWCASE`, `PROPCASE`, `CAT`, `CATS`, `CATT`, `CATX`, `CATQ`, `LENGTH`, `LENGTHN`, `LENGTHC`, `LENGTHM`, `SCAN`, `COMPRESS`, `SUBSTR`, `SUBSTRN`, `SUBPAD`, `CHAR`, `FIRST`, `REPEAT`, `REVERSE`, `TRANWRD`, `TRANSTRN`, `TRANSLATE`, `COMPBL`, `IFC`, `CHOOSEC`. `COALESCEC` and `MISSING` use native Spark expressions. |
+| Search, comparison and encoding | `INDEX`, `INDEXC`, `INDEXW`, `FIND`, `FINDC`, `FINDW`, `COUNT`, `COUNTC`, `COUNTW`, `VERIFY`, `COMPARE`, `COMPLEV`, `COMPGED`, `SPEDIS`, `SOUNDEX`, `QUOTE`, `DEQUOTE`, `BYTE`, `RANK`, `COLLATE`, URL and HTML encode/decode. `INDEX` uses a native Spark expression. |
+| Character classes and Unicode | ASCII `ANY*` and `NOT*` position functions. Unicode `KLENGTH`, `KLENGTHB`, `KSUBSTR`, `KSUBSTRB`, `KUPCASE`, `KLOWCASE`, `KPROPCASE`, `KINDEX`, `KINDEXC`, `KVERIFY`, `KSCAN`, `KCOUNTW`, `KCOMPRESS`, `KTRANSLATE`, `KTRANWRD`, `KTRIM`, `KTRIMN`, `KSTRIP`, `KLEFT`, `KRIGHT`, `KBYTE`, `KRANK`, `KCVT` |
+| Regular expressions | Portable `PRXCHANGE` and `PRXMATCH` with patterns or job-scoped handles, `PRXPARSE` with a compile-time pattern, and top-level CALL `PRXCHANGE`, `PRXSUBSTR`, `PRXNEXT`, and `PRXPOSN`. Supported adjacent same-row matches also enable `PRXPOSN` and `PRXPAREN`. In the direct Column API, `S.prxparse("s/a/b/")` validates a literal pattern. `S.prxparen` takes an explicit pattern and source. |
+
+Coverage follows Spark's double and UTF-8 string representation. Exceptional
+`DIVIDE` values use ordinary NULL. Numeric fuzzing, calendar edge cases,
+and locale-dependent character behavior have no SAS comparison fixtures yet.
+The date kernels use Gregorian years supported by Python and the compiler's
+existing two-digit cutoff of 1920. The interval inference functions cover
+common calendar fits. `KCVT` validates text against the named codecs and
+returns Unicode text. `SCAN`, `COUNTW`, `COMPRESS`, and the `FIND` family
+accept dynamic modifiers and character lists in their applicable argument
+positions. The `O` modifier only has equivalent results when its inputs stay
+constant. `LENGTHC` and `LENGTHM` use declared SAS byte widths when available.
+The CAT family supports numeric items with approximate `BEST12.` formatting.
+`COMPGED` uses fixed default costs. Encoding and locale rules, SAS log notes,
+and `_ERROR_` side effects have limited coverage.
+
+Custom `INTERVALDS` calendars, regex state across observations, `PRXFREE`,
+`PRXDEBUG`, and extended `CALL PRXCHANGE` output arguments are still pending. Counted
+DATA-step folds reject Python-backed calls inside their Spark lambda body.
+For in-place string replacement, use SAS's `substr(variable, position[, length]) = replacement`
+syntax or the Python equivalent `S.substr_assign(value, position, replacement, length=None, width=None)`.
+[SAS left-hand SUBSTR reference](https://support.sas.com/documentation/cdl/en/lefunctionsref/63354/HTML/default/p0uev77ebdwy90n1rsd7hwjd2qc3.htm)
+
+The integration test is `tests/integration/spark_runtime_functions.py`.
+It checks the compiler/runtime registry, executes generated DATA-step and
+PROC SQL calls, and exercises the standalone Column API with Spark 3.5.1
+and Delta 3.2.0.
+
+### Two-input DATA-step MERGE
+
+```sas
+data work.enriched;
+  merge work.orders(in=has_order) work.customer_details(in=has_customer);
+  by region customer;
+  if has_order;
+  found_customer=has_customer;
+run;
+```
+
+This SAS left-merge form emits a Spark LEFT JOIN. Repeated left keys retain
+their rows, and unmatched left rows receive missing values for right-side
+columns. Bare `MERGE ...; BY ...;` uses a FULL OUTER JOIN and also keeps
+right-only keys. When a left merge reads a flag for a shorter BY prefix,
+the compiler includes right-only rows while computing boundaries, then
+applies the left-side filter.
+
+Each input can supply a temporary numeric `IN=` flag for presence in the BY
+group. Both inputs require matching BY column types and sort metadata. An earlier
+`PROC SORT ... OUT=...` in the same program supplies its BY metadata.
+The right input must be declared unique under SAS key equality through
+`unique_by`. PROC SORT carries declared source uniqueness through projections
+that retain every column in the unique key.
+The workspace CLI can also check right-side uniqueness at execution on Spark
+when the compiler has no trusted key metadata. The generated MERGE query
+raises a database error for duplicate right BY keys, including missing keys
+that compare equal in SAS. Lua callers can enable this with
+`check_merge_uniqueness=true`. BY sort metadata is still required.
+Non-BY columns must have distinct names across inputs. If both tables carry
+an import sequence column, omit it from the right input projection or rename it.
+
+### PROC SQL formats, computed groups, and summary remerge
+
+Use `FORMAT=` after a SELECT item, including a computed alias. The compiler
+preserves display formats as column metadata for downstream SAS steps in the
+same compilation. SQL values retain their SAS storage units.
+
+In Spark, `GROUP BY CALCULATED alias` resolves to the corresponding SELECT
+expression even if an input column has the same name. With summary functions,
+that expression supplies the grouping key. A GROUP BY without a summary
+orders detail rows and preserves duplicates. An explicit ORDER BY controls
+the result order when present.
+
+```sas
+proc sql;
+  select order_id, visit, region, line_total,
+         sum(line_total) as region_total,
+         case region when 'NW' then 'West' else 'Other' end as market,
+         case when line_total >= mean(line_total) then 1 else 0 end as at_least_average
+  from work.expanded
+  group by region
+  order by order_id, visit;
+quit;
+```
+
+Both searched and simple CASE expressions support nesting. Simple CASE uses
+SAS equality for ordinary numeric missing values and padded character values.
+An omitted ELSE produces numeric missing or a character blank of the inferred
+length.
+
+Summary queries that need SAS remerge keep the detail rows and compute summaries
+with `OVER (PARTITION BY ...)`, or `OVER ()` for the whole filtered source.
+HAVING applies after the remerge. Summary-only queries use regular aggregation.
+Supported functions include COUNT, N, FREQ, NMISS, SUM, AVG, MEAN, MIN, MAX,
+RANGE, STD and VAR. Remerge supports DISTINCT arguments for COUNT, N, FREQ,
+NMISS, SUM, AVG, MEAN, MIN, MAX and RANGE.
+
+[SAS PROC SQL summary functions and remerge](https://support.sas.com/documentation/cdl/en/sqlproc/63043/HTML/default/n123fsko39j44pn16zlt087e1m2h.htm)
+
+### Temporal storage
+
+| SAS value | Spark representation |
+| --- | --- |
+| Date | Numeric days from 1960-01-01 |
+| Datetime | Numeric seconds from 1960-01-01 00:00:00, including fractional seconds |
+| Time | Numeric seconds since midnight, including fractional seconds |
+| Ordinary missing | SQL NULL |
+
+Load external temporal columns in these numeric SAS units. Temporal arithmetic
+uses the SAS units, so adding one to a date adds a day and adding one to a
+datetime adds a second. Simple DATA-step FORMAT statements are accepted as SAS
+display declarations. To display a stored SAS date with a Spark DATE type, use
+`date_add(DATE '1960-01-01', CAST(sas_date AS INT))` in the consuming query.
+
+Supported calls include DATE/TODAY, DATETIME, TIME, MDY, HMS, DHMS, DATEPART,
+TIMEPART, YEAR, MONTH, DAY, WEEKDAY, HOUR, MINUTE, and SECOND. WEEKDAY numbers
+Sunday as 1 and Saturday as 7. INTCK and INTNX support the built-in calendar
+families DAY, WEEK, WEEKDAY, TENDAY, SEMIMONTH, MONTH, QTR, SEMIYEAR, and YEAR,
+plus WEEKV, YEARV, the R445/R454/R544 retail month, quarter, and year families,
+and HOUR, MINUTE, and SECOND. Date intervals also accept DT-prefixed datetime
+forms. The compiler supports interval multipliers, shift indexes, alternate
+WEEKDAY weekends, discrete and continuous counts, and beginning, middle, end,
+and same alignment. The native interval path uses compile-time names, methods,
+and alignments. Supported subsets with column-valued options use the Python
+path described above. Custom INTERVALDS calendars receive a diagnostic.
+[SAS interval definitions](https://documentation.sas.com/api/docsets/etsug/15.2/content/intervals.pdf?locale=zh-TW)
+DATE/TODAY, DATETIME and TIME use the Spark session time zone for the local clock.
+Two-digit years use the existing lexer YEARCUTOFF value (1920). Use four-digit
+years when the source session has a different cutoff.
+
+See the [Spark 3.5.7 SQL functions](https://spark.apache.org/docs/3.5.7/api/sql/index.html)
+and [Spark CTAS reference](https://spark.apache.org/docs/3.5.7/sql-ref-syntax-ddl-create-table-datasource.html).
+
+## Metadata and API
+
+- An external table needs an ordered column list. Use `numeric` for SAS numeric storage and `character` with a positive `length` for character data. A provider can be a lookup table, a function receiving a normalized dataset reference, or an object with `get_schema(ref)`. Lookup tables accept lowercase keys such as `work.invoices` or `invoices`.
+- Supply the physical column spelling in the schema and the physical spelling of external table names in the source. Quoted identifiers preserve case by default. A one-level SAS name resolves to an unqualified SQL table. A two-level external name resolves to a SQL schema and table.
+- Numeric input is assumed to be loaded as finite SAS-compatible numbers with ordinary missing represented by SQL NULL. Character input should already carry its SAS values. Storage encodings for special missings, character transcoding, SAS truncation/padding and exceptional floating-point overflow are outside the verified subset. FORMAT and INFORMAT metadata do not apply display formatting in the database.
+- Under the default `missing_policy='preserve'`, Spark supports ordinary numeric missing as SQL NULL and applies SAS comparison rules. Special missing values such as `.A` still require a separate encoding or explicit collapse with `missing_policy='collapse', strict=false`, which produces a warning.
+- Generated statements assume new output tables. Execute them in bundle order. In-place updates and repeated destinations require a replacement strategy. SQL tables have no inherent observation order.
+- `sas2pyspark.new(options)` returns a reusable compiler. `transpile(source, {stop_after='analyze'})` returns intermediate artifacts, including `ast` and `semantic`. The other stop points are `parse`, `lower`, `optimize` and `emit`. Standalone phase functions return an artifact and a diagnostic list. `ast.units` contains source steps. Spans use one-based byte offsets with an exclusive end.
+- Check `result.ok` before using `result.sql.statements`. The compiler generates SQL for the caller to execute. The built-in phases require valid predecessor artifacts. Injected phase adapters remain available through `modules` for embedding and debugging.
+
+### Verify output schemas
+
+The workspace CLI accepts an expected descriptor CSV in addition to the input
+schema. Use the expected CSV to describe every table created by this invocation.
+For a single pipeline stage, include that stage's outputs. Each CSV uses
+`libname,memname,name,type,length,varnum`, as in a SAS metadata export.
+Writing SQL to a file uses LuaFileSystem. Use `--output -` for standard output.
+
+```sh
+lua cli/sas2pyspark --input program.sas --schema inputs.csv --target spark \
+  --verify-schema expected_outputs.csv --output result.sql
+```
+
+The compiler compares the complete set of output tables, column spelling, column
+order, SAS storage type, and byte length. It resolves unqualified members to WORK,
+matches dataset names case-insensitively, and uses eight bytes when a numeric
+length is unspecified. Verification errors stop compilation before SQL emission.
+An existing output file stays intact if verification fails.
+
+To compare two descriptor exports directly, use the same CLI without a SAS
+source program.
+
+```sh
+lua cli/sas2pyspark --actual-schema schema_actual.csv --verify-schema schema.csv
+```
+
+In Lua, pass `expected_schema` to `sas2pyspark.transpile` as a map of dataset names
+to ordered descriptors. Inspect the derived map at `result.semantic.output_schema`.
+Call `sas2pyspark.verify_schema(actual, expected)` to compare descriptor maps
+directly. It returns a Boolean followed by a list of diagnostics.
+
+### Verify Spark storage types
+
+Spark table writes apply an ordered final projection. SAS numeric columns use
+`DOUBLE`, including date, time, and datetime columns in SAS units. Character
+columns use `STRING`, and Boolean projections use `BOOLEAN`. SAS lengths and
+formats are preserved in `result.sql.output_manifest`. The manifest records
+temporal units and epochs when the source type, an expression, or a recognized
+SAS format makes them known. For external columns described only as numeric,
+use `date`, `time`, or `datetime` in the input CSV when those units are known.
+
+Export the manifest with the same compilation options used to generate the SQL.
+
+```sh
+lua cli/sas2pyspark --input program.sas --schema inputs.csv --target spark \
+  --output-format manifest --output output-schema.json
+```
+
+After executing the SQL, run `spark-submit cli/verify_spark_schema.py output-schema.json`
+with the same Spark catalog configuration used to create the tables. Use
+`--database` if the SQL used a different current database for unqualified
+tables. For sessions with an in-memory catalog, import `verify(spark, manifest)`
+from `cli/verify_spark_schema.py` and call it in the same session. The verifier
+checks table existence and exact column names, order, and physical types.
+The command exits with status 1 on a mismatch.
+
+## Verification
+
+Run the Busted suite from the package root.
+
+```sh
+luarocks install busted
+LUA_PATH='./src/?.lua;./src/?/init.lua;;' busted tests
+```
+
+The tests include the original lexer and mock-façade contracts plus end-to-end tests that load the real phases. A separate PostgreSQL fixture verifies values, duplicate counts, missing values, output column order and numeric types. It uses connection-local temporary tables. Set the usual PostgreSQL connection environment for a database where you can create temporary tables, then run the following in Bash.
+
+```sh
+set -o pipefail
+lua tests/integration/postgres_rows.lua | psql -X --set=ON_ERROR_STOP=1
+```
+
+The row fixture was executed on PostgreSQL 14.24. SQL Server, Oracle and Snowflake have SQL-generation tests. Live execution on those systems and comparisons with a SAS runtime are outstanding.
+
+Run the extension row checks from the compiler directory with Lua, LPeg,
+PySpark 3.5.7 and Java 11.
+
+```sh
+SPARK_LOCAL_IP=127.0.0.1 python3 tests/integration/spark_minio_hive.py
+SPARK_LOCAL_IP=127.0.0.1 python3 tests/integration/spark_extensions.py
+SPARK_LOCAL_IP=127.0.0.1 python3 tests/integration/spark_shared_targets.py
+SPARK_LOCAL_IP=127.0.0.1 python3 tests/integration/spark_datalines_csv.py
+```
+
+The packaged `spark-output-tests` directory also contains the supplied SQL
+comparison and Spark row suites, with updated order and MERGE diagnostics.
+Follow its README to run the full regression suite.
+
+## Package layout and review findings
+
+All modules live under `src/sas2pyspark/` and keep the `sas2pyspark.*` namespace. The rockspec discovers modules under `src/`. Tests live under `tests/`. The supplied archive did not declare a license.
+
+| Original issue | Correction |
+| --- | --- |
+| Default compilation stopped at a missing analysis method. The façade also referenced nonexistent optimizer, emitter and registry paths. | The public API now runs the real phases. Cross-phase fixtures exercise the default configuration. |
+| The DATA-step expression parser contained SQL-emission functions. | A bounded expression parser builds AST nodes using the shared LPeg identifier and literal patterns. |
+| The top-level parser and AST visitor expected different root fields and node tags. Invalid source could call a missing constructor. | The parser supplies traversable nodes and uses a registered unsupported node for recovery. |
+| PROC SQL could read tokens from the next step, and malformed parenthesized expressions could raise a Lua exception. | Subparsers receive their step boundary, and malformed expressions produce source diagnostics. |
+| Dialects exposed instance methods and statement arrays while the emitters expected bound functions and SQL strings. | A registry bridges quoting, typed literals, numeric operations and materialization. |
+| The DATA-step emitter could skip non-DATA steps in a mixed program. | The program emitter dispatches each subgraph in order and discards partial output after an emission error. The standalone DATA-step emitter diagnoses a mixed IR program. |

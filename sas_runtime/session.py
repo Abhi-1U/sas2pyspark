@@ -1,0 +1,128 @@
+"""Dataset resolution and transactional Delta writes for generated PySpark jobs."""
+
+import json
+import os
+import re
+from collections.abc import Mapping
+
+from pyspark.sql import SparkSession
+
+
+_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
+
+
+def _identifier(name):
+    if not isinstance(name, str) or not _IDENTIFIER.fullmatch(name):
+        raise ValueError(f"Invalid Delta catalog identifier: {name!r}")
+    return chr(96) + name + chr(96)
+
+
+def create_delta_session():
+    """Build a Spark session with Delta and optional S3A/Hive configuration.
+
+    Supply the Delta and matching Hadoop AWS JARs through spark-submit.
+    Spark's Hadoop configuration can provide credentials or credential providers.
+    """
+    builder = (
+        SparkSession.builder.appName("sas2pyspark-delta")
+        .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
+        .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
+        .config("spark.sql.session.timeZone", os.environ.get("SAS_RUNTIME_TIMEZONE", "UTC"))
+    )
+    settings = {
+        "SAS_RUNTIME_WAREHOUSE": "spark.sql.warehouse.dir",
+        "SAS_RUNTIME_METASTORE_URI": "spark.hadoop.hive.metastore.uris",
+        "MINIO_ENDPOINT": "spark.hadoop.fs.s3a.endpoint",
+        "MINIO_ACCESS_KEY": "spark.hadoop.fs.s3a.access.key",
+        "MINIO_SECRET_KEY": "spark.hadoop.fs.s3a.secret.key",
+    }
+    for env, key in settings.items():
+        if env in os.environ:
+            builder = builder.config(key, os.environ[env])
+    endpoint = os.environ.get("MINIO_ENDPOINT")
+    if endpoint:
+        builder = builder.config("spark.hadoop.fs.s3a.path.style.access", "true")
+        if endpoint.startswith("http://"):
+            builder = builder.config("spark.hadoop.fs.s3a.connection.ssl.enabled", "false")
+    if os.environ.get("SAS_RUNTIME_METASTORE_URI"):
+        builder = builder.enableHiveSupport()
+    return builder.getOrCreate()
+
+
+class SasSession:
+    """Resolve SAS names in Spark's active catalog and manage Delta tables."""
+
+    def __init__(self, spark, partitions=None):
+        self.spark = spark
+        self._libraries = {}
+        if partitions is None:
+            partitions = json.loads(os.environ.get("SAS2SQL_PARTITIONS", "{}"))
+        if not isinstance(partitions, Mapping):
+            raise ValueError("SAS2SQL_PARTITIONS must be a JSON object keyed by schema.table")
+        self._partitions = {}
+        for name, columns in partitions.items():
+            if not isinstance(name, str) or not isinstance(columns, (list, tuple)):
+                raise ValueError("Partition layouts require schema.table keys and lists of column names")
+            schema, table = self._resolve(name)
+            if any(not isinstance(column, str) for column in columns):
+                raise ValueError(f"Invalid partition layout for {name}")
+            keys = [column.lower() for column in columns]
+            if len(set(keys)) != len(keys):
+                raise ValueError(f"Duplicate partition columns for {name}")
+            self._partitions[(schema.lower(), table.lower())] = keys
+
+    def libname(self, library, schema):
+        """Bind a SAS libref to a schema in the active Spark catalog."""
+        _identifier(library)
+        _identifier(schema)
+        self._libraries[library.lower()] = schema
+
+    def _resolve(self, dataset):
+        parts = dataset.split(".")
+        if len(parts) == 1:
+            parts.insert(0, self.spark.catalog.currentDatabase())
+        if len(parts) != 2:
+            raise ValueError(f"Expected a one- or two-level SAS dataset: {dataset!r}")
+        schema, table = parts
+        _identifier(schema)
+        _identifier(table)
+        return self._libraries.get(schema.lower(), schema), table
+
+    def read(self, dataset):
+        return self.spark.table(".".join(map(_identifier, self._resolve(dataset))))
+
+    def write(self, frame, dataset, *, mode="create"):
+        """Create or fully replace a Delta table. Scope and retries are per table."""
+        if mode not in {"create", "replace"}:
+            raise ValueError(f"Unsupported SAS Delta write mode: {mode!r}")
+        schema, table = self._resolve(dataset)
+        target = ".".join(map(_identifier, (schema, table)))
+        configured_keys = self._partitions.get((schema.lower(), table.lower()))
+        target_exists = self.spark.catalog.tableExists(target)
+        if len({column.lower() for column in frame.columns}) != len(frame.columns):
+            raise ValueError(f"Ambiguous output columns for {dataset}")
+        if target_exists and mode == "create":
+            raise ValueError(f"Target dataset already exists: {dataset}")
+        if target_exists:
+            detail = self.spark.sql(f"DESCRIBE DETAIL {target}").first()
+            if detail is None or detail["format"] != "delta":
+                raise ValueError(f"Existing target {dataset} must be a Delta table")
+            if configured_keys is not None and configured_keys != [
+                column.lower() for column in detail["partitionColumns"]
+            ]:
+                raise ValueError(f"Existing Delta partition layout differs for {dataset}")
+            existing = self.spark.table(target)
+            if existing.dtypes != frame.dtypes:
+                raise ValueError(f"Existing Delta column names, order or types differ for {dataset}")
+            (frame.write.format("delta").mode("overwrite")
+             .option("partitionOverwriteMode", "static").save(detail["location"]))
+            self.spark.catalog.refreshTable(target)
+            return
+        self.spark.sql(f"CREATE SCHEMA IF NOT EXISTS {_identifier(schema)}")
+        writer = frame.write.format("delta").mode("error")
+        if configured_keys:
+            names = {column.lower(): column for column in frame.columns}
+            if any(key not in names for key in configured_keys) or len(configured_keys) == len(names):
+                raise ValueError(f"Invalid Delta partition columns for {dataset}: {configured_keys}")
+            writer = writer.partitionBy(*(names[key] for key in configured_keys))
+        writer.saveAsTable(target)

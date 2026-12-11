@@ -1,0 +1,409 @@
+--- PROC SORT SQL emitter. Accepts validated, SQL-neutral Sort IR only.
+---
+--- IR contract (all identifiers are strings or {raw=...} objects):
+---   kind = "ProcSort", validated = true, support_level = 1|2,
+---   source = { name = "schema.input" },
+---   target = { name = "schema.output", mode = "create"|"replace" },
+---   columns = {"id", "amount", ...}, -- final projection, after dataset options
+---   by = {
+---     { column = "id", direction = "ASC"|"DESC",
+---       missing = { policy = "first"|"last"|"sas",
+---                   rank_expr = <semantic expression IR> } }, ...
+---   },
+---   nodupkey = false,
+---   stable_sequence = {column="__sas_observation_number", unique=true,
+---                      nonnull=true, represents_input_order=true},
+---   preserve_sequence = false, -- only if a later stage explicitly needs it
+---   sequence_output_column = "__sas_observation_number" [when preserved],
+---   output_order_contract = false [true only with dialect-backed proof],
+---   span = <source span>.
+---
+--- Expressions are NEVER raw SQL. A dialect must implement render_expr(expr).
+--- If special numeric missing ranks are present, semantic lowering must provide
+--- a rank_expr (and a compatible partition expression for NODUPKEY, if needed).
+---
+--- Dialect contract:
+---   quote_identifier(segment) -> SQL-quoted segment
+---   render_expr(expression_ir) -> SQL expression
+---   render_create_table_as(target_quoted, select_sql) -> SQL statement
+---   render_replace_table(target_quoted, select_sql, ir) -> SQL statement(s)
+---       Required for overwrite. Must be transactional/atomic per caller policy.
+---   Optional render_partition_key(key, base_expression) -> SQL expression
+---   Optional supports_output_order_contract(ir) -> true only when guaranteed.
+---
+--- Built-in basic CTAS/SELECT INTO is available for postgres, oracle,
+--- snowflake and sqlserver; overwrite is intentionally delegated. Ordinary SQL
+--- relations do NOT guarantee physical iteration order after materialization.
+---
+--- SqlBundle = {statements={...}, sql="...", output=..., order_metadata=...,
+---              authoritative=true, warnings={...}}.
+
+local M = {}
+
+local function diagnostic(code, message, span, notes)
+  return {code=code, severity="error", message=message, span=span,
+          notes=notes or {}, hints={}}
+end
+
+local function fail(ir, code, message, notes)
+  return nil, {diagnostic(code, message, type(ir)=="table" and ir.span or nil, notes)}
+end
+
+local function name_of(identifier)
+  if type(identifier) == "string" then return identifier end
+  if type(identifier) == "table" then return identifier.raw end
+end
+
+local function quote_name(identifier, dialect)
+  local name = name_of(identifier)
+  assert(type(name)=="string" and name~="", "validated IR requires an identifier")
+  assert(type(dialect.quote_identifier)=="function", "dialect.quote_identifier required")
+  -- Dataset names may contain schema qualification; SAS quoted identifiers are
+  -- represented as {raw=...} and must not be split at embedded periods.
+  if type(identifier)=="table" then return dialect.quote_identifier(name) end
+  local segments = {}
+  for segment in name:gmatch("[^.]+") do
+    assert(segment~="", "empty qualified identifier segment")
+    segments[#segments+1] = dialect.quote_identifier(segment)
+  end
+  assert(table.concat(segments, ".")~="" and name:sub(1,1)~="."
+         and name:sub(-1)~="." and not name:find("..", 1, true),
+         "invalid qualified identifier")
+  return table.concat(segments, ".")
+end
+
+local function column_sql(column, ctx)
+  return quote_name(column, ctx.dialect)
+end
+
+local function render_base(key, ctx)
+  if key.expr ~= nil then
+    assert(type(ctx.dialect.render_expr)=="function",
+           "dialect.render_expr required for lowered expressions")
+    return ctx.dialect.render_expr(key.expr)
+  end
+  assert(key.column ~= nil, "validated BY key must have a column or expression")
+  local column=column_sql(key.column, ctx)
+  if key.qualifier then column=column_sql({raw=key.qualifier}, ctx).."."..column end
+  if key.character_length then
+    return "RPAD(COALESCE("..column..", ' '), "..key.character_length..", ' ')"
+  end
+  return column
+end
+
+local function normalized_direction(key)
+  local direction = (key.direction or "ASC"):upper()
+  assert(direction=="ASC" or direction=="DESC", "invalid validated BY direction")
+  return direction
+end
+
+local function render_key_parts(key, ctx)
+  local expr = render_base(key, ctx)
+  local dir = normalized_direction(key)
+  local missing = key.missing or {}
+  local policy = missing.policy or "sas"
+  assert(policy=="sas" or policy=="first" or policy=="last",
+         "invalid validated missing sort policy")
+  -- SAS missing values sort before ordinary values in ascending order, and
+  -- their relative position reverses under descending order. A complete rank
+  -- expression can preserve ._, ., .A ... .Z where the backend can represent
+  -- them. A bare SQL NULL must be handled explicitly on all four dialects.
+  if policy=="sas" then policy = dir=="ASC" and "first" or "last" end
+  if ctx.dialect.name=="pyspark" and ctx.options and ctx.options.spark_code_style=="clean" and
+     missing.rank_expr==nil and missing.special_values~=true then
+    return {expr .. " " .. dir .. " NULLS " .. policy:upper()}
+  end
+  local rank
+  if missing.rank_expr ~= nil then
+    assert(type(ctx.dialect.render_expr)=="function",
+           "dialect.render_expr required for missing rank expression")
+    rank = ctx.dialect.render_expr(missing.rank_expr)
+  else
+    assert(missing.special_values ~= true,
+           "special SAS missing ordering requires validated rank_expr")
+    rank = "CASE WHEN " .. expr .. " IS NULL THEN 0 ELSE 1 END"
+  end
+  -- rank_expr is assumed to encode ascending SAS missing ranks; it is NOT a
+  -- boolean and must be validated upstream. DESC reverses the ranking.
+  local rank_dir
+  if missing.rank_expr ~= nil then
+    rank_dir = dir
+  else
+    rank_dir = policy=="first" and "ASC" or "DESC"
+  end
+  return {rank .. " " .. rank_dir, expr .. " " .. dir}
+end
+
+--- Emit one BY key as a comma-separated ORDER BY fragment.
+function M.emit_order_key(key, ctx)
+  assert(type(key)=="table" and type(ctx)=="table" and type(ctx.dialect)=="table",
+         "validated BY key and dialect context required")
+  return table.concat(render_key_parts(key, ctx), ", ")
+end
+
+local function builtin_create(dialect, target, query)
+  local id = type(dialect.name)=="string" and dialect.name:lower() or nil
+  if id=="sqlserver" or id=="sql_server" or id=="mssql" then
+    -- SELECT INTO cannot accept a SELECT preceded by CTEs as a wrapped query;
+    -- a derived table keeps the emitted SELECT self-contained.
+    return "SELECT * INTO " .. target .. " FROM (" .. query .. ") AS " ..
+           dialect.quote_identifier("_sas_sort_result")
+  elseif id=="postgres" or id=="postgresql" or id=="oracle" or id=="snowflake" then
+    return "CREATE TABLE " .. target .. " AS " .. query
+  end
+  return nil
+end
+
+local function render_projection(columns, ctx, project)
+  assert(type(columns)=="table" and #columns>0,
+         "validated Sort IR requires explicit final projection")
+  local parts = {}
+  for i, col in ipairs(columns) do
+    local sql=column_sql(col, ctx)
+    if project then
+      sql=project(i,type(col)=="table" and (col.alias or col.raw) or col,sql)
+    elseif type(col)=="table" and col.alias and col.alias~=col.raw then
+      sql=sql.." AS "..column_sql({raw=col.alias}, ctx)
+    end
+    parts[#parts+1]=sql
+  end
+  return table.concat(parts, ", ")
+end
+
+local function contains_column(columns, wanted)
+  for _, col in ipairs(columns) do
+    if name_of(col)==name_of(wanted) then return true end
+  end
+  return false
+end
+
+local function render_sequence(ir, ctx)
+  local seq = ir.stable_sequence
+  assert(type(seq)=="table" and (seq.column~=nil or seq.order_by) and seq.unique==true
+         and seq.nonnull==true and seq.represents_input_order==true,
+         "validated NODUPKEY requires unique, nonnull, input-order stable sequence")
+  if seq.order_by then
+    local terms={}
+    for i,key in ipairs(seq.order_by) do terms[i]=M.emit_order_key(key,ctx) end
+    return table.concat(terms,', ')
+  end
+  return column_sql(seq.column, ctx)..' ASC'
+end
+
+local function parenthesized_select(ir, ctx, include_order, project)
+  local d = ctx.dialect
+  local input = quote_name(ir.source.name, d)
+  local qualifier=ir.source.alias and ' '..column_sql({raw=ir.source.alias},ctx) or ''
+  local projection = render_projection(ir.columns, ctx, project)
+  local order = {}
+  local partitions = {}
+  for _, key in ipairs(ir.by) do
+    order[#order+1] = M.emit_order_key(key, ctx)
+    if ir.nodupkey then
+      local base = render_base(key, ctx)
+      if key.partition_expr ~= nil then
+        assert(type(d.render_expr)=="function", "dialect.render_expr required")
+        base = d.render_expr(key.partition_expr)
+      elseif type(d.render_partition_key)=="function" then
+        if d.name=='pyspark' then
+          base=d.render_partition_key(base,key.partition_type or {kind=key.character_length and 'character' or 'numeric'})
+        else
+          base=d.render_partition_key(key,base)
+        end
+      end
+      assert(key.partition_compatible~=false,
+             "validated NODUPKEY BY partition equivalence is unsupported")
+      partitions[#partitions+1] = base
+    end
+  end
+  local sort_clause = table.concat(order, ", ")
+  if ir.nodupkey or ir.record_columns then
+    assert(#ir.by>0, "validated NODUPKEY requires BY keys")
+    local sequence = render_sequence(ir, ctx)
+    -- For equal keys, BY sort order does not distinguish rows. SAS EQUALS-like
+    -- semantics select the first in original input order. Sequence is essential.
+    -- In NOEQUALS cases, validation must not claim a deterministic survivor.
+    local window_order = sort_clause .. ", " .. sequence
+    local helper=ir.window_column or '__sas_sort_row_number'
+    local alias=column_sql({raw=helper},ctx)
+    assert(not contains_column(ir.columns,helper),"compiler helper column conflicts with output projection")
+    local window
+    if ir.nodupkey then
+      window='ROW_NUMBER() OVER (PARTITION BY '..table.concat(partitions,', ')..' ORDER BY '..window_order..')'
+    else
+      local over=' OVER (ORDER BY '..window_order..')'
+      local comparisons={}
+      for i,col in ipairs(ir.record_columns) do
+        local field=d.render_partition_key(column_sql(col,ctx),col.type)
+        comparisons[i]='('..field..' <=> LAG('..field..')'..over..')'
+      end
+      window='CASE WHEN LAG(1)'..over..' IS NULL OR NOT ('..
+        table.concat(comparisons,' AND ')..') THEN 1 ELSE 0 END'
+    end
+    local inner='SELECT *, '..window..' AS '..alias..' FROM '..input..qualifier
+    return "SELECT " .. projection .. " FROM (" .. inner .. ") AS " ..
+      (ir.source.alias and column_sql({raw=ir.source.alias},ctx) or column_sql("_sas_sort_ranked", ctx))..
+      " WHERE " .. alias .. " = 1" ..
+      (include_order and (" ORDER BY " .. window_order) or "")
+  end
+  if #order>0 then
+    local alias=ir.source.alias
+    return "SELECT " .. projection .. " FROM " .. input ..
+      (alias and (" " .. column_sql({raw=alias}, ctx)) or "") ..
+      (include_order and (" ORDER BY " .. sort_clause) or "")
+  end
+  -- SAS PROC SORT without BY may still have special behavior; rejected upstream.
+  error("validated PROC SORT requires BY keys")
+end
+
+--- Emit an authoritative statement bundle, or nil plus diagnostics.
+function M.emit(ir, ctx)
+  if type(ir)~="table" or type(ctx)~="table" or type(ctx.dialect)~="table" then
+    return fail(ir, "SQL-SORT-001", "PROC SORT requires validated IR and dialect context")
+  end
+  if ir.kind~="ProcSort" or ir.validated~=true or
+     (ir.support_level~=1 and ir.support_level~=2) then
+    return fail(ir, "SQL-SORT-002", "PROC SORT IR is not validated as translatable")
+  end
+  if type(ir.source)~="table" or ir.source.name==nil or
+     type(ir.target)~="table" or ir.target.name==nil or
+     type(ir.by)~="table" or #ir.by==0 or type(ir.columns)~="table" or #ir.columns==0 then
+    return fail(ir, "SQL-SORT-003", "PROC SORT IR lacks required source, target, BY, or projection")
+  end
+  local d = ctx.dialect
+  if type(d.quote_identifier)~="function" then
+    return fail(ir, "DIA-SORT-001", "Dialect lacks quote_identifier")
+  end
+  if ir.nodupkey or ir.record_columns then
+    local seq = ir.stable_sequence
+    if type(seq)~="table" or not (seq.column or seq.order_by) or seq.unique~=true or
+       seq.nonnull~=true or seq.represents_input_order~=true or
+       ir.dedup_first_in_input_order~=true then
+      return fail(ir, "SQL-SORT-004",
+        "NODUPKEY needs validated stable input order and first-observation survivor policy",
+        {"Classify as support Level 3 if stable input ordering cannot be proven."})
+    end
+    if ir.nodupkey and ir.nodupkey_partition_validated~=true then
+      return fail(ir, "SQL-SORT-005", "NODUPKEY requires validated BY-key equality/partition semantics")
+    end
+  end
+  if ir.preserve_sequence then
+    if type(ir.stable_sequence)~="table" or ir.sequence_output_column==nil or
+       name_of(ir.sequence_output_column)~=name_of(ir.stable_sequence.column) or
+       not contains_column(ir.columns, ir.sequence_output_column) then
+      return fail(ir, "SQL-SORT-006", "Preserving sequence requires an explicit projected metadata column")
+    end
+  end
+  if ir.output_order_contract==true and
+     (type(d.supports_output_order_contract)~="function" or
+      d.supports_output_order_contract(ir)~=true) then
+    return fail(ir, "SQL-SORT-007", "Target does not guarantee persistent row order")
+  end
+  local mode = ir.target.mode or "create"
+  if mode~="create" and mode~="replace" then
+    return fail(ir, "SQL-SORT-008", "Unsupported output mode; overwrite policy must be resolved upstream")
+  end
+  if mode=="replace" and type(d.render_replace_table)~="function" then
+    return fail(ir, "DIA-SORT-002", "Dialect requires a safe replacement strategy for PROC SORT overwrite")
+  end
+  -- Avoid dropping/overwriting input via a naïve CREATE TABLE AS SELECT.
+  if name_of(ir.source.name)==name_of(ir.target.name) and mode~="replace" then
+    return fail(ir, "SQL-SORT-009", "In-place PROC SORT requires validated replace mode")
+  end
+  -- Internal invariants are tested explicitly; caller must not emit debug SQL
+  -- if one is violated. Catch only invariant failures and convert to diagnostics.
+  local ok, result = pcall(function()
+    local is_sqlserver = ({sqlserver=true, sql_server=true, mssql=true})[
+      type(d.name)=="string" and d.name:lower() or ""]
+    -- SQL Server rejects ORDER BY in a derived table unless accompanied by
+    -- TOP/OFFSET. Materialized row order has no contract in any case.
+    local target = quote_name(ir.target.name, d)
+    local create=mode=="replace" and d.replace_projected_table_as or
+      mode=="create" and d.create_projected_table_as
+    local project
+    -- Qualified BY keys still resolve to the input values before the output
+    -- casts. Keep the existing wrapper for other sort shapes.
+    if create and d.project_output_field and ir.source.alias and not ir.nodupkey and not ir.record_columns then
+      local qualified=true
+      for _,key in ipairs(ir.by) do
+        if key.expr or key.missing and key.missing.rank_expr or key.qualifier~=ir.source.alias then
+          qualified=false
+          break
+        end
+      end
+      if qualified then
+        project=function(i,name,value) return d.project_output_field(target,i,name,value) end
+      end
+    end
+    local query = parenthesized_select(ir, ctx, not is_sqlserver or type(d.create_table_as)=="function",project)
+    local statement
+    if project then
+      statement=create(target,query)
+    elseif mode=="replace" then
+      statement = d.render_replace_table(target, query, ir)
+    elseif type(d.render_create_table_as)=="function" then
+      statement = d.render_create_table_as(target, query, ir)
+    elseif type(d.create_table_as)=="function" then
+      statement = d.create_table_as(target, query)
+    else
+      statement = builtin_create(d, target, query)
+    end
+    return statement
+  end)
+  if not ok then return fail(ir, "SQL-SORT-010", "Invalid validated PROC SORT IR: "..tostring(result)) end
+  if result==nil then
+    return fail(ir, "DIA-SORT-003", "Dialect does not support PROC SORT table materialization")
+  end
+  local statements
+  if type(result)=="string" and result~="" then statements={result}
+  elseif type(result)=="table" and #result>0 then statements=result
+  else return fail(ir, "DIA-SORT-004", "Dialect returned an invalid output statement bundle") end
+  local metadata = {
+    physically_ordered = ir.output_order_contract==true,
+    logical_by = ir.by,
+    stable_sequence_column = ir.preserve_sequence and ir.sequence_output_column or nil,
+    -- Sequence metadata is useful only if the column was materialized and later
+    -- consumers know how to order it. An ORDER BY in CTAS is not a storage promise.
+    sequence_available = ir.preserve_sequence==true,
+  }
+  return {statements=statements, sql=table.concat(statements, ";\n"),
+          output=ir.target.name, order_metadata=metadata,
+          authoritative=true, warnings={}}, {}
+end
+
+-- A complete macro invocation that lowers to a simple ascending PROC SORT can
+-- share one Python function across input tables with different SAS descriptors.
+function M.macro_dataframe(plan,macro,schema,ctx)
+  if plan.nodupkey or plan.record_columns or plan.preserve_sequence then return end
+  local py=require('sas2sql.transpilers.python')
+  local keys,columns={},{}
+  for i,key in ipairs(plan.by) do
+    local missing=key.missing or {}
+    if key.expr or key.character_length or normalized_direction(key)~='ASC' or
+        missing.rank_expr or missing.special_values or missing.policy=='last' then return end
+    keys[i]=py.literal(column_sql(key.column,ctx))
+  end
+  for i,col in ipairs(plan.columns) do
+    local physical=name_of(col)
+    if not physical or schema.columns[i].name~=physical then return end
+    columns[i]=py.literal(physical)..': '..py.literal(schema.columns[i].spark_type)
+  end
+  local name='macro_'..macro
+  local helper='def '..name..[=[(frame: DataFrame, by: List[str], columns: Dict[str, str]) -> DataFrame:
+    """Sort by ascending SAS keys and project the declared output types."""
+    ordered = frame.orderBy(*(F.col(key).asc_nulls_first() for key in by))
+    return ordered.select(*(
+        F.col("`" + col.replace("`", "``") + "`").cast(dtype).alias(col)
+        for col, dtype in columns.items()
+    ))
+
+
+]=]
+  local frame='df_'..name_of(plan.target.name):lower():gsub('[^%w_]','_')
+  return {frame..' = '..py.call(name,{
+    'spark.table('..py.literal(quote_name(plan.source.name,ctx.dialect))..')',
+    'by=['..table.concat(keys,', ')..']','columns={'..table.concat(columns,', ')..'}'}),
+    py.output_call(ctx.options.spark_profile,frame,name_of(plan.target.name))},helper,name
+end
+
+return M

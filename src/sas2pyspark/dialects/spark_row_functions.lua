@@ -1,0 +1,135 @@
+--- Resolve and render row-wise SAS functions for both Spark targets.
+local M={functions={}}
+local numeric={kind='numeric'}
+local coalescec_length=200
+
+local function numeric_values(args)
+  local values={}
+  for i,arg in ipairs(args) do values[i]='CAST('..arg..' AS DOUBLE)' end
+  return values
+end
+
+local function call(name,args)
+  if #args==1 then return args[1] end
+  return name..'('..table.concat(args,', ')..')'
+end
+
+local function missing(arg,typ)
+  if typ.kind=='character' then return "COALESCE(RTRIM("..arg.."), '') = ''" end
+  return arg..' IS NULL'
+end
+
+function M.functions.MIN(args)
+  return call('LEAST',numeric_values(args))
+end
+
+function M.functions.MAX(args)
+  return call('GREATEST',numeric_values(args))
+end
+
+function M.functions.COALESCE(args,node)
+  if node.type.kind=='character' then return M.functions.COALESCEC(args,node) end
+  return call('COALESCE',numeric_values(args))
+end
+
+function M.functions.COALESCEC(args,node)
+  local values={}
+  for i,arg in ipairs(args) do
+    values[i]=#args==1 and arg or "CASE WHEN RTRIM("..arg..") <> '' THEN "..arg.." END"
+  end
+  values[#values+1]="''"
+  local sql=call('COALESCE',values)
+  if node.resolved_signature.sql_buffer then return 'SUBSTRING('..sql..', 1, '..coalescec_length..')' end
+  return sql
+end
+
+function M.functions.SUM(args)
+  local values=numeric_values(args)
+  if #values==1 then return values[1] end
+  return 'AGGREGATE(ARRAY('..table.concat(values,', ')..'), CAST(NULL AS DOUBLE), '..
+    '(s, v) -> CASE WHEN v IS NULL THEN s ELSE COALESCE(s, 0D) + v END)'
+end
+
+function M.functions.MEAN(args)
+  local values=numeric_values(args)
+  if #values==1 then return values[1] end
+  return 'AGGREGATE(ARRAY('..table.concat(values,', ').."), NAMED_STRUCT('total', 0D, 'n', 0), "..
+    "(s, v) -> CASE WHEN v IS NULL THEN s ELSE NAMED_STRUCT('total', s.total + v, 'n', s.n + 1) END, "..
+    's -> TRY_DIVIDE(s.total, s.n))'
+end
+
+local function count(args,node,yes,no)
+  local terms={}
+  for i,arg in ipairs(args) do
+    terms[i]='(CASE WHEN '..missing(arg,node.args[i].type)..' THEN '..yes..' ELSE '..no..' END)'
+  end
+  return '('..table.concat(terms,' + ')..')'
+end
+
+function M.functions.N(args,node) return count(args,node,0,1) end
+function M.functions.NMISS(args,node) return count(args,node,1,0) end
+M.functions.CMISS=M.functions.NMISS
+
+function M.functions.RANGE(args)
+  local values=numeric_values(args)
+  return '('..call('GREATEST',values)..' - '..call('LEAST',values)..')'
+end
+
+local function numeric_result(name,args)
+  if name=='MIN' or name=='MAX' or name=='COALESCE' then
+    local semantic_kind
+    for _,arg in ipairs(args) do
+      if arg.kind~='missing' then
+        local candidate=arg.type.semantic_kind
+        if not candidate or semantic_kind and semantic_kind~=candidate then return numeric end
+        semantic_kind=candidate
+      end
+    end
+    if semantic_kind then return {kind='numeric',semantic_kind=semantic_kind,representation='sas'} end
+  end
+  return numeric
+end
+
+function M.resolve(node,name,arguments,resolve,reject,in_sql)
+  if #arguments==0 then
+    local code=not in_sql and name=='NMISS' and 'FUNC-ROWWISE' or 'FUNC-ARITY'
+    reject(node,code,name..' requires at least one argument')
+  end
+  if node.distinct then reject(node,'FUNC-QUANTIFIER','DISTINCT requires a PROC SQL aggregate') end
+  local args={}
+  local required=name=='COALESCEC' and 'character' or 'numeric'
+  local infer=in_sql and name=='COALESCE'
+  local inferred
+  for i,argument in ipairs(arguments) do
+    if argument.kind=='Star' then reject(argument,'FUNC-ARITY',name..' requires value arguments') end
+    if argument.kind~='NullLiteral' then
+      args[i]=resolve(argument)
+      inferred=inferred or args[i].type.kind
+    end
+  end
+  if infer and inferred then required=inferred end
+  local width=1
+  for i,argument in ipairs(arguments) do
+    local arg=args[i]
+    if not arg then
+      local typ=required=='character' and {kind='character',length=1} or numeric
+      arg={kind='missing',type=typ,missing_kind='.',span=argument.span,null_represents_ordinary_missing=true}
+      args[i]=arg
+    end
+    local kind=arg.type.kind
+    if (kind~='character' and kind~='numeric') or (name~='CMISS' and kind~=required) then
+      local expected=name=='CMISS' and 'numeric or character arguments' or ('SAS '..required..' arguments')
+      if infer then expected='arguments of the same SAS numeric or character type' end
+      reject(argument,'FUNC-TYPE',name..' requires '..expected)
+    end
+    width=math.max(width,arg.type.length or 1)
+  end
+  local typ=numeric_result(name,args)
+  if name~='CMISS' and required=='character' then
+    typ={kind='character',length=name=='COALESCEC' and coalescec_length or width}
+  end
+  return {kind='call',function_id=name,args=args,type=typ,span=node.span,function_kind='rowwise',
+    resolved_signature={sql_buffer=in_sql and name=='COALESCEC'},semantics={replay_safe=true}}
+end
+
+return M

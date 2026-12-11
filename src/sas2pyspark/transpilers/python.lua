@@ -1,0 +1,188 @@
+--- Render an ordered mixture of DataFrame operations and Spark SQL statements.
+local spark_layout=require('sas2pyspark.transpilers.spark_layout')
+local M = {}
+
+function M.literal(value,readable)
+  local escapes=readable and {['\n']='\\n',['\r']='\\r',['\t']='\\t'} or {}
+  return '"'..value:gsub('[%z\1-\31\\"]',function(c)
+    if c=='"' or c=='\\' then return '\\'..c end
+    return escapes[c] or ('\\x%02x'):format(c:byte())
+  end)..'"'
+end
+
+local function indent(text,spaces)
+  local padding=string.rep(' ',spaces)
+  return padding..text:gsub('\n','\n'..padding)
+end
+
+function M.call(name,args)
+  local joined=name..'('..table.concat(args,', ')..')'
+  if #joined<=92 and not joined:find('\n',1,true) then return joined end
+  return name..'(\n'..indent(table.concat(args,',\n')..',',4)..'\n)'
+end
+
+-- Python concatenates adjacent strings without introducing indentation into SQL.
+function M.sql_literal(sql)
+  local chunks={}
+  local start=1
+  while start<=#sql do
+    local finish=sql:find('\n',start,true) or #sql
+    chunks[#chunks+1]=M.literal(sql:sub(start,finish),true)
+    start=finish+1
+  end
+  return #chunks>0 and table.concat(chunks,'\n') or '""'
+end
+
+function M.sql_string(sql,clean,as_block)
+  local literal=clean and M.sql_literal or M.literal
+  local parts=spark_layout.runtime_parts(sql)
+  if not parts then
+    if clean and as_block and sql:find('\n',1,true) and spark_layout.can_indent(sql) then
+      return '"""\n'..sql:gsub('[\\"]','\\%0')..'\n"""'
+    end
+    return literal(sql)
+  end
+  local rendered={}
+  for _,part in ipairs(parts) do
+    if type(part)=='number' then rendered[#rendered+1]='macro_values['..part..']'
+    elseif part~='' then
+      local text=literal(part)
+      rendered[#rendered+1]=text:find('\n',1,true) and '('..text..')' or text
+    end
+  end
+  return '('..table.concat(rendered,' + ')..')'
+end
+
+function M.output_call(profile,frame,name)
+  local args={frame,M.literal(name)}
+  if profile=='minio-delta' then
+    args[3]='mode="replace"'
+    return M.call('sas.write',args)
+  end
+  args[3]='layouts'
+  return M.call('write_output',args)
+end
+
+function M.emit(steps,clean,runtime,profile,macros,helpers,functions,patterns)
+  local deployment=profile=='minio-hive' or profile=='minio-delta'
+  local delta=profile=='minio-delta'
+  local lines={'from pyspark.sql import functions as F', '', '',
+    'def run(spark):', '    """Execute the SAS program and return query DataFrames in order."""',
+    '    queries = []'}
+  local parameters=macros and require('sas2pyspark.transpilers.macro_parameters').describe(macros) or {}
+  local defaults,signature={},{}
+  for _,parameter in ipairs(parameters) do
+    local constant=parameter.name:upper()
+    defaults[#defaults+1]=constant..': '..parameter.type..' = '..parameter.default
+    signature[#signature+1]=parameter.name..': '..parameter.type..' = '..constant
+  end
+  if deployment then
+    local block=#defaults>0 and '# Editable job defaults. CLI flags override them for one run.\n'..
+      table.concat(defaults,'\n')..'\n\n\n' or ''
+    local preamble=delta and ([=[
+from typing import Dict, List, Optional
+
+from pyspark.sql import DataFrame, SparkSession, functions as F
+from sas_runtime import SasSession, create_delta_session as create_session
+from sas_runtime import functions as SAS
+
+
+]=]..block) or require('sas2pyspark.transpilers.minio_hive')(block)
+    lines={preamble, '',
+      'def run(spark: SparkSession, partitions: Optional[Dict[str, List[str]]] = None) -> List[DataFrame]:',
+      '    """Execute the SAS program and return its query DataFrames in order."""',
+      '    layouts = partitions if partitions is not None else json.loads(os.environ.get("SAS2SQL_PARTITIONS", "{}"))',
+      '    if not isinstance(layouts, dict):',
+      '        raise ValueError("SAS2SQL_PARTITIONS must be a JSON object keyed by database.table")',
+      '    spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")',
+      '    spark.conf.set("spark.sql.parquet.outputTimestampType", "TIMESTAMP_MICROS")',
+      '    queries = []'}
+    if delta then
+      lines={preamble,'',lines[3],lines[4],
+        '    sas = SasSession(spark, partitions=partitions)',
+        '    queries = []'}
+    end
+  end
+  if #parameters>0 then
+    local bindings=macros.parameters
+    local names={}
+    for name in pairs(bindings) do names[#names+1]=name end
+    table.sort(names)
+    lines[#lines+1]='    sql_parameters = {'
+    for _,name in ipairs(names) do
+      lines[#lines+1]='        "'..name..'": '..bindings[name].python..','
+    end
+    lines[#lines+1]='    }'
+    lines[3]='def run(\n    spark: SparkSession,\n    partitions: Optional[Dict[str, List[str]]] = None,\n    *,\n    '..
+      table.concat(signature,',\n    ')..',\n) -> List[DataFrame]:'
+  end
+  if macros and macros.fixed_text then
+    table.insert(lines,3,[=[def fit_sas_text(text: str, width: int) -> str:
+    """Truncate at a complete UTF-8 character and pad to the SAS byte width."""
+    fitted = text.encode("utf-8")[:width].decode("utf-8", errors="ignore")
+    return fitted + " " * (width - len(fitted.encode("utf-8")))
+
+
+]=])
+  end
+  if helpers then
+    local names={}
+    for name in pairs(helpers) do names[#names+1]=name end
+    table.sort(names)
+    for _,name in ipairs(names) do table.insert(lines,3,helpers[name]) end
+  end
+  if runtime then
+    table.insert(lines,1,'import math')
+    lines[#lines+1]='    macro_values = {}'
+    lines[#lines+1]=''
+    lines[#lines+1]=deployment and '    def numeric_sql(value: Optional[float]) -> str:' or '    def numeric_sql(value):'
+    if deployment then lines[#lines+1]='        """Render the captured SAS scalar as a typed SQL literal."""' end
+    lines[#lines+1]='        if value is None:'
+    lines[#lines+1]='            return "CAST(NULL AS DOUBLE)"'
+    lines[#lines+1]='        number = float(value)'
+    lines[#lines+1]='        if not math.isfinite(number):'
+    lines[#lines+1]='            raise ValueError("SELECT INTO requires a finite SAS number")'
+    lines[#lines+1]='        return "CAST(" + repr(number) + " AS DOUBLE)"'
+    lines[#lines+1]=''
+  end
+  if functions then
+    if not delta then table.insert(lines,1,'from sas_runtime import functions as SAS') end
+    local names={}
+    for i,name in ipairs(functions) do names[i]=M.literal(name) end
+    local args={'spark','['..table.concat(names,', ')..']'}
+    if patterns then
+      local values={}
+      for i,pattern in ipairs(patterns) do values[i]=M.literal(pattern,true) end
+      args[#args+1]='patterns=['..table.concat(values,', ')..']'
+    end
+    lines[#lines+1]=indent(M.call('SAS.register_sql',args),4)
+  end
+  for i,step in ipairs(steps) do
+    if clean and i>1 then lines[#lines+1]='' end
+    for _,line in ipairs(step) do lines[#lines+1]=indent(line,4) end
+  end
+  lines[#lines+1]='    return queries'
+  if deployment then
+    lines[#lines+1]='\n\nif __name__ == "__main__":'
+    local arguments='session'
+    if #parameters>0 then
+      table.insert(lines,1,'import argparse')
+      lines[#lines+1]='    parser = argparse.ArgumentParser(description="Run the generated SAS job")'
+      for _,parameter in ipairs(parameters) do
+        local name,typ=parameter.name,parameter.type
+        local flag='--'..name:gsub('_','-')
+        lines[#lines+1]='    parser.add_argument("'..flag..'", type='..typ..', default=argparse.SUPPRESS)'
+      end
+      lines[#lines+1]='    overrides = vars(parser.parse_args())'
+      arguments='session, **overrides'
+    end
+    lines[#lines+1]='    session = create_session()'
+    lines[#lines+1]='    try:'
+    lines[#lines+1]='        run('..arguments..')'
+    lines[#lines+1]='    finally:'
+    lines[#lines+1]='        session.stop()'
+  end
+  return table.concat(lines,'\n')..'\n'
+end
+
+return M

@@ -1,0 +1,385 @@
+#!/usr/bin/env lua
+
+local posix = package.config:sub(1, 1) == '/'
+local parent_pattern = posix and '^(.*/)' or '^(.*[/\\])'
+local script_dir = arg[0]:match(parent_pattern) or './'
+
+local usage = [[
+Usage: sas2pyspark --input program.sas --schema schema.csv --target pyspark --output generated.py
+       sas2pyspark --actual-schema actual.csv --verify-schema expected.csv
+
+  -i, --input PATH       SAS source file
+  -s, --schema PATH      CSV with metadata for external input datasets
+      --observation-order PATH CSV with Spark sequence, sort, and uniqueness declarations
+      --transpose-domains PATH CSV with Spark transpose ID values and output column names
+      --datalines-dir PATH     Write CSV inputs here (default <output>.datalines)
+      --datalines-uri URI      Spark-visible directory for the generated CSV files
+      --verify-schema PATH         CSV with expected descriptors for all outputs
+      --actual-schema PATH         Compare an exported descriptor CSV directly
+  -t, --target DIALECT   spark, pyspark, postgres, postgresql, sqlserver, oracle, snowflake
+  -o, --output PATH      Output file, or - for standard output
+      --output-format sql|python|manifest  Defaults to python for pyspark and sql otherwise
+      --compiler-root PATH        Path to an unpacked sas2pyspark compiler
+      --spark-profile PROFILE    minio-delta, minio-hive (default), or generic (embedded)
+      --spark-table-provider NAME parquet (default) or iceberg
+      --spark-loop-strategy MODE  fold (default) or auto (expand independent loops)
+      --spark-code-style MODE    raw (default) or clean (compact Spark code and formatted SQL)
+      --spark-stage-run-id ID    Opt in to sharing eligible MERGE outputs
+      --spark-output-policy MODE create (default) or replace (Iceberg catalog)
+      --collapse-special-missing  Allow special SAS numeric missings to become SQL NULL
+  -h, --help             Show this help
+]]
+
+local flags = {
+  ['-i']='input', ['--input']='input',
+  ['-s']='schema', ['--schema']='schema',
+  ['--verify-schema']='verify_schema',
+  ['--actual-schema']='actual_schema',
+  ['--observation-order']='observation_order', ['--transpose-domains']='transpose_domains',
+  ['--datalines-dir']='datalines_dir', ['--datalines-uri']='datalines_uri',
+  ['-t']='target', ['--target']='target', ['--dialect']='target',
+  ['-o']='output', ['--output']='output',
+  ['--output-format']='output_format',
+  ['--compiler-root']='compiler_root', ['--spark-table-provider']='spark_table_provider',
+  ['--spark-profile']='spark_profile', ['--spark-loop-strategy']='spark_loop_strategy',
+  ['--spark-code-style']='spark_code_style',
+  ['--spark-stage-run-id']='spark_stage_run_id', ['--spark-output-policy']='spark_output_policy',
+}
+local targets = {
+  spark=true, pyspark=true, postgres=true, postgresql=true,
+  sqlserver=true, oracle=true, snowflake=true,
+}
+
+local function fail(message)
+  error(message, 0)
+end
+
+local function parse_args()
+  local options = {}
+  local i = 1
+  while i <= #arg do
+    local flag, value = arg[i]:match('^(%-%-[^=]+)=(.*)$')
+    flag = flag or arg[i]
+    local key = flags[flag]
+    if key then
+      if not value then
+        i = i + 1
+        value = arg[i]
+        if value and value ~= '-' and value:sub(1, 1) == '-' then value = nil end
+      end
+      if not value or value == '' then fail(flag .. ' requires a value') end
+      if options[key] then fail('Duplicate option ' .. flag) end
+      options[key] = value
+    elseif arg[i] == '--collapse-special-missing' then
+      options.collapse = true
+    elseif arg[i] == '--help' or arg[i] == '-h' then
+      return nil
+    else
+      fail('Unknown option ' .. arg[i])
+    end
+    i = i + 1
+  end
+  if options.actual_schema then
+    if not options.verify_schema then fail('--actual-schema requires --verify-schema') end
+    for _, key in ipairs({'input', 'schema', 'observation_order', 'transpose_domains', 'target', 'output', 'output_format',
+      'datalines_dir', 'datalines_uri',
+      'spark_profile', 'spark_table_provider', 'spark_loop_strategy', 'spark_code_style', 'spark_stage_run_id', 'spark_output_policy',
+      'collapse'}) do
+      if options[key] then fail('--actual-schema cannot be combined with compilation options') end
+    end
+    return options
+  end
+  for _, key in ipairs({'input', 'target', 'output'}) do
+    if not options[key] then fail('Missing required option --' .. key) end
+  end
+  options.target = options.target:lower()
+  if not targets[options.target] then fail('Unknown target ' .. options.target) end
+  if (options.observation_order or options.transpose_domains) and options.target~='spark' and options.target~='pyspark' then
+    fail('--observation-order and --transpose-domains require a Spark target')
+  end
+  if options.output_format == 'python' then
+    if options.target ~= 'pyspark' then fail('--output-format python requires --target pyspark') end
+  elseif options.output_format and options.output_format ~= 'sql' then
+    if options.output_format ~= 'manifest' then fail('--output-format must be sql, python or manifest') end
+    if options.target ~= 'spark' and options.target ~= 'pyspark' then
+      fail('--output-format manifest requires a Spark target')
+    end
+  end
+  local python_job=options.target=='pyspark' and (not options.output_format or options.output_format=='python')
+  if options.spark_profile and not python_job then fail('--spark-profile requires PySpark Python output') end
+  if python_job and not options.spark_profile and options.spark_table_provider~='iceberg'
+      and not options.spark_stage_run_id and not options.spark_output_policy then
+    options.spark_profile='minio-hive'
+  end
+  if options.spark_profile=='minio-delta' and
+      (options.spark_table_provider or options.spark_stage_run_id or options.spark_output_policy) then
+    fail('minio-delta manages its own table provider, staging and output policy')
+  end
+  if options.datalines_dir or options.datalines_uri then
+    if options.target~='spark' and options.target~='pyspark' or options.output_format=='manifest' then
+      fail('--datalines-dir and --datalines-uri require Spark SQL or PySpark output')
+    end
+    if options.datalines_uri and not options.datalines_dir and options.output=='-' then
+      fail('--datalines-uri requires --datalines-dir when output is standard output')
+    end
+  end
+  local provider = options.spark_table_provider
+  if provider then
+    if options.target ~= 'spark' and options.target ~= 'pyspark' then
+      fail('--spark-table-provider requires a Spark target')
+    end
+    if provider ~= 'parquet' and provider ~= 'iceberg' then
+      fail('--spark-table-provider must be parquet or iceberg')
+    end
+  end
+  if options.spark_loop_strategy then
+    if options.target ~= 'spark' and options.target ~= 'pyspark' then
+      fail('--spark-loop-strategy requires a Spark target')
+    end
+    if options.spark_loop_strategy ~= 'auto' and options.spark_loop_strategy ~= 'fold' then
+      fail('--spark-loop-strategy must be auto or fold')
+    end
+  end
+  if options.spark_code_style then
+    if options.target ~= 'spark' and options.target ~= 'pyspark' then
+      fail('--spark-code-style requires a Spark target')
+    end
+    if options.spark_code_style ~= 'clean' and options.spark_code_style ~= 'raw' then
+      fail('--spark-code-style must be raw or clean')
+    end
+  end
+  if (options.spark_stage_run_id or options.spark_output_policy) and
+      options.target ~= 'spark' and options.target ~= 'pyspark' then
+    fail('--spark-stage-run-id and --spark-output-policy require a Spark target')
+  end
+  return options
+end
+
+local function read_file(path)
+  local file, issue = io.open(path, 'rb')
+  if not file then fail(issue) end
+  local content, read_issue = file:read('*a')
+  file:close()
+  if not content then fail(path .. ': ' .. read_issue) end
+  return (content:gsub('^\239\187\191', ''))
+end
+
+local function load_compiler(root)
+  local explicit_root = root ~= nil
+  root = root or script_dir .. '..'
+  local source = root .. '/src'
+  local entry = io.open(source .. '/sas2pyspark/init.lua', 'rb')
+  if entry then
+    entry:close()
+    package.path = source .. '/?.lua;' .. source .. '/?/init.lua;' .. package.path
+  elseif explicit_root then
+    fail('Cannot find src/sas2pyspark/init.lua under ' .. root)
+  end
+
+  local ok, compiler = pcall(require, 'sas2pyspark')
+  if not ok then
+    fail('Could not load sas2pyspark. Install the compiler or set --compiler-root.\n' .. tostring(compiler))
+  end
+  return compiler
+end
+
+local function show_diagnostics(path, diagnostics)
+  for _, diagnostic in ipairs(diagnostics) do
+    local location, span = path, diagnostic.span
+    if span and span.start_line and span.start_col then
+      location = ('%s:%d:%d'):format(path, span.start_line, span.start_col)
+    end
+    io.stderr:write(('%s: %s [%s] %s\n'):format(
+      location, diagnostic.severity, diagnostic.code, diagnostic.message))
+  end
+end
+
+local function check_destination(lfs, path, options)
+  local destination = lfs.attributes(path)
+  for _, input in pairs({options.input, options.schema, options.verify_schema,
+      options.observation_order, options.transpose_domains}) do
+    local original = posix and destination and lfs.attributes(input)
+    if path == input or (original and original.dev == destination.dev and original.ino == destination.ino) then
+      fail('Output path must differ from the SAS input and the schema')
+    end
+  end
+end
+
+local function write_file(lfs, path, contents, immutable)
+  local function matches()
+    local existing=io.open(path,'rb')
+    if not existing then return false end
+    local same=existing:read('*a')==contents
+    existing:close()
+    return same
+  end
+  if immutable and matches() then return end
+
+  -- Make each published file visible only after it is complete.
+  local ticket = os.tmpname()
+  local parent = path:match(parent_pattern) or './'
+  local directory = parent .. '.sas2pyspark-' .. ticket:match('[^/\\]+$')
+  local created, mkdir_issue = lfs.mkdir(directory)
+  os.remove(ticket)
+  if not created then fail(('Cannot write %s (%s)'):format(path, mkdir_issue)) end
+
+  local staged = directory .. '/output'
+  local file, issue = io.open(staged, 'wb')
+  local ok
+  if file then
+    local written, write_issue = file:write(contents)
+    local closed, close_issue = file:close()
+    if written and closed then
+      if immutable then
+        ok, issue = lfs.link(staged,path)
+        -- Another compilation can publish the same content concurrently.
+        if not ok then ok=matches() end
+      else
+        ok, issue = os.rename(staged, path)
+      end
+    else
+      issue = write_issue or close_issue
+    end
+    if immutable or not ok then os.remove(staged) end
+  end
+  lfs.rmdir(directory)
+  if not ok then fail(('Cannot write %s (%s)'):format(path, issue)) end
+end
+
+local function local_uri(path)
+  local lfs=require('lfs')
+  if not posix then path=path:gsub('\\','/') end
+  if path:sub(1,1)~='/' and (posix or not path:match('^%a:/')) then
+    local cwd=assert(lfs.currentdir())
+    if not posix then cwd=cwd:gsub('\\','/') end
+    path=cwd..'/'..path
+  end
+  return (path:sub(1,1)=='/' and 'file:' or 'file:/')..path
+end
+
+local function ensure_directory(lfs,path)
+  local mode=lfs.attributes(path,'mode')
+  if mode=='directory' then return end
+  if mode then fail('DATALINES path is not a directory: '..path) end
+  local parent=path:gsub('[/\\]+$',''):match(parent_pattern)
+  if parent then ensure_directory(lfs,parent) end
+  local made,issue=lfs.mkdir(path)
+  if not made and lfs.attributes(path,'mode')~='directory' then
+    fail(('Cannot create %s (%s)'):format(path,issue))
+  end
+end
+
+local function write_output(options, output, files)
+  local path=options.output
+  local lfs
+  if path~='-' or files then lfs=require('lfs') end
+  if path~='-' then check_destination(lfs,path,options) end
+  if files then
+    local dir=options.datalines_dir
+    ensure_directory(lfs,dir)
+    for _,file in ipairs(files) do
+      local sidecar=dir..'/'..file.name
+      check_destination(lfs,sidecar,options)
+      if path==sidecar then fail('Output path conflicts with a DATALINES CSV file') end
+      write_file(lfs,sidecar,file.content,true)
+      if posix and path~='-' then
+        local main,csv=lfs.attributes(path),lfs.attributes(sidecar)
+        if main and csv and main.dev==csv.dev and main.ino==csv.ino then
+          fail('Output path conflicts with a DATALINES CSV file')
+        end
+      end
+    end
+  end
+  if path=='-' then
+    local ok,issue=io.stdout:write(output)
+    if ok then ok,issue=io.stdout:flush() end
+    if not ok then fail(issue) end
+  else
+    write_file(lfs,path,output)
+  end
+end
+
+local function render_sql(statements)
+  local sql={}
+  for i,statement in ipairs(statements) do
+    sql[i]=statement.sql:match(';%s*$') and statement.sql or statement.sql..';'
+  end
+  return #sql>0 and table.concat(sql,'\n\n')..'\n' or ''
+end
+
+local function run(options)
+  local compiler = load_compiler(options.compiler_root)
+  local parse_schema = require('sas2pyspark.schema_csv').parse
+  local expected = options.verify_schema and parse_schema(read_file(options.verify_schema), options.verify_schema)
+  if options.actual_schema then
+    local actual = parse_schema(read_file(options.actual_schema), options.actual_schema)
+    local matches, diagnostics = compiler.verify_schema(actual, expected)
+    show_diagnostics(options.actual_schema, diagnostics)
+    if matches then io.stdout:write('Verified schema against ' .. options.verify_schema .. '\n') end
+    return matches and 0 or 1
+  end
+  local source = read_file(options.input)
+  local schema = options.schema and parse_schema(read_file(options.schema), options.schema)
+  local metadata = require('sas2pyspark.spark_metadata_csv')
+  local datalines_uri
+  if (options.target=='spark' or options.target=='pyspark') and options.output_format~='manifest' then
+    if not options.datalines_dir and options.output~='-' and (not (options.spark_profile=='minio-hive' or options.spark_profile=='minio-delta') or options.datalines_uri) then
+      options.datalines_dir=options.output..'.datalines'
+    end
+    if options.datalines_dir then datalines_uri=options.datalines_uri or local_uri(options.datalines_dir) end
+  end
+  local result = compiler.transpile(source, {
+    dialect = options.target,
+    schema_provider = schema,
+    observation_order = options.observation_order and metadata.order(read_file(options.observation_order),options.observation_order),
+    transpose_domains = options.transpose_domains and metadata.transpose(read_file(options.transpose_domains),options.transpose_domains),
+    expected_schema = expected,
+    check_merge_uniqueness = options.target == 'spark' or options.target == 'pyspark',
+    spark_profile = options.spark_profile,
+    spark_table_provider = options.spark_table_provider,
+    spark_loop_strategy = options.spark_loop_strategy,
+    spark_datalines_uri = datalines_uri,
+    spark_code_style = options.spark_code_style,
+    spark_stage_run_id = options.spark_stage_run_id,
+    spark_output_policy = options.spark_output_policy,
+    missing_policy = options.collapse and 'collapse' or 'preserve',
+    strict = not options.collapse,
+  })
+
+  show_diagnostics(options.input, result.diagnostics)
+  if not result.ok then
+    if #result.diagnostics == 0 then fail('Compilation did not produce a SQL bundle') end
+    return 1
+  end
+
+  local output
+  if options.output_format == 'python' or (not options.output_format and options.target == 'pyspark') then
+    output = result.sql.python
+  elseif options.output_format == 'manifest' then
+    output = require('sas2pyspark.output_manifest').encode(result.sql.output_manifest)
+  else
+    if result.sql.requires_python then fail('SELECT INTO macro variables requires PySpark Python output') end
+    if result.sql.runtime_functions then fail('SAS runtime functions require PySpark Python output') end
+    output = render_sql(result.sql.statements)
+  end
+  write_output(options, output, result.sql.datalines_files)
+  if expected then io.stderr:write('Verified output schemas against ' .. options.verify_schema .. '\n') end
+  return 0
+end
+
+local valid, options = pcall(parse_args)
+if not valid then
+  io.stderr:write('sas2pyspark: ' .. options .. '\nUse --help for usage.\n')
+  os.exit(2)
+end
+if not options then
+  io.stdout:write(usage)
+  return
+end
+
+local ok, status = pcall(run, options)
+if not ok then
+  io.stderr:write('sas2pyspark: ' .. tostring(status) .. '\n')
+  os.exit(1)
+end
+os.exit(status)

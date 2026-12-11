@@ -1,0 +1,186 @@
+--- Signatures for functions evaluated by sas_runtime in generated Python jobs.
+local M={specs={},cat={CAT=true,CATS=true,CATT=true,CATX=true,CATQ=true}}
+
+-- n = numeric, c = character, a = either. A final * repeats the last type.
+local function add(names, min, shape, result, kernel, metadata)
+  for name in names:gmatch('%S+') do
+    M.specs[name]={min=min,shape=shape,result=result,kernel=kernel or name:lower(),metadata=metadata}
+  end
+end
+
+add('MOD MODZ DIVIDE TRUNC BETA LBETA',2,'nn')
+add('FUZZ FACT GAMMA LGAMMA DIGAMMA TRIGAMMA ERF ERFC AIRY DAIRY INTZ CEIL CEILZ FLOOR FLOORZ',1,'n')
+add('COMPFUZZ',2,'nnnn')
+add('CONSTANT',1,'cn')
+add('ROUNDE ROUNDZ',1,'nn')
+add('YYQ',2,'nn','date')
+add('DATEJUL',1,'n','date')
+add('NWKDOM',4,'nnnn','date')
+add('HOLIDAY',2,'cn','date')
+add('QTR JULDATE JULDATE7',1,'n')
+add('WEEK',1,'nc')
+add('DATDIF',3,'nnc')
+add('YRDIF',2,'nnc')
+add('SAS_INTNX_DYNAMIC',3,'cnnc','numeric','intnx_dynamic')
+add('SAS_INTCK_DYNAMIC',3,'cnnc','numeric','intck_dynamic')
+add('INTTEST',1,'c')
+add('INTCYCLE INTSHIFT',1,'c',32)
+add('INTCINDEX',2,'cn')
+add('INTFMT',1,'cc',32)
+add('INTFIT',3,'nnc',32)
+add('INTGET',3,'nnn',32)
+add('INTSEAS',1,'ca')
+add('INTINDEX',2,'cna')
+add('TZONEID TZONENAME',0,'',64)
+add('TZONEOFF',0,'aa')
+add('TZONOFF',0,'aa','numeric','tzoneoff')
+add('TZONES2U TZONEU2S',0,'aa','datetime')
+add('TZONUE2S',0,'aa','datetime','tzoneu2s')
+
+add('UPCASE LOWCASE TRIM TRIMN STRIP COMPBL KUPCASE KLOWCASE KTRIM KTRIMN KSTRIP',1,'c','source')
+add('LEFT RIGHT REVERSE KLEFT KRIGHT',1,'c','source',nil,'length')
+add('PROPCASE KPROPCASE',1,'cc','source')
+add('CAT CATS CATT',1,'a*',200)
+add('CATX',2,'ca*',200)
+add('IFC',3,'nccc',200)
+add('CHOOSEC',2,'nc*',200)
+add('SCAN',2,'cncc',200)
+add('COMPRESS',1,'ccc','source')
+add('SUBSTR',2,'cnn','source')
+add('SAS_SUBSTR_ASSIGN',4,'cncn','source','substr_assign','length')
+add('SAS_CHAR_FIT',2,'cn','source','char_fit')
+add('SAS_CHAR_PAD',2,'cn','source','char_pad')
+add('CATQ',2,'ca*',200)
+add('KLENGTH KLENGTHB',1,'c')
+add('LENGTH LENGTHN',1,'a')
+add('LENGTHC LENGTHM',1,'a',nil,nil,'length')
+add('SUBSTRN',2,'ann','source')
+add('SUBPAD',2,'cnn',200)
+add('KSUBSTR KSUBSTRB',2,'cnn','source')
+add('CHAR',2,'cn',1)
+add('FIRST',1,'c',1)
+add('BYTE',1,'n',2)
+add('KBYTE',1,'n',4)
+add('RANK KRANK',1,'c')
+add('COLLATE',0,'nnn',200)
+add('REPEAT',2,'cn',200)
+add('TRANWRD TRANSTRN KTRANWRD',3,'ccc',200)
+add('TRANSLATE KTRANSLATE',3,'cc*','source')
+add('QUOTE',1,'cc',200)
+add('DEQUOTE',1,'c','source')
+add('URLENCODE URLDECODE HTMLENCODE HTMLDECODE',1,'c',32767)
+add('INDEXC KINDEXC',2,'cc*')
+add('INDEXW COUNT COUNTC',2,'ccc')
+add('KINDEX',2,'cc')
+add('KVERIFY VERIFY',2,'cc*')
+add('COUNTW KCOUNTW',1,'ccc')
+add('FIND',2,'ccaa')
+add('FINDC',1,'ccaa')
+add('FINDW',2,'ccaaa')
+add('COMPARE',2,'ccc')
+add('COMPLEV COMPGED',2,'ccaa')
+add('SPEDIS',2,'cc')
+add('SOUNDEX',1,'c',200)
+add('KSCAN',2,'cncc',200)
+add('KCOMPRESS',1,'ccc','source')
+add('KCVT',3,'ccc','source')
+add('PRXPARSE',1,'c','numeric','prxparse_compiled')
+add('PRXCHANGE',3,'anc',200)
+add('PRXMATCH',2,'ac')
+add('SAS_PRXPOSN',3,'nnc',200,'prxposn_handle')
+add('SAS_PRXPAREN',2,'nc','numeric','prxparen_handle')
+add('SAS_PRXPOSN_NEXT',5,'nncnn',200,'prxposn_next')
+add('SAS_PRXPAREN_NEXT',4,'ncnn','numeric','prxparen_next')
+add('SAS_PRXPOSN_POSITION',3,'nnc','numeric','prxposn_position')
+add('SAS_PRXPOSN_LENGTH',3,'nnc','numeric','prxposn_length')
+add('SAS_PRXPOSN_NEXT_POSITION',5,'nncnn','numeric','prxposn_next_position')
+add('SAS_PRXPOSN_NEXT_LENGTH',5,'nncnn','numeric','prxposn_next_length')
+add('SAS_PRXNEXT_POSITION',4,'nnnc','numeric','prxnext_position')
+add('SAS_PRXNEXT_LENGTH',4,'nnnc','numeric','prxnext_length')
+add('SAS_PRXNEXT_START',4,'nnnc','numeric','prxnext_start')
+add('SAS_PRXSUBSTR_POSITION',2,'nc','numeric','prxsubstr_position')
+add('SAS_PRXSUBSTR_LENGTH',2,'nc','numeric','prxsubstr_length')
+for kind in ('ALNUM ALPHA DIGIT LOWER UPPER SPACE PUNCT CNTRL GRAPH PRINT XDIGIT FIRST NAME'):gmatch('%S+') do
+  add('ANY'..kind..' NOT'..kind,1,'cn')
+end
+
+local function expected(spec, i)
+  local len=#spec.shape
+  if spec.shape:sub(-1)=='*' then i=math.min(i,len-1) end
+  return spec.shape:sub(i,i)
+end
+
+function M.resolve(node,name,arguments,resolve,reject)
+  local spec=M.specs[name]
+  local max=spec.shape:sub(-1)=='*' and 32767 or #spec.shape
+  if #arguments<spec.min or #arguments>max or
+      ((name=='TRANSLATE' or name=='KTRANSLATE') and #arguments%2==0) then
+    reject(node,'FUNC-ARITY','Invalid '..name..' argument count')
+  end
+  local args={}
+  for i,argument in ipairs(arguments) do
+    local val=resolve(argument)
+    local kind=expected(spec,i)
+    if kind=='n' and val.type.kind~='numeric' or kind=='c' and val.type.kind~='character' or
+        kind=='a' and val.type.kind~='numeric' and val.type.kind~='character' then
+      reject(argument,'FUNC-TYPE',name..' argument '..i..' has incompatible SAS type')
+    end
+    args[i]=val
+  end
+  if name=='PRXPARSE' and (args[1].kind~='literal' or args[1].macro_parts) then
+    reject(node,'FUNC-PRX-HANDLE','PRXPARSE requires a constant pattern for a job-scoped handle')
+  end
+  local result=spec.result
+  local typ={kind='numeric'}
+  if type(result)=='number' or result=='source' then
+    typ={kind='character',length=result=='source' and (args[1].type.length or 32) or result}
+  elseif result=='date' or result=='datetime' then
+    typ.semantic_kind,typ.representation=result,'sas'
+  end
+  return {kind='call',function_id=name,args=args,type=typ,span=node.span,
+    resolved_signature=spec.metadata and {length=args[1].type.length} or nil,
+    semantics=not name:match('^TZON') and {replay_safe=true} or nil}
+end
+
+function M.bind(functions,used,patterns)
+  local native={}
+  for _,name in ipairs({'PRXMATCH','SCAN','COMPRESS'}) do native[name]=functions[name] end
+  for name,spec in pairs(M.specs) do
+    functions[name]=function(args,node,ctx)
+      local signature=node.resolved_signature
+      if native[name] and signature and
+          (signature.character_native or name=='PRXMATCH' and signature.pattern) then
+        return native[name](args,node,ctx)
+      end
+      local kernel=spec.kernel
+      if name=='PRXPARSE' then
+        local pattern=node.args[1].value
+        local id=patterns.index[pattern]
+        if not id then
+          id=#patterns+1
+          patterns[id],patterns.index[pattern]=pattern,id
+        end
+        table.insert(args,1,tostring(id))
+      elseif (name=='PRXMATCH' or name=='PRXCHANGE') and
+          (node.args[1].type or node.args[1].value_type).kind=='numeric' then
+        kernel=kernel..'_handle'
+      end
+      if M.cat[name] then
+        for i,arg in ipairs(node.args) do
+          if (arg.type or arg.value_type).kind=='numeric' then
+            used.cat_number=true
+            args[i]='sasrt_cat_number('..args[i]..')'
+          end
+        end
+      end
+      used[kernel]=true
+      if spec.metadata and node.resolved_signature and node.resolved_signature.length then
+        args[#args+1]=tostring(node.resolved_signature.length)
+      end
+      -- The existing SQL path and the DataFrame path resolve the same Spark UDF.
+      return 'sasrt_'..kernel..'('..table.concat(args,', ')..')'
+    end
+  end
+end
+
+return M

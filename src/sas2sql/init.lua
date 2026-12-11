@@ -1,0 +1,324 @@
+--- Public façade for the sas2sql compiler.
+--
+-- Usage:
+--   local sas2sql = require('sas2sql')
+--   local ast, parse_diagnostics = sas2sql.parse('DATA t; SET s; RUN;')
+--   local result = sas2sql.transpile('DATA t; SET s; x=a+1; RUN;', {
+--     dialect = 'postgres', schema_provider = my_schema_provider
+--   })
+--   if result.ok then for _, statement in ipairs(result.sql.statements) do print(statement.sql) end end
+--
+-- Phase adapters are intentionally narrow. Each module is expected to export:
+--   sas2sql.parser.grammar.parse(source, context) -> ast, diagnostics
+--   sas2sql.semantic.analyze.analyze(ast, context) -> model, diagnostics
+--   sas2sql.ir.lowering.lower(model, context) -> ir, diagnostics
+--   sas2sql.ir.optimizer.optimize(ir, context) -> optimized_ir, diagnostics
+--   sas2sql.transpilers.generate.emit(ir, context) -> bundle, diagnostics
+--   sas2sql.dialects.registry.resolve(name, context) -> dialect, diagnostics
+-- Modules may be overridden through the `modules` option for integration tests
+-- or embedding. The façade does not itself implement SAS semantics.
+--
+-- Adapter contexts contain `options`, `diagnostics`, `dialect` (emission only),
+-- and `report(diagnostic)`. Phase implementations must not mutate their input.
+
+---@class Sas2SqlDiagnostic
+---@field code string
+---@field severity 'error'|'warning'|'info'|'fatal'
+---@field message string
+---@field span? table
+---@field notes? string[]
+---@field hints? string[]
+
+---@class Sas2SqlOptions
+---@field dialect? string @Registry key; default is explicitly 'postgres'.
+---@field spark_profile? 'minio-delta'|'minio-hive'|'generic' @PySpark deployment profile.
+---@field spark_table_provider? 'parquet'|'iceberg' @Data source for Spark CTAS.
+---@field spark_loop_strategy? 'fold'|'auto' @Enable independent loop expansion with auto.
+---@field spark_code_style? 'raw'|'clean' @Select compact Spark emission and readable layout.
+---@field sql_postprocess? fun(statements:string[], dialect:string):string[], table? @Optional same-order SQL replacements and per-statement notes.
+---@field spark_datalines_uri? string @Runtime directory for emitted DATALINES CSV artifacts.
+---@field spark_stage_run_id? string @Unique run ID for shared Spark MERGE staging.
+---@field spark_output_policy? 'create'|'replace' @Replace requires an Iceberg catalog.
+---@field strict? boolean
+---@field missing_policy? 'preserve'|'collapse'
+---@field schema_provider? function|table
+---@field expected_schema? table @Expected SAS descriptors for the complete set of outputs.
+---@field observation_order? function|table @Trusted source-order metadata, never inferred.
+---@field transpose_domains? table @Ordered ID value/name pairs for PROC TRANSPOSE.
+---@field check_merge_uniqueness? boolean @Validate unproven Spark MERGE right keys during SQL execution.
+---@field support_level_max? integer
+---@field preserve_source_names? boolean
+---@field best_effort? boolean @Debug-only output after prior errors; never authoritative.
+---@field stop_after? 'parse'|'analyze'|'lower'|'optimize'|'emit'
+---@field on_phase? fun(event:table) @Optional timing/lifecycle callback.
+---@field clock? fun():number @Optional monotonic timer.
+---@field modules? table @Optional phase adapters; mostly for tests/embedding.
+
+---@class Sas2SqlSqlBundle
+---@field statements table[] @Each entry contains a SQL string and optional output metadata.
+---@field raw_statements? table[] @The original emitted statements when SQL post-processing ran.
+---@field authoritative boolean
+---@field dialect string
+---@field output_manifest? table @Spark output tables with SAS descriptors and physical types.
+---@field python? string @Executable PySpark source for dialect='pyspark'.
+---@field datalines_files? table[] @CSV artifacts with name, content, runtime path, and source span.
+
+---@class Sas2SqlCompileResult
+---@field ast? table
+---@field semantic? table
+---@field ir? table
+---@field optimized_ir? table
+---@field sql? Sas2SqlSqlBundle
+---@field diagnostics Sas2SqlDiagnostic[]
+---@field ok boolean
+---@field metadata table @Effective dialect, policy, reached phase and completion status.
+
+local M = {}
+M.verify_schema = require('sas2sql.schema').verify
+local Compiler = {}
+Compiler.__index = Compiler
+
+local MODULES = {
+  parse = { path = 'sas2sql.parser.grammar', method = 'parse' },
+  analyze = { path = 'sas2sql.semantic.analyze', method = 'analyze' },
+  lower = { path = 'sas2sql.ir.lowering', method = 'lower' },
+  optimize = { path = 'sas2sql.ir.optimizer', method = 'optimize' },
+  emit = { path = 'sas2sql.transpilers.generate', method = 'emit' },
+  dialects = { path = 'sas2sql.dialects.registry', method = 'resolve' },
+}
+local PHASES = { 'parse', 'analyze', 'lower', 'optimize', 'emit' }
+local SEVERITIES = { info = true, warning = true, error = true, fatal = true }
+local OPTION_KEYS = {
+  dialect=true, strict=true, missing_policy=true, schema_provider=true, expected_schema=true,
+  observation_order=true, transpose_domains=true, check_merge_uniqueness=true, support_level_max=true, preserve_source_names=true,
+  best_effort=true, stop_after=true, on_phase=true, clock=true, modules=true,
+  spark_profile=true, spark_table_provider=true, spark_loop_strategy=true, spark_code_style=true,
+  spark_datalines_uri=true, sql_postprocess=true,
+  spark_stage_run_id=true, spark_output_policy=true,
+}
+local DEFAULTS = {
+  dialect='postgres', strict=true, missing_policy='preserve',
+  support_level_max=2, preserve_source_names=true, best_effort=false, check_merge_uniqueness=false,
+  stop_after='emit',
+}
+
+local function copy(t)
+  local out = {}
+  for k, v in pairs(t or {}) do out[k] = v end
+  return out
+end
+
+local function normalize(base, overrides)
+  assert(base == nil or type(base) == 'table', 'compiler options must be a table')
+  assert(overrides == nil or type(overrides) == 'table', 'compiler options must be a table')
+  local options = copy(DEFAULTS)
+  for _, src in ipairs({ base or {}, overrides or {} }) do
+    for key, val in pairs(src) do
+      assert(OPTION_KEYS[key], 'unknown compiler option: ' .. tostring(key))
+      options[key] = val
+    end
+  end
+  assert(type(options.dialect) == 'string' and options.dialect ~= '', 'dialect must be a nonempty string')
+  assert(options.spark_profile==nil or options.spark_profile=='generic' or
+    options.spark_profile=='minio-hive' or options.spark_profile=='minio-delta',
+    'invalid spark_profile')
+  if options.spark_profile=='minio-hive' or options.spark_profile=='minio-delta' then
+    assert(options.dialect=='pyspark' and options.spark_table_provider~='iceberg' and not options.spark_stage_run_id,
+      options.spark_profile..' requires PySpark without Iceberg or persistent MERGE staging')
+    assert(options.spark_profile~='minio-delta' or options.spark_table_provider==nil,
+      'minio-delta selects its own storage provider')
+    options.spark_code_style=options.spark_code_style or 'clean'
+  end
+  assert(options.spark_table_provider == nil or options.spark_table_provider == 'parquet'
+    or options.spark_table_provider == 'iceberg', 'invalid spark_table_provider')
+  assert(options.spark_loop_strategy == nil or options.spark_loop_strategy == 'fold'
+    or options.spark_loop_strategy == 'auto', 'invalid spark_loop_strategy')
+  assert(options.spark_code_style == nil or options.spark_code_style == 'raw'
+    or options.spark_code_style == 'clean', 'invalid spark_code_style')
+  assert(options.spark_datalines_uri == nil or (type(options.spark_datalines_uri)=='string' and
+    options.spark_datalines_uri:find('%S') and not options.spark_datalines_uri:find('[%z\r\n]')),
+    'invalid spark_datalines_uri')
+  assert(options.spark_stage_run_id == nil or (type(options.spark_stage_run_id)=='string' and
+    #options.spark_stage_run_id<=40 and options.spark_stage_run_id:match('^[a-zA-Z0-9_]+$')),
+    'spark_stage_run_id must contain 1-40 ASCII letters, digits or underscores')
+  assert(options.spark_output_policy == nil or options.spark_output_policy == 'create'
+    or options.spark_output_policy == 'replace', 'invalid spark_output_policy')
+  assert(options.spark_output_policy ~= 'replace' or
+    (options.spark_table_provider=='iceberg' and (options.dialect=='spark' or options.dialect=='pyspark')),
+    'spark_output_policy replace requires a Spark target with the Iceberg table provider')
+  assert(type(options.strict) == 'boolean', 'strict must be boolean')
+  assert(options.transpose_domains==nil or type(options.transpose_domains)=='table', 'transpose_domains must be a table')
+  assert(options.expected_schema == nil or type(options.expected_schema) == 'table',
+    'expected_schema must be a table')
+  assert(options.missing_policy == 'preserve' or options.missing_policy == 'collapse', 'invalid missing_policy')
+  for _, key in ipairs({ 'preserve_source_names', 'best_effort', 'check_merge_uniqueness' }) do
+    assert(type(options[key]) == 'boolean', key .. ' must be boolean')
+  end
+  assert(type(options.support_level_max) == 'number' and options.support_level_max % 1 == 0
+    and options.support_level_max >= 1 and options.support_level_max <= 3, 'support_level_max must be 1..3')
+  for _, key in ipairs({ 'schema_provider', 'observation_order' }) do
+    local v = options[key]
+    assert(v == nil or type(v) == 'table' or type(v) == 'function', key .. ' must be a table or function')
+  end
+  for _, key in ipairs({ 'on_phase', 'clock', 'sql_postprocess' }) do
+    assert(options[key] == nil or type(options[key]) == 'function', key .. ' must be a function')
+  end
+  assert(options.modules == nil or type(options.modules) == 'table', 'modules must be a table')
+  local valid_stop = false
+  for _, phase in ipairs(PHASES) do if options.stop_after == phase then valid_stop = true end end
+  assert(valid_stop, 'invalid stop_after phase')
+  return options
+end
+
+local function new_bag()
+  return { entries = {}, sequence = 0 }
+end
+
+local function report(bag, d)
+  assert(type(d) == 'table' and type(d.code) == 'string' and type(d.message) == 'string'
+    and SEVERITIES[d.severity], 'phase returned malformed diagnostic')
+  bag.sequence = bag.sequence + 1
+  bag.entries[#bag.entries + 1] = { item = d, index = bag.sequence }
+end
+
+local function append_diagnostics(bag, diagnostics)
+  if diagnostics == nil then return end
+  assert(type(diagnostics) == 'table', 'diagnostics must be a list')
+  for _, d in ipairs(diagnostics) do report(bag, d) end
+end
+
+local function sorted(bag)
+  local list = copy(bag.entries)
+  table.sort(list, function(a, b)
+    local sa, sb = a.item.span or {}, b.item.span or {}
+    local oa, ob = sa.start_offset, sb.start_offset
+    if type(oa) ~= 'number' then oa = math.huge end
+    if type(ob) ~= 'number' then ob = math.huge end
+    if oa ~= ob then return oa < ob end
+    local la, lb = sa.start_line or math.huge, sb.start_line or math.huge
+    if la ~= lb then return la < lb end
+    local ca, cb = sa.start_col or math.huge, sb.start_col or math.huge
+    if ca ~= cb then return ca < cb end
+    return a.index < b.index
+  end)
+  local result = {}
+  for i, entry in ipairs(list) do result[i] = entry.item end
+  return result
+end
+
+local function has_errors(bag)
+  for _, entry in ipairs(bag.entries) do
+    local s = entry.item.severity
+    if s == 'error' or s == 'fatal' then return true end
+  end
+  return false
+end
+
+local function adapter(options, name)
+  local override = options.modules and options.modules[name]
+  if override then return override end
+  -- Missing compiler components are integration errors, not fake-success phases.
+  return require(MODULES[name].path)
+end
+
+local function run_phase(name, value, options, bag)
+  local mod = adapter(options, name)
+  local fn = type(mod) == 'function' and mod or mod and mod[MODULES[name].method]
+  assert(type(fn) == 'function', 'missing ' .. name .. ' adapter method')
+  local context = {
+    options = options,
+    diagnostics = bag,
+    report = function(d) report(bag, d) end,
+  }
+  if name == 'emit' then
+    local registry = adapter(options, 'dialects')
+    local resolve = type(registry) == 'function' and registry or registry and registry.resolve
+    assert(type(resolve) == 'function', 'dialect registry must expose resolve')
+    local dialect, diags = resolve(options.dialect, context)
+    append_diagnostics(bag, diags)
+    if not dialect or has_errors(bag) and not options.best_effort then return nil end
+    context.dialect = dialect
+  end
+  local started = options.clock and options.clock() or nil
+  if options.on_phase then options.on_phase({ phase=name, event='start' }) end
+  local default = not (options.modules and options.modules[name])
+  local argument = default and (name == 'parse' or name == 'optimize') and options or context
+  local output, diagnostics = fn(value, argument)
+  append_diagnostics(bag, diagnostics)
+  if options.on_phase then
+    local elapsed = started and options.clock and (options.clock() - started) or nil
+    options.on_phase({ phase=name, event='finish', elapsed=elapsed, has_errors=has_errors(bag) })
+  end
+  return output
+end
+
+local function finalize_sql(bundle, opts, bag)
+  if not bundle then return nil end
+  if has_errors(bag) and not opts.best_effort then return nil end
+  assert(type(bundle)=='table' and type(bundle.statements)=='table', 'emitter must return SQL bundle')
+  bundle.authoritative = not has_errors(bag)
+  bundle.dialect = opts.dialect
+  return bundle
+end
+
+local function standalone(compiler, name, value, options)
+  local opts = normalize(compiler._options, options)
+  local bag = new_bag()
+  local output = run_phase(name, value, opts, bag)
+  if name == 'emit' then output = finalize_sql(output, opts, bag) end
+  return output, sorted(bag)
+end
+
+for _, phase in ipairs(PHASES) do
+  Compiler[phase] = function(self, value, options)
+    return standalone(self, phase, value, options)
+  end
+  M[phase] = function(value, options)
+    return standalone({ _options = {} }, phase, value, options)
+  end
+end
+
+function Compiler:transpile(source, overrides)
+  local options = normalize(self._options, overrides)
+  assert(type(source) == 'string', 'SAS source must be a string')
+  local bag = new_bag()
+  local result = {
+    diagnostics = {}, ok = false,
+    metadata = {
+      dialect=options.dialect, missing_policy=options.missing_policy,
+      strict=options.strict, best_effort=options.best_effort,
+      requested_stop=options.stop_after,
+    },
+  }
+  local value = source
+  local fields = { parse='ast', analyze='semantic', lower='ir', optimize='optimized_ir', emit='sql' }
+  for _, phase in ipairs(PHASES) do
+    if has_errors(bag) and (not options.best_effort or
+        not (options.modules and options.modules[phase])) then break end
+    value = run_phase(phase, value, options, bag)
+    result[fields[phase]] = value
+    result.metadata.last_phase = phase
+    if value == nil then break end
+    if phase == options.stop_after then break end
+  end
+  result.sql = finalize_sql(result.sql, options, bag)
+  result.diagnostics = sorted(bag)
+  result.ok = not has_errors(bag) and result[fields[options.stop_after]] ~= nil
+  result.metadata.completed = result[fields[options.stop_after]] ~= nil
+  return result
+end
+
+---@param source string
+---@param options? Sas2SqlOptions
+---@return Sas2SqlCompileResult
+function M.transpile(source, options)
+  return Compiler.transpile({ _options = {} }, source, options)
+end
+
+---@param options? Sas2SqlOptions
+---@return table
+function M.new(options)
+  return setmetatable({ _options = normalize(nil, options) }, Compiler)
+end
+
+return M

@@ -1,0 +1,94 @@
+name: sas-delta-lakehouse
+
+x-s3-environment: &s3-environment
+  MINIO_ENDPOINT: http://minio:9000
+  AWS_ACCESS_KEY_ID: ${LAKEHOUSE_MINIO_USER:-lakehouse}
+  AWS_SECRET_ACCESS_KEY: ${LAKEHOUSE_MINIO_PASSWORD:-local-lakehouse-dev}
+  AWS_REGION: us-east-1
+
+services:
+  minio:
+    image: ghcr.io/intikhab49/minio-from-source:RELEASE.2025-10-15T17-29-55Z
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${LAKEHOUSE_MINIO_USER:-lakehouse}
+      MINIO_ROOT_PASSWORD: ${LAKEHOUSE_MINIO_PASSWORD:-local-lakehouse-dev}
+    volumes:
+      - minio-data:/data
+    ports:
+      - "127.0.0.1:${LAKEHOUSE_S3_PORT:-19000}:9000"
+      - "127.0.0.1:${LAKEHOUSE_CONSOLE_PORT:-19001}:9001"
+
+  minio-init:
+    image: sas-delta-lakehouse-spark:3.5.1
+    command: ["python", "/opt/lakehouse/bootstrap_bucket.py"]
+    environment: *s3-environment
+    depends_on:
+      minio:
+        condition: service_started
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: metastore
+      POSTGRES_USER: hive
+      POSTGRES_PASSWORD: local-metastore-dev
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hive -d metastore"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+
+  metastore:
+    build:
+      context: ../..
+      dockerfile: docker/lakehouse/Dockerfile
+      target: metastore
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    environment: *s3-environment
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo > /dev/tcp/127.0.0.1/9083"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+  spark:
+    image: sas-delta-lakehouse-spark:3.5.1
+    build:
+      context: ../..
+      dockerfile: docker/lakehouse/Dockerfile
+      target: spark
+    environment:
+      <<: *s3-environment
+      SAS_RUNTIME_WAREHOUSE: s3a://warehouse/delta
+      SAS_RUNTIME_METASTORE_URI: thrift://metastore:9083
+    depends_on:
+      metastore:
+        condition: service_healthy
+    volumes:
+      - ../../cli:/workspace/cli:ro
+      - ../../src:/workspace/src:ro
+      - ./:/workspace/docker/lakehouse:ro
+
+  trino:
+    image: trinodb/trino:474
+    environment:
+      MINIO_ROOT_USER: ${LAKEHOUSE_MINIO_USER:-lakehouse}
+      MINIO_ROOT_PASSWORD: ${LAKEHOUSE_MINIO_PASSWORD:-local-lakehouse-dev}
+    depends_on:
+      metastore:
+        condition: service_healthy
+    volumes:
+      - ./trino/delta.properties:/etc/trino/catalog/delta.properties:ro
+    ports:
+      - "127.0.0.1:${LAKEHOUSE_TRINO_PORT:-18080}:8080"
+
+volumes:
+  minio-data:
+  postgres-data:

@@ -1,0 +1,132 @@
+local nodes = require('sas2sql.ast.nodes')
+local literals = require('sas2sql.lexer.literals')
+local M = {}
+
+local function integer(token)
+  if not token or not token:match('^%d+$') then return end
+  local value=tonumber(token)
+  if value and value<=2147483647 then return value end
+end
+
+function M.declaration(st, reject, variables)
+  local entries=st.entries
+  local function invalid(message) reject(st,'SEM-ARRAY',message) end
+  local name=entries[1] and entries[1].kind=='Identifier' and entries[1].value
+  local dims=entries[2] and entries[2].tokens
+  if not name or not dims or #st.options>0 then
+    invalid('Expected ARRAY name followed by one dimension')
+  end
+  local lower,upper,inferred=1,nil,#dims==1 and dims[1]=='*'
+  if not inferred then
+    local at=1
+    local function bound()
+      local sign=1
+      if dims[at]=='-' or dims[at]=='+' then
+        sign=dims[at]=='-' and -1 or 1
+        at=at+1
+      end
+      local value=integer(dims[at])
+      at=at+1
+      return value and sign*value
+    end
+    upper=bound()
+    if dims[at]==':' then
+      lower,at=upper,at+1
+      upper=bound()
+    end
+    if not lower or not upper or upper<lower or upper-lower>=2147483647 or at<=#dims then
+      invalid('Expected a positive array size or one constant lower:upper range')
+    end
+  end
+  local at=3
+  local character=entries[at] and entries[at].value=='$'
+  if character then at=at+1 end
+  local length=entries[at] and entries[at].token_type=='number' and integer(entries[at].value) or nil
+  if length then
+    if character and (length<1 or length>32767) or not character and length~=8 then
+      invalid('Expected a valid character length or numeric length 8')
+    end
+    at=at+1
+  end
+  local temporary=entries[at] and entries[at].kind=='Identifier' and entries[at].value.key=='_temporary_'
+  if temporary then at=at+1 end
+  local members={}
+  local lists={_all_='all',_numeric_='numeric',_character_='character'}
+  while entries[at] and entries[at].kind=='Identifier' and not temporary do
+    local first=entries[at].value
+    at=at+1
+    if entries[at] and entries[at].value=='-' then
+      local last=entries[at+1] and entries[at+1].kind=='Identifier' and entries[at+1].value
+      local prefix,start=first.raw:match('^(.-)(%d+)$')
+      local end_prefix,finish
+      if last then end_prefix,finish=last.raw:match('^(.-)(%d+)$') end
+      local start_num,end_num=integer(start),integer(finish)
+      if first.quoted or not last or last.quoted or not start_num or not end_num or
+          prefix:lower()~=end_prefix:lower() or end_num<start_num or
+          start:sub(1,1)=='0' and #finish<#start then
+        invalid('Expected an ascending numbered variable range')
+      end
+      local width=#start>1 and start:sub(1,1)=='0' and #start or 1
+      for i=start_num,end_num do
+        members[#members+1]=nodes.identifier(prefix..string.format('%0'..width..'d',i))
+      end
+      at=at+2
+    else
+      local list=not first.quoted and lists[first.key]
+      if list then
+        local expanded=variables(list)
+        if #expanded==0 then invalid('Array variable list is empty: '..first.raw) end
+        for _,member in ipairs(expanded) do members[#members+1]=member end
+      else
+        members[#members+1]=first
+      end
+    end
+  end
+  local initializers=entries[at] and entries[at].kind=='Group' and entries[at].tokens or nil
+  if initializers then at=at+1 end
+  if entries[at] then invalid('Expected variable names followed by optional initial values') end
+  upper=inferred and #members or upper
+  if not upper or upper<lower or #members>0 and #members~=upper-lower+1 then
+    invalid('Array dimension must match its number of elements')
+  end
+  if not temporary and #members==0 then
+    for i=1,upper-lower+1 do members[i]=nodes.identifier(name.raw..i) end
+  end
+  local values={}
+  if initializers then
+    local i=1
+    while i<=#initializers do
+      local token=initializers[i]
+      i=i+1
+      if token~=',' then
+        local count=1
+        if initializers[i]=='*' then
+          count=integer(token)
+          token=initializers[i+1] or ''
+          i=i+2
+          if not count or count<1 then invalid('Expected a positive ARRAY initializer repeat count') end
+        end
+        local sign
+        if token=='+' or token=='-' then
+          sign,token=token,initializers[i] or ''
+          i=i+1
+        end
+        local lit=literals.scan(token,1)
+        if not lit or lit.invalid or lit.span.end_offset~=#token+1 or sign and lit.kind~='number' or
+            (lit.kind~='number' and lit.kind~='string' and lit.kind~='missing') then
+          invalid('ARRAY initializers require simple numeric or character literals')
+        end
+        if sign=='-' then
+          lit.value=type(lit.value)=='number' and -lit.value or '-'..lit.value
+        end
+        lit.tag,lit.span='Literal',st.span
+        if #values+count>upper-lower+1 then invalid('Too many ARRAY initial values') end
+        for _=1,count do values[#values+1]=lit end
+      end
+    end
+  end
+  return {name=name,members=members,lower=lower,upper=upper,length=length,
+    character=character,temporary=temporary,values=values}
+end
+
+return M
