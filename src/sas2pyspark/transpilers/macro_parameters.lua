@@ -70,7 +70,7 @@ end
 function M.describe(state)
   local args={}
   for _,field in ipairs(state.ordered) do
-    local text=field.text
+    local text=field.text or ''
     local typ,default='str',python.literal(text)
     if field.numeric then
       -- Keep noncanonical spellings when the same value also supplies SAS text.
@@ -81,7 +81,11 @@ function M.describe(state)
         if text:match('^%d+%.%d+$') then default=text:gsub('^0+(%d)','%1') end
       end
     end
-    args[#args+1]={name=field.name,type=typ,default=default}
+    if field.items then
+      args[#args+1]={name=field.name,type='Sequence[str]',default=field.items,list=true}
+    elseif state.fields[field.name] then
+      args[#args+1]={name=field.name,type=typ,default=default}
+    end
   end
   return args
 end

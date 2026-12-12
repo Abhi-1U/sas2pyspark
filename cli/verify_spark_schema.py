@@ -26,7 +26,7 @@ def verify(spark, manifest):
         if not isinstance(columns, list) or not columns or any(
             not isinstance(column, dict) or column.get("position") != i
             or not isinstance(column.get("name"), str) or not column["name"]
-            or column.get("spark_type") not in ("DOUBLE", "STRING", "BOOLEAN")
+            or column.get("spark_type") not in ("DOUBLE", "STRING", "BOOLEAN", "BINARY")
             for i, column in enumerate(columns, 1)
         ):
             raise ValueError(f"{identifier} has invalid column descriptors in the manifest")

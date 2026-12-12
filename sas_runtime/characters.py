@@ -123,6 +123,29 @@ def catx(delimiter, *values):
     return _text(delimiter).join(item for item in items if item)
 
 
+def _needs_quotes(text, delimiter):
+    # Also catch a separator that starts inside the field and ends in the
+    # following separator, e.g. a trailing "|" with delimiter "||".
+    return ('"' in text or '\n' in text or '\r' in text
+            or (text + delimiter).find(delimiter) < len(text))
+
+
+@scalar("string")
+def catx_missing(delimiter, marker, *values):
+    """Preserve positions before CATX's numeric conversion can turn NULL into '.'."""
+    def field(value):
+        if value is None or (isinstance(value, float) and math.isnan(value)):
+            return marker
+        text = _cat_item(value).strip(" ")
+        if not text:
+            return marker
+        if text == marker or _needs_quotes(text, delimiter):
+            return '"' + text.replace('"', '""') + '"'
+        return text
+
+    return delimiter.join(field(value) for value in values)
+
+
 @scalar("string")
 def ifc(test, when_true, when_false, *missing):
     if test is None:

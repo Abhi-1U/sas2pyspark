@@ -28,7 +28,7 @@ local function map_column(column)
       sas.temporal={kind=kind,unit=units.unit,epoch=units.epoch}
     end
   end
-  return {name=column.name,position=column.varnum,spark_type=assert(spark_types[column.type]),sas=sas}
+  return {name=column.name,position=column.varnum,spark_type=column.semantic_kind=='digest' and 'BINARY' or assert(spark_types[column.type]),sas=sas}
 end
 
 function M.field(dialect,value,column)

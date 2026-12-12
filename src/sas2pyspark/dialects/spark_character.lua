@@ -8,6 +8,29 @@ local signatures={
   INDEX={min=2,max=2,kinds={'character','character'}},
   PRXMATCH={min=2,max=2,kinds={'character','character'}},
 }
+-- SAS hash functions return raw bytes in a character field. Never convert
+-- the digest to a UTF-8 string on the way to a $HEXw. format or table.
+M.digests={MD5=16,SHA1=20,SHA224=28,SHA256=32,SHA384=48,SHA512=64}
+function M.byte_width(arg)
+  if arg.type.semantic_kind~='digest' and (arg.version_id or arg.column_id) then return arg.type.length end
+end
+
+function M.bytes(sql,width)
+  if width then return "RPAD(COALESCE(CAST("..sql.." AS BINARY), X''), "..width..", X'20')" end
+  return 'CAST('..sql..' AS BINARY)'
+end
+
+for name,size in pairs(M.digests) do
+  signatures[name]={min=1,max=1,kinds={'character'},length=size}
+  M.functions[name]=function(args,node)
+    local bytes=M.bytes(args[1],node.resolved_signature.byte_width)
+    local encoded
+    if name=='MD5' or name=='SHA1' then encoded=name..'('..bytes..')'
+    else encoded='SHA2('..bytes..', '..(size*8)..')' end
+    return 'UNHEX('..encoded..')'
+  end
+end
+
 local classes={a='A-Za-z',d='0-9',s='\\x09-\\x0D ',p='\\x21-\\x2F\\x3A-\\x40\\x5B-\\x60\\x7B-\\x7E',
   l='a-z',u='A-Z',x='0-9A-Fa-f',c='\\x00-\\x1F\\x7F',w='\\x20-\\x7E',
   f='A-Za-z_',n='A-Za-z0-9_',h='\\x09'}
@@ -47,7 +70,9 @@ function M.resolve(node,name,arguments,resolve,reject)
     args[i]=arg
   end
   local extra={}
-  if name=='SCAN' or name=='COMPRESS' then
+  if M.digests[name] then
+    extra.byte_width=M.byte_width(args[1])
+  elseif name=='SCAN' or name=='COMPRESS' then
     local scan=name=='SCAN'
     local chars=constant(args[scan and 3 or 2],reject,node) or (scan and ' !$%&()*+,-./;<^|' or ' ')
     local modifiers=(constant(args[scan and 4 or 3],reject,node) or ''):lower()
@@ -63,7 +88,7 @@ function M.resolve(node,name,arguments,resolve,reject)
   end
   local length=spec.length=='source' and args[1].type.length or spec.length
   return {kind='call',function_id=name,args=args,
-    type=length and {kind='character',length=length} or {kind='numeric'},
+    type=length and {kind='character',length=length,semantic_kind=M.digests[name] and 'digest' or nil} or {kind='numeric'},
     resolved_signature=extra,span=node.span,semantics={replay_safe=true}}
 end
 
@@ -116,6 +141,7 @@ function M.functions.PRXMATCH(args,node,ctx)
 end
 
 function M.functions.SAS_RESIZE(args,node)
+  if node.resolved_signature.binary then return M.bytes(args[1],node.resolved_signature.length) end
   return 'RPAD(COALESCE('..args[1]..", ''), "..node.resolved_signature.length..", ' ')"
 end
 

@@ -1,4 +1,5 @@
 --- SAS format catalogs and PUT/INPUT over Spark's SAS numeric storage units.
+local character=require('sas2pyspark.dialects.spark_character')
 local literals=require('sas2pyspark.lexer.literals')
 local M={functions={}}
 local numeric={kind='numeric'}
@@ -115,7 +116,18 @@ function M.resolve(node,name,arguments,resolve,ctx,reject)
     local family,width,decimals=raw:match('^(.-)(%d+)%.(%d*)$')
     width,decimals=tonumber(width),tonumber(decimals) or 0
     local date_format=({DATE=9,YYMMDD=10,MMDDYY=10,DDMMYY=10,E8601DA=10})[family]
-    if date_format and width==date_format then
+    if name=='PUT' and (family=='$HEX' or family=='HEX' or raw=='$HEX.' or raw=='HEX.') then
+      family=family or raw:sub(1,-2)
+      local bytes=family=='$HEX'
+      if value.type.kind~=(bytes and 'character' or 'numeric') then
+        reject(node,'FUNC-TYPE','Input type does not match '..raw..' (use $HEXw. for digest bytes)')
+      end
+      width=width or (bytes and math.min(32767,2*value.type.length) or 8)
+      if width<1 or width>(bytes and 32767 or 16) or not raw:match('%.$') then
+        reject(node,'FUNC-FORMAT','Invalid hexadecimal format '..raw)
+      end
+      result={kind='character',length=width}
+    elseif date_format and width==date_format then
       if value.type.kind~=(name=='PUT' and 'numeric' or 'character') then reject(node,'FUNC-TYPE','Input type does not match '..raw) end
       result=name=='PUT' and {kind='character',length=width} or date
     elseif family=='$' or family=='$CHAR' then
@@ -131,6 +143,7 @@ function M.resolve(node,name,arguments,resolve,ctx,reject)
       reject(node,'FUNC-FORMAT','Unsupported or undefined SAS format '..raw)
     end
     spec={family=family,width=width,decimals=decimals,date_format=date_format~=nil}
+    if family=='$HEX' then spec.byte_width=character.byte_width(value) end
   end
   return {kind='call',function_id=name,args={value},type=result,resolved_signature=spec,
     span=node.span,semantics={replay_safe=true}}
@@ -191,6 +204,15 @@ function M.functions.PUT(args,node,ctx)
   local sql=args[1]
   if spec.custom then return custom(sql,spec.custom,ctx) end
   local width=spec.width
+  if spec.family=='$HEX' then
+    return "RPAD(HEX("..character.bytes(sql,spec.byte_width).."), "..width..", ' ')"
+  elseif spec.family=='HEX' then
+    if width==16 then
+      local bits="JAVA_METHOD('java.lang.Double', 'doubleToRawLongBits', CAST("..sql.." AS DOUBLE))"
+      return "CASE WHEN "..sql.." IS NOT NULL THEN LPAD(HEX(CAST("..bits.." AS BIGINT)), 16, '0') END"
+    end
+    return "SUBSTRING(LPAD(HEX(CAST("..sql.." AS BIGINT)), 16, '0'), "..(17-width)..", "..width..")"
+  end
   if spec.family:sub(1,1)=='$' then return "RPAD(COALESCE("..sql..", ''), "..width..", ' ')" end
   local output
   if spec.date_format then output=format_date(sql,spec.family)

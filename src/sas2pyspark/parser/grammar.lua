@@ -354,7 +354,7 @@ end
 function G.parse(source, opts)
   local macro=require('sas2pyspark.parser.macro')
   local preserve=opts and (opts.spark_profile=='minio-hive' or opts.spark_profile=='minio-delta')
-  local expanded,map,issues=macro.expand(source,preserve)
+  local expanded,map,issues=macro.expand(source,preserve,preserve and opts.spark_fidelity=="idiomatic")
   if not expanded then return nil,issues end
   local ast,diagnostics=parse_program(expanded,opts)
   if preserve then macro.bind_values(ast,map,expanded) end

@@ -1,6 +1,7 @@
 --- Lower the Spark-compatible subset of typed SAS expressions to Column builders.
 local python=require('sas2pyspark.transpilers.python')
 local macro_parameters=require('sas2pyspark.transpilers.macro_parameters')
+local digests=require('sas2pyspark.dialects.spark_character').digests
 local M={}
 
 local column_helpers={
@@ -65,13 +66,18 @@ local function args_of(nodes,ctx,resolve)
   return args
 end
 
+local function parameter_value(ctx,node)
+  local key=macro_parameters.register(ctx.macro_parameters,node,ctx.dialect)
+  if ctx.parameter_names then ctx.parameter_names[key]=true;return key end
+  return 'sql_parameters['..literal(key)..']'
+end
+
 emit=function(node,ctx,resolve)
   if not node then return end
   local kind=node.kind
   if kind=='literal' then
     if node.macro_parts and ctx.macro_parameters then
-      local parameter=macro_parameters.register(ctx.macro_parameters,node,ctx.dialect)
-      return 'F.lit(sql_parameters['..literal(parameter)..'])'
+      return 'F.lit('..parameter_value(ctx,node)..')'
     end
     if type(node.value)=='number' then return 'F.lit('..numeric_literal(node.value)..')' end
     if type(node.value)=='string' then return 'F.lit('..literal(node.value,true)..')' end
@@ -154,7 +160,24 @@ emit=function(node,ctx,resolve)
     end
   elseif kind=='call' then
     local id=node.function_id
-    if ctx.options.native_columns and id=='SAS_RUNTIME_NUMBER' and node.args[1].kind=='literal' then
+    local spec=node.resolved_signature
+    if id=='SAS_RESIZE' and spec and spec.binary then
+      local value=emit(node.args[1],ctx,resolve)
+      if value then return python.call('SAS.fixed_bytes',{value,tostring(spec.length)}) end
+    elseif digests[id] or id=='PUT' and spec and (spec.family=='HEX' or spec.family=='$HEX') then
+      local input=node.args[1]
+      local value=emit(input,ctx,resolve)
+      if not value then return end
+      if spec.byte_width then
+        value=python.call('SAS.fixed_bytes',{value,tostring(spec.byte_width)})
+      end
+      if digests[id] then return python.call('SAS.'..id:lower(),{value}) end
+      return python.call('SAS.put',{value,literal(spec.family..spec.width..'.')})
+    elseif ctx.options.native_columns and (id=='CATX' or id=='CATS' or id=='CATT' or id=='CAT'
+        or id=='SAS_CHAR_FIT' or id=='SAS_CHAR_PAD') then
+      local args=args_of(node.args,ctx,resolve)
+      if args then return python.call('SAS.'..id:lower():gsub('^sas_',''),args) end
+    elseif ctx.options.native_columns and id=='SAS_RUNTIME_NUMBER' and node.args[1].kind=='literal' then
       return 'F.lit(macro_numbers['..node.args[1].value..']).cast("double")'
     elseif id=='INTNX' then
       local interval,date,step,alignment=table.unpack(node.args)
@@ -170,8 +193,7 @@ emit=function(node,ctx,resolve)
         if not unit then return python.call('F.round',{args[1]}) end
         if unit.kind=='literal' then
           if unit.macro_parts and ctx.macro_parameters then
-            local key=macro_parameters.register(ctx.macro_parameters,unit,ctx.dialect)
-            return python.call('SAS.round_native',{args[1],'sql_parameters['..literal(key)..']'})
+            return python.call('SAS.round_native',{args[1],parameter_value(ctx,unit)})
           end
           for scale=-15,15 do
             if unit.value==tonumber('1e'..(-scale)) then

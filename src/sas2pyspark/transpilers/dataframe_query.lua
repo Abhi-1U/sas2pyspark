@@ -96,6 +96,10 @@ function M.emit(query,ctx,table_schema,options)
       local pred=expressions.predicate(q.where,ctx,resolve)
       if not pred then return end
       current=frame('filtered',call(current..'.filter',{pred}))
+    elseif options.list_filter and q==query then
+      local key=resolve(q.group_by[1])
+      if not key then return end
+      current=frame('filtered',call(current..'.filter',{'F.rtrim('..key..').isin(items)'}))
     elseif options.filter and q==query then
       current=frame('filtered',call(current..'.filter',{options.filter}))
     end
@@ -113,6 +117,9 @@ function M.emit(query,ctx,table_schema,options)
       local name,qualifier=identifier(key)
       if key.kind~='identifier' or not name then return end
       groups[i]=column(name,qualifier)
+      if options.list_filter and q==query then
+        groups[i]='F.rtrim('..groups[i]..').alias('..py.literal(name)..')'
+      end
       group_keys[key.column_id or name:lower()]=name
       group_names[name:lower()]=true
     end
@@ -140,7 +147,16 @@ function M.emit(query,ctx,table_schema,options)
       if q==query and fuse then
         local output=table_schema.columns[i]
         if not output then return end
-        fields[i]=value..'.cast('..py.literal(output.spark_type:lower())..').alias('..py.literal(output.name)..')'
+        local alias={py.literal(output.name)}
+        if options.list_filter then
+          if key_name and output.sas.length then
+            value=call('SAS.pad_group',{value,tostring(output.sas.length)})
+          end
+          if output.sas.format then
+            alias[2]='metadata={"sas_format": '..py.literal(output.sas.format)..'}'
+          end
+        end
+        fields[i]=value..'.cast('..py.literal(output.spark_type:lower())..').alias('..table.concat(alias,', ')..')'
       elseif ctx.options.native_columns and node.kind=='identifier' and identifier(node)==names[i] then
         fields[i]=value
       else

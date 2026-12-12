@@ -1033,6 +1033,11 @@ local function spark_data_step(ast,ctx)
     if typ.kind~=value.type.kind or typ.kind=='boolean' then
       reject(st,'SEM-ASSIGN','Incompatible SAS assignment type')
     end
+    if typ.semantic_kind=='digest' then
+      if value.type.semantic_kind=='digest' and value.type.length==typ.length then return value end
+      return {kind='call',function_id='SAS_RESIZE',args={value},type=typ,
+        resolved_signature={length=typ.length,binary=true},span=st.span,semantics={replay_safe=true}}
+    end
     if typ.kind=='character' and ctx.options.dialect:lower()=='pyspark' and
         value.kind=='call' and (spark_runtime.cat[value.function_id] or value.function_id=='QUOTE') then
       return character_width(st,value,typ.length,'SAS_CHAR_FIT')
@@ -1307,6 +1312,9 @@ local function spark_data_step(ast,ctx)
       end
     end
     local typ=old and old.type or expr.type
+    if expr.type.semantic_kind=='digest' and typ.kind=='character' then
+      typ={kind='character',length=typ.length,semantic_kind='digest'}
+    end
     expr=fit_assignment(expr,typ,st)
     if carry then
       if guard and not otherwise and self_updates[key] and typ.kind=='numeric' then

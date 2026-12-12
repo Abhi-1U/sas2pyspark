@@ -265,6 +265,100 @@ To run the same test on MinIO, add the matching S3A JARs and set
 and removes its own unique subdirectory. Use an isolated Spark catalog for this
 test.
 
+### Hashes and row checksums
+
+The Python runtime, DATA steps and PROC SQL support the following digest
+functions on Spark. A digest is a Spark `BINARY` value. To persist a printable
+uppercase string, use `PUT` with the corresponding character format.
+
+| SAS | Python Column builder | Bytes | Full display format |
+| --- | --- | ---: | --- |
+| MD5 | `S.md5` | 16 | `$HEX32.` |
+| SHA1 | `S.sha1` | 20 | `$HEX40.` |
+| SHA224 | `S.sha224` | 28 | `$HEX56.` |
+| SHA256 | `S.sha256` | 32 | `$HEX64.` |
+| SHA384 | `S.sha384` | 48 | `$HEX96.` |
+| SHA512 | `S.sha512` | 64 | `$HEX128.` |
+
+For a SAS program that builds the message using `CATX`, preserve its column
+order, delimiter and numeric conversion rules.
+
+```sas
+data checked;
+  set orders;
+  checksum = put(sha256(catx('|', customer_id, region, product_code)), $hex64.);
+run;
+```
+
+```python
+from pyspark.sql import functions as F
+from sas_runtime import functions as S
+
+message = S.catx("|", F.col("customer_id"), F.col("region"), F.col("product_code"))
+checked = orders.withColumn("checksum", S.sha256_hex(message))
+# Equivalent two-step expression
+digest = S.sha256(message)
+printable = S.put(digest, "$HEX64.")
+```
+
+- The runtime hashes UTF-8 text or binary data exactly as supplied, including
+  trailing spaces. A null message gives a null digest. The compiler uses
+  `S.fixed_bytes(value, width)` for SAS fixed-width source fields, padding
+  with spaces, including for missing character fields. Specify identical
+  encodings and field widths for cross-system comparisons.
+- `S.hex(value, width)` and `S.put(value, "$HEXw.")` convert bytes to hex.
+  The width counts output digits, with truncation or blank padding. Omitting
+  the width in the runtime returns all digits. A SAS FORMAT declaration
+  alone leaves the underlying digest binary.
+- `S.hexw(number, width)` and `S.put(number, "HEXw.")` handle numeric values.
+  Widths 1 through 15 truncate towards zero and retain the low hexadecimal
+  digits of the Spark long. The default is 8. Width 16 uses the IEEE 754
+  bits of a double via Spark SQL `java_method`. Numeric nulls remain null.
+  The Python `S.put` helper currently handles these two hex format families.
+  The compiler also supports the other formats described below.
+
+Run `PYTHONPATH=. python3 tests/integration/spark_checksums.py` to compare
+against Python's `hashlib` and `struct`. For a separate Spark environment,
+compile with `--generate DIR` and then run with `--jobs DIR` there.
+
+### Keeping missing fields in row checksums
+
+For reconciliation, `S.row_checksum` keeps the given field order and returns
+an uppercase SHA-256 digest. Inspect the exact message with `S.catx` and
+the keyword argument `missing="<NULL>"`. Ordinary `S.catx` and unmodified
+SAS CATX expressions keep their original behavior.
+
+```python
+from pyspark.sql import functions as F
+from sas_runtime import functions as S
+
+fields = [F.col("code"), F.col("city"), S.put(F.col("amount"), "HEX16.")]
+checked = orders.withColumn("checksum", S.row_checksum(*fields))
+message = S.catx("|", *fields, missing="<NULL>")
+# S.sha256_hex(message) produces the same checksum.
+```
+
+The defaults are `delimiter="|"` and `missing="<NULL>"`. Both can be changed
+using literal strings. Missing-aware CATX trims surrounding ASCII spaces
+and uses one marker per null, empty string, all-space string or floating
+NaN. It quotes literal markers and fields containing the delimiter, double
+quotes or line breaks. Embedded double quotes are doubled.
+
+| Ordered fields | Message before hashing |
+| --- | --- |
+| `"A", None, "B"` | `A\|<NULL>\|B` |
+| `"A", "B", None` | `A\|B\|<NULL>` |
+| `"A", "<NULL>", "B"` | `A\|"<NULL>"\|B` |
+| `"A\|B", "C"` | `"A\|B"\|C` |
+
+Unformatted numbers follow the runtime's CATX conversion (12 significant
+digits). For exact finite SAS doubles, the example explicitly uses `HEX16.`
+on both sides. It assumes ordinary numeric missing values arrive as Spark
+nulls. Use the [matching SAS example](examples/row_checksum.sas) with the
+[sample schema](examples/row_checksum_schema.csv) for the same escaping,
+field widths and missing markers. Existing checksums created by skipping
+missing fields must be recomputed on both sides before comparing.
+
 ### Choosing PySpark fidelity
 
 `--spark-fidelity strict` is the default. It preserves the existing code
@@ -667,8 +761,37 @@ branch such as `%tier_rule` can supply its own tier and rate. A macro whose
 entire expansion is an eligible ascending PROC SORT generates a reusable
 DataFrame function such as `macro_sort_by`.
 
+In idiomatic `minio-delta` and `minio-hive` jobs, the compiler also preserves
+eligible list macros as reusable Python functions. For example, the SHOP
+`%region_tables` loop uses `%scan(&list, &i)` for both the table suffix and
+the equality filter on the grouped character key. Its generated
+[`macro_region_tables`](examples/shop_idiomatic/04_region_tables.py) accepts
+one sequence, shares the aggregation and writes every requested group,
+including empty ones. The corresponding
+[`macro_stack`](examples/shop_idiomatic/06_probe_macro_runtime.py) builds the
+SET inputs from the same naming template. Pass the same list to both jobs.
+
+```sh
+spark-submit 04_region_tables.py --sas-regions NORTH SOUTH EAST WEST CENTRAL NEW
+spark-submit 06_probe_macro_runtime.py --sas-regions NORTH SOUTH EAST WEST CENTRAL NEW
+```
+
+Python callers can pass `run(spark, sas_regions=["EAST", "NEW"])`.
+Omitting this argument uses the SAS list defaults. Elements must contain
+only ASCII letters, digits and underscores, be unique ignoring case and
+produce valid table identifiers. Matching data values remains case sensitive.
+The summary trims trailing blanks before grouping and restores the declared
+width for short keys. The Delta projection records SAS formats in column
+metadata under `sas_format`. The Hive writer still requires partition
+layouts for each new output. Changing a list does not remove old tables.
+
+The compiler checks the provenance of both substitutions and requires one
+compatible grouped query per item. A dynamic SET list requires plain inputs
+with the same ordered columns. SQL statements and manifests describe the
+compile-time defaults. Other macro shapes retain compile-time expansion.
+
 The parser tracks the origin of each scalar reference. A single-quoted
-`'Invalid price (&unit)'` stays literal. SAS identifiers, macro control flow,
+`'Invalid price (&unit)'` stays literal. Outside the supported list patterns, SAS identifiers, macro control flow,
 and expressions that determine the compiled program structure still resolve
 during compilation. Recompile after changing those. The raw SQL sidecar
 contains the compiled defaults.

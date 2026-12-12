@@ -1,0 +1,84 @@
+local compiler=require('sas2pyspark')
+local schema={['work.sales']={{name='zone',type='character',length=6},{name='amount',type='numeric'}}}
+
+local function compile(source,profile,mode)
+  local r=compiler.transpile(source,{dialect='pyspark',spark_profile=profile or 'minio-delta',
+    spark_fidelity=mode or 'idiomatic',schema_provider=schema})
+  assert.is_true(r.ok,r.diagnostics[1] and r.diagnostics[1].message)
+  return r.sql.python,r.sql
+end
+local source=[[
+%let zones=RED BLUE;
+%macro totals(names=);
+  %local i z;
+  %let i=1;
+  %do %while(%length(%scan(&names,&i)) > 0);
+    %let z=%scan(&names,&i);
+    proc sql;
+    create table work.Summary_&z as
+      select zone, count(*) as cnt, min(amount) as start_date format=date9.
+      from work.sales where zone="&z" group by zone;
+    quit;
+    %let i=%eval(&i+1);
+  %end;
+%mend;
+%totals(names=&zones)
+]]
+local stack=[[
+%macro combine(names=);
+  %local i n;
+  %let n=%sysfunc(countw(&names));
+  data work.combined;
+  set
+    %do i=1 %to &n;
+      work.Summary_%scan(&names,&i)
+    %end;
+  ;
+  run;
+%mend;
+%combine(names=&zones)
+]]
+
+describe('list-driven Python macros',function()
+  it('binds one source list to the group filter and table template in both profiles',function()
+    for _,profile in ipairs({'minio-hive','minio-delta'}) do
+      local job,sql=compile(source,profile)
+      assert.matches('def macro_totals(spark, items, *, write_table)',job,1,true)
+      assert.matches('SAS_ZONES: Sequence[str] = ("RED", "BLUE",)',job,1,true)
+      assert.matches('SAS.macro_tables(items, "work.Summary_", ""',job,1,true)
+      assert.matches('parser.add_argument("--sas-zones", nargs="+"',job,1,true)
+      assert.is_nil(job:find('"--sas-z"',1,true))
+      assert.is_nil(job:find('Summary_RED',1,true))
+      assert.matches('.groupBy(F.rtrim(',job,1,true)
+      assert.matches('metadata={"sas_format": "date9."}',job,1,true)
+      assert.equals(1,select(2,job:gsub('%.groupBy%(','')))
+      assert.equals(2,#sql.statements)
+      assert.equals(2,#sql.output_manifest.tables)
+    end
+  end)
+
+  it('shares one parameter between the producer and a macro-generated SET',function()
+    local job=compile(source..stack)
+    assert.matches('def macro_combine(',job,1,true)
+    assert.matches('macro_combine(spark, sas_zones, target="work.combined")',job,1,true)
+    assert.equals(1,select(2,job:gsub('SAS_ZONES:','')))
+    assert.is_nil(job:find('Summary_BLUE',1,true))
+  end)
+
+  it('supports one default item and reuses a helper across calls',function()
+    local job=compile((source:gsub('RED BLUE','RED'))..'%let more=GREEN GOLD; %totals(names=&more)')
+    assert.equals(1,select(2,job:gsub('def macro_totals%(','')))
+    assert.matches('SAS_MORE: Sequence[str]',job,1,true)
+    assert.matches('SAS_ZONES: Sequence[str] = ("RED",)',job,1,true)
+  end)
+
+  it('does not couple unrelated substitutions or change strict expansion',function()
+    local other=source:gsub('%%let z=%%scan','%%let other=%%scan(&names,&i); %%let z=%%scan')
+      :gsub('Summary_&z','Summary_&other')
+    local unrelated=compile(other)
+    assert.is_nil(unrelated:find('def macro_totals',1,true))
+    local strict=compile(source,'minio-delta','strict')
+    assert.matches('work.Summary_RED',strict,1,true)
+    assert.is_nil(strict:find('sas_zones',1,true))
+  end)
+end)

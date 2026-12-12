@@ -8,6 +8,7 @@ local spark_layout = require('sas2pyspark.transpilers.spark_layout')
 local datalines_csv = require('sas2pyspark.transpilers.datalines_csv')
 local macro_parameters=require('sas2pyspark.transpilers.macro_parameters')
 local dataframe_query=require('sas2pyspark.transpilers.dataframe_query')
+local list_macro=require('sas2pyspark.transpilers.list_macro')
 local M = {}
 
 local function hive_query(statement)
@@ -110,18 +111,22 @@ local function emit_python(steps,bundle,clean,profile)
   while i<=#steps do
     local step=steps[i]
     local last=i
-    if step.group then
+    local dynamic,finish=list_macro.emit(steps,i,bundle,profile)
+    if step.group and not dynamic then
       local group=step.group
       local targets={[group.target:lower()]=true}
       for j=i+1,#steps do
         local candidate=steps[j].group
-        if not candidate or candidate.before~=group.before or candidate.after~=group.after or
+        if not candidate or candidate.list or candidate.before~=group.before or candidate.after~=group.after or
             candidate.key~=group.key or targets[candidate.target:lower()] then break end
         last=j
         targets[candidate.target:lower()]=true
       end
     end
-    if last>i then
+    if dynamic then
+      rendered[#rendered+1]=dynamic
+      i=finish+1
+    elseif last>i then
       add_step(grouped_step(steps,i,last,profile),{label=step.label},i)
       i=last+1
     else
@@ -288,6 +293,7 @@ function M.emit(ir, ctx)
             if profile=='minio-delta' or bundle.native_columns then
               local plan={}
               for key,value in pairs(root.input.plan) do plan[key]=value end
+              group.list=list_macro.candidate(graph,group,plan,emission_context,tables[1])
               local col=plan.where.left.output_name
               if col then
                 plan.where=nil
@@ -343,7 +349,8 @@ function M.emit(ir, ctx)
       if graph.source_kind=='data_step' and tables and (not bound or columns) then
         if ctx.options.spark_fidelity=='idiomatic' and not ctx.options.spark_stage_run_id and
             ctx.options.spark_output_policy~='replace' then
-          native=require('sas2pyspark.transpilers.idiomatic').emit(graph,emission_context,tables)
+          native=list_macro.stack(graph,bundle,tables,emission_context)
+            or require('sas2pyspark.transpilers.idiomatic').emit(graph,emission_context,tables)
         end
         if not native then
           native,frame=data.dataframe(graph,columns and emission_context or ctx,tables)

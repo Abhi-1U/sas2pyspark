@@ -126,3 +126,33 @@ class SasSession:
                 raise ValueError(f"Invalid Delta partition columns for {dataset}: {configured_keys}")
             writer = writer.partitionBy(*(names[key] for key in configured_keys))
         writer.saveAsTable(target)
+
+
+def macro_items(values):
+    """Normalize a space-separated SAS list or CLI/Python sequence before I/O."""
+    if isinstance(values, str):
+        values = values.split()
+    items = []
+    seen = set()
+    for value in values:
+        if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_]+", value):
+            raise ValueError(f"Invalid SAS table name component: {value!r}")
+        if value.lower() in seen:
+            raise ValueError(f"Repeated SAS table name component: {value!r}")
+        items.append(value)
+        seen.add(value.lower())
+    return items
+
+
+def macro_tables(items, prefix, suffix, *, exclude):
+    """Build ordinary identifiers from the source template before any writes."""
+    tables = []
+    for item in items:
+        name = prefix + item + suffix
+        parts = name.split(".")
+        if len(parts) > 2 or not all(_IDENTIFIER.fullmatch(part) for part in parts):
+            raise ValueError(f"Invalid expanded table name: {name}")
+        if parts[-1].lower() == exclude.split(".")[-1].lower():
+            raise ValueError(f"Macro input and output would overlap: {name}")
+        tables.append(name)
+    return tables

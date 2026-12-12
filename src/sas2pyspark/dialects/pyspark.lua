@@ -14,6 +14,7 @@ function Spark.new(opts)
 end
 
 function Spark:render_type(t)
+  if t.semantic_kind=='digest' then return 'BINARY' end
   local kind=t.kind
   if kind=='character' or kind=='varchar' or kind=='text' then return 'STRING' end
   if kind=='numeric' or kind=='double' or kind=='float' or kind=='time' then return 'DOUBLE' end

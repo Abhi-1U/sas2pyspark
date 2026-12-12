@@ -9,11 +9,13 @@ import builtins
 from pyspark.sql import Column, functions as F
 
 from ._columns import column as _column, number as _number
+from .checksums import fixed_bytes, hex, hexw, md5, put, sha1, sha224, sha256, sha256_hex, sha384, sha512
 from .intervals import intck, intnx
 from ._scalar import PUBLIC as _PUBLIC, register_sql
 from . import calendar as _calendar, characters as _characters, numeric as _numeric, prx as _prx
 from .prx import prxparse
 from .dataframe import assert_unique, do_rows, finite, with_running_state
+from .session import macro_items, macro_tables
 
 
 _ALIASES = {"tzonoff": "tzoneoff", "tzonue2s": "tzoneu2s"}
@@ -122,8 +124,30 @@ def catt(*values):
     return _characters.catt(*_cat_columns(values))
 
 
-def catx(delimiter, *values):
-    return _characters.catx(delimiter, *_cat_columns(values))
+def _checksum_message(delimiter, missing, values):
+    if not values:
+        raise ValueError("Supply at least one checksum field")
+    if not isinstance(delimiter, str) or not delimiter or '"' in delimiter:
+        raise ValueError("Use a nonempty literal delimiter without double quotes")
+    if (not isinstance(missing, str) or not missing or missing.strip(" ") != missing
+            or _characters._needs_quotes(missing, delimiter)):
+        raise ValueError("Use a nonempty missing marker without padding, quotes, newlines or delimiters")
+    return _characters.catx_missing(delimiter, missing, *values)
+
+
+def catx(delimiter, *values, missing=None):
+    """Use SAS CATX by default, or preserve missing positions with a literal marker.
+
+    With missing=, quote literal markers, separators, double quotes and line breaks.
+    """
+    if missing is None:
+        return _characters.catx(delimiter, *_cat_columns(values))
+    return _checksum_message(delimiter, missing, values)
+
+
+def row_checksum(*values, delimiter="|", missing="<NULL>"):
+    """Uppercase SHA-256 of the ordered, missing-aware CATX message."""
+    return sha256_hex(_checksum_message(delimiter, missing, values))
 
 
 def catq(modifiers, *values):
@@ -403,3 +427,8 @@ def rounde(value, unit=1):
     magnitude = F.when(decimal_unit, F.try_divide(multiple, integer)).otherwise(multiple * unit)
     return F.when(unit > 0, F.when(quotient >= 2**53, value).otherwise(F.signum(value) * magnitude))
 
+
+
+def pad_group(value, width):
+    """Restore SAS character width after grouping without truncating long keys."""
+    return F.when(F.length(value) < width, F.rpad(value, width, " ")).otherwise(value)

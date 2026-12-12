@@ -157,11 +157,11 @@ def create_session() -> SparkSession:
     local names={}
     for name in pairs(bindings) do names[#names+1]=name end
     table.sort(names)
-    lines[#lines+1]='    sql_parameters = {'
+    if #names>0 then lines[#lines+1]='    sql_parameters = {' end
     for _,name in ipairs(names) do
       lines[#lines+1]='        "'..name..'": '..bindings[name].python..','
     end
-    lines[#lines+1]='    }'
+    if #names>0 then lines[#lines+1]='    }' end
     lines[3]='def run(\n    spark: SparkSession,\n    partitions: Optional[Dict[str, List[str]]] = None,\n    *,\n    '..
       table.concat(signature,',\n    ')..',\n) -> List[DataFrame]:'
   end
@@ -175,6 +175,7 @@ def create_session() -> SparkSession:
 
 ]=])
   end
+  if macros and macros.lists then table.insert(lines,1,'from typing import Sequence') end
   if helpers then
     local names={}
     for name in pairs(helpers) do names[#names+1]=name end
@@ -228,7 +229,8 @@ def create_session() -> SparkSession:
       for _,parameter in ipairs(parameters) do
         local name,typ=parameter.name,parameter.type
         local flag='--'..name:gsub('_','-')
-        lines[#lines+1]='    parser.add_argument("'..flag..'", type='..typ..', default=argparse.SUPPRESS)'
+        local spec=parameter.list and 'nargs="+", type=str' or 'type='..typ
+        lines[#lines+1]='    parser.add_argument("'..flag..'", '..spec..', default=argparse.SUPPRESS)'
       end
       lines[#lines+1]='    overrides = vars(parser.parse_args())'
       arguments='session, **overrides'

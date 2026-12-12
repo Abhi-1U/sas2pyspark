@@ -72,7 +72,7 @@ local function arithmetic(s,p,fail)
   return value
 end
 
-function M.expand(source,preserve_values)
+function M.expand(source,preserve_values,preserve_lists)
   if not source:find('[&%%][%a_&]') and not source:find(':',1,true) then return source,{} end
   local locate=span.index(source)
   local n=#source
@@ -328,6 +328,27 @@ function M.expand(source,preserve_values)
     end
     return found[#found+1+index] or ''
   end
+  -- Preserve the source of direct %SCAN assignments, separately from the
+  -- expanded text required for semantic analysis and the output manifest.
+  local active_loop,active_call
+  local function scan_origin(value,env,text)
+    local list,index=value:upper():match('^%%SCAN%s*%(%s*&('..identifier..')%.?%s*,%s*&('..identifier..')%.?%s*%)$')
+    if not list or not env[list] then return end
+    local loop=active_loop
+    if not loop.list then
+      local field=binding(env,list)
+      if not field or type(field.text)~='string' then return end
+      loop.list=field.name
+      loop.words={}
+      for word in words(field.text) do loop.words[#loop.words+1]=word end
+    end
+    if not binding(env,list) or binding(env,list).name~=loop.list or
+        tonumber(env[index])~=loop.iteration or loop.words[loop.iteration]~=text then
+      loop.invalid=true
+      return
+    end
+    return {loop=loop.id,macro=active_call,list=loop.list,position=loop.iteration,count=#loop.words}
+  end
   local function substitute(s,env,origin,write,depth)
     depth=depth or 0
     if depth>32 then fail(origin,'Macro function nesting exceeded 32') end
@@ -341,7 +362,7 @@ function M.expand(source,preserve_values)
       if not a then append(s:sub(p),p,#s+1,true); break end
       append(s:sub(p,a-1),p,a,true)
       local b=a+1
-      local value,ref
+      local value,ref,scan
       if s:sub(a,a)=='&' then
         if s:sub(a+1,a+1)=='&' then fail(origin+a-1,'Indirect macro variable references are unsupported') end
         local key,after=s:match('^&('..identifier..')()',a)
@@ -365,6 +386,9 @@ function M.expand(source,preserve_values)
             values[i]=substitute(field.text,env,field.p,false,depth+1)
           end
           value=builtin(word:upper(),values,call_pos)
+          if write and preserve_lists and active_loop and active_call and word:upper()=='SCAN' then
+            scan=scan_origin(s:sub(a,b-1),env,value)
+          end
         elseif word and not write and s:sub(space(s,after),space(s,after))=='(' then
           fail(origin+a-1,'Unsupported macro function %'..word)
         end
@@ -375,6 +399,7 @@ function M.expand(source,preserve_values)
       else
         append(value or s:sub(a,a),a,b,value==nil)
         if ref and value~='' then map[#map].macro_value=ref end
+        if scan and value~='' then map[#map].scan=scan end
       end
       p=b
     end
@@ -430,7 +455,11 @@ function M.expand(source,preserve_values)
         symbol_table(env,node.name)[node.name]={id=runtime_id}
       elseif k=='LET' then
         local key,value,start=assignment(node.value,node.value_start)
-        assign(symbol_table(env,key),key,substitute(value,env,start))
+        local scope=symbol_table(env,key)
+        assign(scope,key,substitute(value,env,start))
+        if preserve_lists and active_loop and active_call then
+          bindings[scope][key].scan=scan_origin(value,env,scope[key])
+        end
       elseif k=='LOCAL' then
         if not getmetatable(env) then fail(p,'%local is allowed only inside a macro') end
         if node.value=='' then fail(p,'Expected at least one macro variable name after %local') end
@@ -445,12 +474,24 @@ function M.expand(source,preserve_values)
       elseif k=='DO' then
         if node.closing~='' then fail(p,'Expected a bare %end') end
         local predicate_start,predicate=node.value:match('^%%[wW][hH][iI][lL][eE]%s*%(()(.*)%)$')
+        local parent=active_loop
+        local function iteration()
+          if preserve_lists then
+            if active_loop==parent then
+              map.loops=map.loops or {}
+              active_loop={id=#map.loops+1,iteration=0}
+              map.loops[active_loop.id]=active_loop
+            end
+            active_loop.iteration=active_loop.iteration+1
+          end
+          execute(node.body,env,depth+1)
+        end
         if node.value=='' then execute(node.body,env,depth+1)
         elseif predicate then
           local origin=node.value_start+predicate_start-1
           while condition(substitute(predicate,env,origin),p) do
             tick(p)
-            execute(node.body,env,depth+1)
+            iteration()
           end
         else
           local key,value,start=assignment(node.value,node.value_start)
@@ -469,11 +510,12 @@ function M.expand(source,preserve_values)
             if bindings[scope] then bindings[scope][key]=nil end
             scope[key]=tostring(i)
             tick(p)
-            execute(node.body,env,depth+1)
+            iteration()
             i=i+increment
           end
           scope[key]=tostring(i)
         end
+        active_loop=parent
       elseif k=='MACRO' then
         local name,opening=node.value:match('^('..identifier..')%s*()%(')
         name=name or node.value:match('^('..identifier..')$')
@@ -521,7 +563,10 @@ function M.expand(source,preserve_values)
           end
         end
         local start=size+1
+        local parent_call=active_call
+        active_call=node.name:lower()
         execute(definition.body,scope,depth+1)
+        active_call=parent_call
         if preserve_values then
           map.calls=map.calls or {}
           map.calls[#map.calls+1]={first=start,last=size+1,name=node.name:lower()}
@@ -549,7 +594,27 @@ function M.expand(source,preserve_values)
 end
 
 -- Match expansion intervals against parsed literal tokens before remapping their spans.
--- Identifiers, syntax fragments and protected single-quoted text stay compile-time.
+-- Only a verified list macro may also bind a table name at runtime.
+local function stack_inputs(step,map,scans)
+  local stmt=step.statements[1]
+  if not step.span.macro_call or #step.statements~=1 or stmt.kind~='SetStatement' then return end
+  local result
+  for i,src in ipairs(stmt.inputs) do
+    local part=scans[src.span.end_offset]
+    if not part or next(src.options) or part.expanded_start<src.span.start_offset then return end
+    local scan=part.scan
+    local loop=map.loops[scan.loop]
+    if loop.invalid or loop.iteration~=scan.count or scan.position~=i or scan.count~=#stmt.inputs then return end
+    local item=loop.words[i]
+    local prefix=src.raw:sub(1,#src.raw-#item)
+    if not prefix:match('^[%w_]*%.?[%w_]*$') or not item:match('^[%w_]+$') then return end
+    result=result or {scan=scan,prefix=prefix,items={}}
+    if result.scan.loop~=scan.loop or result.prefix~=prefix then return end
+    result.items[i]=item
+  end
+  return result
+end
+
 function M.bind_values(ast,map,expanded)
   local complete_calls={}
   for _,call in ipairs(map.calls or {}) do
@@ -565,11 +630,47 @@ function M.bind_values(ast,map,expanded)
     local calls=complete_calls[at.start_offset]
     if calls then at.macro_call=calls[at.end_offset] end
   end
-  local refs={}
+  local refs,scans={},{}
   for _,part in ipairs(map) do
+    if part.scan then scans[part.expanded_end]=part end
     if part.macro_value then refs[#refs+1]=part end
   end
+  if next(scans) then
+    for _,step in ipairs(ast.steps or {}) do
+      if step.kind=='DataStep' then step.span.list_inputs=stack_inputs(step,map,scans) end
+    end
+  end
   if #refs==0 then return end
+  if map.loops then
+    -- Prove that the name contains exactly one substitution, and that the
+    -- same local occurs only twice (target and, verified later, predicate).
+    local counts={}
+    for _,part in ipairs(refs) do
+      local item=part.macro_value
+      counts[item]=(counts[item] or 0)+1
+    end
+    local next_ref=1
+    for _,step in ipairs(ast.steps or {}) do
+      local stmt=step.kind=='ProcSql' and #step.statements==1 and step.statements[1]
+      if stmt and stmt.kind=='CreateTableAs' then
+        local at=stmt.name.span
+        while refs[next_ref] and refs[next_ref].expanded_start<at.start_offset do next_ref=next_ref+1 end
+        local part=refs[next_ref]
+        local item=part and part.macro_value
+        local scan=item and item.scan
+        local loop=scan and map.loops[scan.loop]
+        if loop and not loop.invalid and loop.iteration==scan.count and counts[item]==2 and
+            part.expanded_end<=at.end_offset and
+            (not refs[next_ref+1] or refs[next_ref+1].expanded_start>=at.end_offset) then
+          local prefix=expanded:sub(at.start_offset,part.expanded_start-1)
+          local suffix=expanded:sub(part.expanded_end,at.end_offset-1)
+          if prefix:match('^[%w_]*%.?[%w_]*$') and suffix:match('^[%w_]*$') then
+            stmt.span.list_target={prefix=prefix,suffix=suffix,variable=item.name,scan=scan}
+          end
+        end
+      end
+    end
+  end
   local function annotate(node)
     local first,last=node.span.start_offset,node.span.end_offset
     local lo,hi=1,#refs+1
