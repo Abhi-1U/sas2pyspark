@@ -10,6 +10,7 @@ from pyspark.sql import functions as F
 
 from ._columns import column
 
+_VOLATILE = set()
 _KERNELS = {}
 PUBLIC = {}
 _STRICT = ContextVar("sas_strict", default=False)
@@ -25,7 +26,7 @@ def strict_errors(enabled=True):
         _STRICT.reset(token)
 
 
-def scalar(result_type="double", *, session_option=None, needs_patterns=False):
+def scalar(result_type="double", *, session_option=None, needs_patterns=False, nondeterministic=False):
     """Expose a scalar kernel without creating a Spark context at import time."""
     def expose(kernel):
         @wraps(kernel)
@@ -41,6 +42,8 @@ def scalar(result_type="double", *, session_option=None, needs_patterns=False):
                     raise
                 return None
 
+        if nondeterministic:
+            _VOLATILE.add(kernel.__name__)
         _KERNELS[kernel.__name__] = (evaluate, result_type, session_option, needs_patterns)
 
         @wraps(kernel)
@@ -53,6 +56,7 @@ def scalar(result_type="double", *, session_option=None, needs_patterns=False):
             udf = F.udf(partial(evaluate, strict=_STRICT.get()), result_type)
             if session_option:
                 columns.append(F.current_timezone())
+            if session_option or nondeterministic:
                 udf = udf.asNondeterministic()
             return udf(*columns)
 
@@ -75,4 +79,4 @@ def register_sql(spark, names, *, patterns=(), strict=None):
         elif needs_patterns:
             kernel = _bind_last(kernel, tuple(patterns))
         udf = F.udf(kernel, result_type)
-        spark.udf.register("sasrt_" + name, udf.asNondeterministic() if session_option else udf)
+        spark.udf.register("sasrt_" + name, udf.asNondeterministic() if session_option or name in _VOLATILE else udf)

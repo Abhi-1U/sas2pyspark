@@ -18,6 +18,42 @@ local precedence = {
   ['+']=4, ['-']=4, ['*']=5, ['/']=5,
 }
 
+-- Expand explicit OF variable lists and numbered ranges before resolving
+-- function arity. Leave a variable named "of" alone when used by itself.
+function M.of_list(source,start,limit,span)
+  local keyword,pos=lpeg.match(identifier,source,start)
+  if not keyword or keyword.key~='of' or pos>=limit then return end
+  pos=lpeg.match(skip,source,pos)
+  local refs={}
+  while pos<limit do
+    local first=pos
+    local id,after=lpeg.match(identifier,source,pos)
+    if not id or after>limit then break end
+    pos=lpeg.match(skip,source,after)
+    if source:sub(pos,pos)=='-' then
+      local last,finish=lpeg.match(identifier,source,lpeg.match(skip,source,pos+1))
+      if not last or finish>limit then return end
+      local prefix,lo=id.raw:match('^(.-)(%d+)$')
+      local suffix,hi=last.raw:match('^(.-)(%d+)$')
+      if not lo or not hi or prefix:lower()~=suffix:lower() or #lo>9 or #hi>9 then return end
+      local width=lo:sub(1,1)=='0' and #lo or 1
+      lo,hi=tonumber(lo),tonumber(hi)
+      if hi<lo or hi-lo+#refs>=32767 then return end
+      for i=lo,hi do
+        local raw=prefix..string.format('%0'..width..'d',i)
+        refs[#refs+1]=nodes.variable_ref{name=nodes.identifier(raw),span=span(first,finish)}
+      end
+      pos=lpeg.match(skip,source,finish)
+    else
+      refs[#refs+1]=nodes.variable_ref{name=nodes.identifier(id.raw),span=span(first,after)}
+    end
+  end
+  if #refs>0 and source:sub(pos,pos):match('[,)]') then return refs,pos end
+end
+
+local list_functions={css=true,cv=true,uss=true,pctl=true,iqr=true,geomean=true,harmean=true,
+  choosen=true,ordinal=true,whichc=true,whichn=true,irr=true,npv=true}
+
 function M.parse(source, start, opts)
   local limit = opts and opts.stop_pos or #source + 1
   local pos = start or 1
@@ -105,15 +141,22 @@ function M.parse(source, start, opts)
               pos=after
             end
           end
-          local omitted_lists={compress=1,scan=2,countw=1,findc=1,findw=2}
+          local omitted_lists={compress=1,scan=2,scanq=2,countw=1,findc=1,findw=2}
           if omitted_lists[name.key]==#args and source:sub(pos,pos)==',' then
             arg=nodes.literal{kind='string',value='',span=span(pos,pos+1)}
           elseif name.key=='collate' and #args==1 and source:sub(pos,pos)==',' then
             arg=nodes.literal{kind='missing',value='.',code='.',span=span(pos,pos+1)}
           end
-          arg=arg or expression(1)
-          if not arg then return end
-          args[#args+1]=arg
+          local refs,finish
+          if list_functions[name.key] then refs,finish=M.of_list(source,pos,limit,span) end
+          if refs then
+            for _,ref in ipairs(refs) do args[#args+1]=ref end
+            pos=finish
+          else
+            arg=arg or expression(1)
+            if not arg then return end
+            args[#args+1]=arg
+          end
           advance()
           if source:sub(pos,pos)~=',' or pos>=limit then break end
           pos=pos+1

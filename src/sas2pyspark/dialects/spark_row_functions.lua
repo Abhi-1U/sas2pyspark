@@ -81,12 +81,68 @@ local function observed(args,first)
   return 'ARRAY_COMPACT(ARRAY('..table.concat(values,', ')..'))'
 end
 
-function M.functions.VAR(args)
+function M.functions.CHOOSEN(a)
+  local k='TRY_CAST('..a[1]..' AS INT)'
+  return 'CASE WHEN '..k..' <> 0 THEN TRY_ELEMENT_AT(ARRAY('..
+    table.concat(numeric_values(a),', ',2)..'), '..k..') END'
+end
+function M.functions.ORDINAL(a)
+  local k='TRY_CAST('..a[1]..' AS INT)'
+  return 'CASE WHEN '..k..' > 0 THEN GET(SORT_ARRAY(ARRAY('..
+    table.concat(numeric_values(a),', ',2)..')), '..k..' - 1) END'
+end
+for _,name in ipairs{'WHICHC','WHICHN'} do
+  M.functions[name]=function(a)
+    local v=numeric_values(a)
+    if name=='WHICHC' then
+      for i,x in ipairs(a) do v[i]="NULLIF(RTRIM("..x.."), '')" end
+    end
+    return 'ARRAY_POSITION(ARRAY('..table.concat(v,', ',2)..'), '..v[1]..')'
+  end
+end
+
+local function quantile(p)
+  -- SAS definition 5 averages adjacent values at interior integer ranks.
+  return 'ELEMENT_AT(TRANSFORM(ARRAY(('..p..') * SIZE(v) / 100D), h -> CASE '..
+    'WHEN h = 0 THEN GET(v, 0) WHEN h = SIZE(v) THEN GET(v, SIZE(v)-1) '..
+    'WHEN h = FLOOR(h) THEN GET(v, INT(h)-1)/2D + GET(v, INT(h))/2D '..
+    'ELSE GET(v, INT(h)) END), 1)'
+end
+local function on_values(values,expr)
+  return 'ELEMENT_AT(TRANSFORM(ARRAY('..values..'), v -> CASE WHEN SIZE(v)>0 THEN '..expr..' END), 1)'
+end
+function M.functions.PCTL(a)
+  return 'CASE WHEN '..a[1]..' BETWEEN 0 AND 100 THEN '..
+    on_values('ARRAY_SORT('..observed(a,2)..')',quantile(a[1]))..' END'
+end
+function M.functions.IQR(a)
+  return on_values('ARRAY_SORT('..observed(a)..')',quantile('75D')..' - '..quantile('25D'))
+end
+function M.functions.USS(a)
+  return on_values(observed(a),'AGGREGATE(v, 0D, (s,x) -> s+x*x)')
+end
+for name,expr in pairs{GEOMEAN='EXP(AGGREGATE(v, 0D, (s,x) -> s+LN(x))/SIZE(v))',
+    HARMEAN='SIZE(v)/AGGREGATE(v, 0D, (s,x) -> s+1D/x)'} do
+  M.functions[name]=function(a)
+    return on_values(observed(a),'CASE WHEN ARRAY_MIN(v)<0 THEN NULL WHEN ARRAY_MIN(v)=0 THEN 0D ELSE '..expr..' END')
+  end
+end
+
+local function moment(args,finish)
   -- Welford's sample variance avoids subtracting two large sums of squares.
   return 'AGGREGATE('..observed(args)..", NAMED_STRUCT('n', 0, 'avg', 0D, 'm2', 0D), "..
     "(s, x) -> NAMED_STRUCT('n', s.n + 1, 'avg', s.avg + (x - s.avg) / (s.n + 1), "..
     "'m2', s.m2 + (x - s.avg) * (x - (s.avg + (x - s.avg) / (s.n + 1)))), "..
-    's -> CASE WHEN s.n > 1 THEN s.m2 / (s.n - 1) END)'
+    's -> '..finish..')'
+end
+function M.functions.VAR(args)
+  return moment(args,'CASE WHEN s.n > 1 THEN s.m2 / (s.n - 1) END')
+end
+function M.functions.CSS(args)
+  return moment(args,'CASE WHEN s.n > 0 THEN s.m2 END')
+end
+function M.functions.CV(args)
+  return moment(args,'CASE WHEN s.n > 1 AND s.avg <> 0 THEN 100D * SQRT(s.m2 / (s.n - 1)) / s.avg END')
 end
 function M.functions.STD(args) return 'SQRT('..M.functions.VAR(args)..')' end
 
@@ -121,8 +177,8 @@ local function numeric_result(name,args)
 end
 
 function M.resolve(node,name,arguments,resolve,reject,in_sql)
-  if (name=='SMALLEST' or name=='LARGEST') and #arguments<2 then
-    reject(node,'FUNC-ARITY',name..' requires a rank and at least one value')
+  if ({SMALLEST=true,LARGEST=true,CHOOSEN=true,ORDINAL=true,WHICHC=true,WHICHN=true,PCTL=true})[name] and #arguments<2 then
+    reject(node,'FUNC-ARITY',name..' requires a selector and at least one value')
   end
   if #arguments==0 then
     local code=not in_sql and name=='NMISS' and 'FUNC-ROWWISE' or 'FUNC-ARITY'
@@ -130,7 +186,7 @@ function M.resolve(node,name,arguments,resolve,reject,in_sql)
   end
   if node.distinct then reject(node,'FUNC-QUANTIFIER','DISTINCT requires a PROC SQL aggregate') end
   local args={}
-  local required=name=='COALESCEC' and 'character' or 'numeric'
+  local required=(name=='COALESCEC' or name=='WHICHC') and 'character' or 'numeric'
   local infer=in_sql and name=='COALESCE'
   local inferred
   for i,argument in ipairs(arguments) do
@@ -158,7 +214,7 @@ function M.resolve(node,name,arguments,resolve,reject,in_sql)
     width=math.max(width,arg.type.length or 1)
   end
   local typ=numeric_result(name,args)
-  if name~='CMISS' and required=='character' then
+  if name~='WHICHC' and name~='CMISS' and required=='character' then
     typ={kind='character',length=name=='COALESCEC' and coalescec_length or width}
   end
   return {kind='call',function_id=name,args=args,type=typ,span=node.span,function_kind='rowwise',

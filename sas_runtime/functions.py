@@ -12,6 +12,8 @@ from pyspark.sql import Column, functions as F
 from ._columns import column as _column, number as _number
 from .checksums import fixed_bytes, hex, hexw, md5, sha1, sha224, sha256, sha256_hex, sha384, sha512
 from .formats import input, put
+from . import dynamic_formats as _dynamic, financial as _financial, randoms as _randoms
+from .dynamic_formats import vname, vlabel
 from .intervals import intck, intnx
 from ._scalar import PUBLIC as _PUBLIC, register_sql, strict_errors
 from . import calendar as _calendar, characters as _characters, numeric as _numeric, prx as _prx
@@ -467,7 +469,7 @@ def cmiss(*values):
     return builtins.sum(missing(v).cast("int") for v in values)
 
 
-def var(*values):
+def _moment(values, finish):
     """Sample variance across nonmissing arguments using Welford's recurrence."""
     zero = F.struct(F.lit(0).alias("n"), F.lit(0.0).alias("avg"), F.lit(0.0).alias("m2"))
 
@@ -478,7 +480,20 @@ def var(*values):
         return F.struct(count.alias("n"), avg.alias("avg"), (state.m2 + delta * (x - avg)).alias("m2"))
 
     return F.aggregate(F.array_compact(F.array(*_numbers(values))), zero, update,
-                       lambda s: F.when(s.n > 1, s.m2 / (s.n - 1)))
+                       finish)
+
+
+def var(*values):
+    return _moment(values, lambda s: F.when(s.n > 1, s.m2 / (s.n - 1)))
+
+
+def css(*values):
+    return _moment(values, lambda s: F.when(s.n > 0, s.m2))
+
+
+def cv(*values):
+    return _moment(values, lambda s: F.when((s.n > 1) & (s.avg != 0),
+                                           100 * F.sqrt(s.m2 / (s.n - 1)) / s.avg))
 
 
 def std(*values):
@@ -614,3 +629,161 @@ def prxchange(expression, times, source):
         if literal:
             return transtrn(source, literal[1], literal[2])
     return _prx.prxchange(expression, times, source)
+
+
+def rand(distribution, *args):
+    if isinstance(distribution, str) and not args:
+        name = distribution.strip().upper()
+        if name in ("UNIFORM", "UNIF"):
+            return F.rand()
+        if name in ("NORMAL", "NORM"):
+            return F.randn()
+    return _randoms.rand(distribution, *args)
+
+
+def uuidgen(max_warnings=1, binary_result=0):
+    """Generate a UUID. Spark controls warning logging."""
+    if isinstance(binary_result, Column):
+        raise ValueError("UUIDGEN binary flag must be constant")
+    uuid = F.expr("uuid()")
+    return F.unhex(F.regexp_replace(uuid, "-", "")) if binary_result else uuid
+
+
+def sortc(*values):
+    """Return the sorted array of values for the corresponding CALL SORTC targets."""
+    if not values:
+        raise ValueError("SORTC needs character values")
+    return F.sort_array(F.array(*(F.rtrim(_text(v)) for v in values)))
+
+
+def arcos(x):
+    return F.when(F.abs(_number(x)) <= 1, F.acos(_number(x)))
+
+
+def arsin(x):
+    return F.when(F.abs(_number(x)) <= 1, F.asin(_number(x)))
+
+
+def atan2(y, x):
+    return F.atan2(_number(y), _number(x))
+
+
+def atan(x):
+    return F.atan(_number(x))
+
+
+def cos(x):
+    return F.cos(_number(x))
+
+
+def cosh(x):
+    return finite(F.cosh(_number(x)))
+
+
+def sin(x):
+    return F.sin(_number(x))
+
+
+def sinh(x):
+    return finite(F.sinh(_number(x)))
+
+
+def tan(x):
+    return F.tan(_number(x))
+
+
+def tanh(x):
+    return F.tanh(_number(x))
+
+
+def choosen(index, *values):
+    k = _number(index)
+    size = len(values)
+    return F.when((F.abs(k) >= 1) & (F.abs(k) < size + 1),
+                  F.try_element_at(F.array(*_numbers(values)), k.cast("int")))
+
+
+def ordinal(index, *values):
+    k = _number(index)
+    return F.when((k >= 1) & (k < len(values) + 1),
+                  F.get(F.sort_array(F.array(*_numbers(values))), k.cast("int") - 1))
+
+
+def whichc(target, *values):
+    def key(value):
+        text = F.rtrim(_text(value))
+        return F.when(text != "", text)
+    return F.call_function("array_position", F.array(*map(key, values)), key(target))
+
+
+def whichn(target, *values):
+    return F.call_function("array_position", F.array(*_numbers(values)), _number(target))
+
+
+def _quantile(p, v):
+    h = p * F.size(v) / 100.0
+    i = h.cast("int")
+    return (F.when(h == 0, F.get(v, 0))
+            .when(h == F.size(v), F.get(v, i - 1))
+            .when(h == i, F.get(v, i - 1) / 2 + F.get(v, i) / 2)
+            .otherwise(F.get(v, i)))
+
+
+def pctl(percent, *values):
+    p = _number(percent)
+    return F.when(p.between(0, 100), _quantile(p, _sorted(values)))
+
+
+def iqr(*values):
+    v = _sorted(values)
+    return _quantile(75, v) - _quantile(25, v)
+
+
+def uss(*values):
+    v = F.array_compact(F.array(*_numbers(values)))
+    return F.when(F.size(v) > 0, F.aggregate(v, F.lit(0.0), lambda s, x: s + x * x))
+
+
+def _positive_mean(values, geometric):
+    v = F.array_compact(F.array(*_numbers(values)))
+    if geometric:
+        result = F.exp(F.aggregate(v, F.lit(0.0), lambda s, x: s + F.log(x)) / F.size(v))
+    else:
+        result = F.size(v) / F.aggregate(v, F.lit(0.0), lambda s, x: s + 1 / x)
+    return F.when(F.array_min(v) == 0, 0.0).when(F.array_min(v) > 0, result)
+
+
+def geomean(*values):
+    return _positive_mean(values, True)
+
+
+def harmean(*values):
+    return _positive_mean(values, False)
+
+
+def inputc(value, fmt, width=None, *, rules=None):
+    return _dynamic.dispatch(_dynamic.inputc, value, fmt, width, rules=rules)
+
+
+def inputn(value, fmt, width=None, decimals=None, *, rules=None):
+    return _dynamic.dispatch(_dynamic.inputn, value, fmt, width, decimals, rules=rules)
+
+
+def putc(value, fmt, width=None, *, rules=None):
+    return _dynamic.dispatch(_dynamic.putc, value, fmt, width, rules=rules)
+
+
+def putn(value, fmt, width=None, decimals=None, *, rules=None):
+    return _dynamic.dispatch(_dynamic.putn, value, fmt, width, decimals, rules=rules)
+
+
+def vvalue(value, fmt=None, *, schema=None, rules=None):
+    if schema is not None:
+        name, meta = _dynamic._field(value, schema)
+        fmt = fmt or meta.get("format")
+        value = F.col(name)
+    if fmt is None:
+        return _dynamic.vvalue(value)
+    if isinstance(fmt, str) and fmt.upper().startswith("BEST"):
+        return putn(value, fmt)
+    return put(value, fmt, rules=rules)

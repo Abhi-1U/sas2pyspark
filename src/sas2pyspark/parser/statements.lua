@@ -360,14 +360,24 @@ end
 function Parser:call_stmt()
   local a=self:take().a; local fn=self:read_name()
   if not fn then return self:unsupported(a,'CALL requires routine name') end
-  if fn.key~='missing' and fn.key~='prxchange' and fn.key~='prxsubstr' and
+  if fn.key~='sortc' and fn.key~='missing' and fn.key~='prxchange' and fn.key~='prxsubstr' and
       fn.key~='prxnext' and fn.key~='prxposn' then
     return self:unsupported(a,'Unsupported CALL routine: '..fn.raw)
   end
   if not self:accept('(') then return self:unsupported(a,'CALL '..fn.raw..' requires arguments') end
   local args={}
   while not self:is(')') and self:peek().typ~='eof' do
-    args[#args+1]=self:expression({[',']=true,[')']=true})
+    local refs,finish
+    if fn.key=='sortc' and self:is('OF') then
+      refs,finish=require('sas2pyspark.parser.expressions').of_list(self.src,self:where(),#self.src+1,
+        function(a,b) return span(self.src,a,b) end)
+    end
+    if refs then
+      for _,ref in ipairs(refs) do args[#args+1]=ref end
+      while self:where()<finish do self:take() end
+    else
+      args[#args+1]=self:expression({[',']=true,[')']=true})
+    end
     if not self:accept(',') then break end
   end
   self:expect(')')

@@ -98,7 +98,7 @@ local function parse(source, path)
       nullable=nullable,
       name=name,type=storage,length=length,varnum=varnum,
       semantic_kind=({date='date',datetime='datetime',time='time'})[declared_type],
-      format=optional(row.format),informat=optional(row.informat),
+      label=optional(row.label),format=optional(row.format),informat=optional(row.informat),
     }
   end
   local schemas = {}

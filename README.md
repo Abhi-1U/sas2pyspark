@@ -1,4 +1,4 @@
-# sas2pyspark
+# sas2pyspark <img src="docs/assets/sas2pyspark-hex.png" align="right" width="160" alt="sas2pyspark hex sticker">
 
 A Lua library for translating SAS DATA steps and procedures into SQL or a PySpark function. The public entry point is `require('sas2pyspark')`. A successful compilation returns ordered SQL statements and, for the PySpark target, Python source. Diagnostics carry original SAS byte spans.
 
@@ -692,7 +692,7 @@ sorted observations uniquely.
 
 | Procedure | Spark output |
 | --- | --- |
-| SORT | `DATA=`, `OUT=`, ordinary `BY` or `BY _ALL_`, and stable `NODUPKEY`, `NODUP` or `NODUPRECS`. NODUPKEY keeps the first row per key. NODUP compares adjacent records in sorted order. Optional `DUPOUT=` stores removed observations. `TAGSORT` emits a warning. |
+| SORT | `DATA=`, optional `OUT=`, ordinary `BY` or `BY _ALL_`, and stable `NODUPKEY`, `NODUP` or `NODUPRECS`. NODUPKEY keeps the first row per key. NODUP compares adjacent records in sorted order. Optional `DUPOUT=` stores removed observations. `TAGSORT` emits a warning. |
 | MEANS and SUMMARY | Explicit `VAR` and `OUTPUT OUT=` with optional BY, CLASS, NWAY, and MISSING. Provide output names for N, NMISS, SUM, MEAN, MIN, MAX, STD, VAR, and MEDIAN. With no explicit output statistics, the table includes default statistics under `_STAT_`. The table includes `_TYPE_` and `_FREQ_`. |
 | FREQ | One one-way or two-way `TABLES` request with `OUT=`; COUNT and PERCENT, optional MISSING and cross-tab OUTPCT. |
 | TRANSPOSE | Explicit `VAR`, one `ID`, optional BY and LET. Supply the ordered ID domain with final output column names. Spark checks unknown IDs and duplicate IDs within each group. LET selects the last occurrence using the declared observation order. |
@@ -701,6 +701,48 @@ sorted observations uniquely.
 The procedure subset uses unformatted grouping keys for CLASS, FREQ, and
 TRANSPOSE ID. SAS options such as WEIGHT, FREQ weighting, multilabel formats,
 and APPEND FORCE receive diagnostics. [SAS PROC SORT duplicate behavior](https://support.sas.com/kb/1/566.html)
+
+#### In-place PROC SORT
+
+Both Spark targets treat an omitted `OUT=` and an `OUT=` naming the input
+as the same SAS operation. An unqualified name and its `WORK.` form identify
+the same dataset within the compiler.
+
+```sas
+proc sort data=orders;
+  by customer_id descending order_date;
+run;
+
+data latest;
+  set orders;
+  by customer_id descending order_date;
+  if first.customer_id;
+run;
+```
+
+Writing `proc sort data=orders out=orders;` gives the same result. An ordinary
+in-place sort records the BY order for the current program and reports
+`SEM-SORT-LOGICAL`. The compiler applies it in order-sensitive operations such
+as FIRST., LAST., LAG and _N_. It emits no table write for the sort itself.
+A program containing only this sort produces no executable SQL. Independent
+Spark reads still need an explicit ORDER BY.
+
+When BY keys can tie, supply a verified observation sequence for operations
+that depend on which row comes first. The compiler can also use a declared
+unique key covered by the sort keys. A single SET with implicit output can
+carry order through filtering and renaming when the relevant columns survive
+unchanged. A consuming SET can use KEEP= or DROP= to hide a tie breaker from
+its output while the compiler reads it internally for the window. Removing
+or reassigning the sequence in a materialized intermediate table loses that
+evidence. Without a deterministic order, dependent steps can raise
+`SEM-ORDER-REQUIRED`.
+
+In-place `NODUPKEY`, `NODUP` and `NODUPRECS` change the rows. They require
+a verified sequence and either PySpark's `minio-delta` profile or the Iceberg
+provider with `spark_output_policy='replace'`. With `DUPOUT=`, rejected rows
+are written before the source is replaced. These are two separate writes.
+Use a distinct `OUT=` for Parquet or Hive deduplication, for dataset options
+on the in-place input or output, or when the source must remain unchanged.
 
 #### Keeping rejected rows for duplicate analysis
 
@@ -714,8 +756,8 @@ Supply a verified input sequence as described above. For a key with three
 observations, the first goes to `unique_orders` and the other two go to
 `duplicate_orders`. With `NODUP` or `NODUPRECS`, only adjacent matching
 records in the sorted stream are removed. Both outputs support their own
-`KEEP=`, `DROP=` and `RENAME=` projections. The two targets must be distinct
-from each other and from the input. A duplicate table with no matches still
+`KEEP=`, `DROP=` and `RENAME=` projections. The duplicate target must differ
+from both the input and the survivor target. A duplicate table with no matches still
 has the projected schema.
 
 In a generated PySpark job, the two DataFrames share a persisted window
@@ -1010,10 +1052,76 @@ dynamic PRX patterns. Explicit missing results and native Spark expressions
 retain their own behavior. Previously registered UDFs keep their policy until
 registered again.
 
-SAS random streams are **non-portable**. RAND, RANUNI and the other listed
-SAS random generators remain unsupported. A Spark seed cannot guarantee
-the same sequence or row assignment as SAS. For exact replay, persist SAS
-draws alongside stable row identifiers and join them into the migrated job.
+SAS random streams are **non-portable**. Spark evaluates literal
+`rand('uniform')` and `rand('normal')` natively. Python handles parameterized
+and dynamic draws, plus `NORMAL`, `RANUNI`, `UNIFORM`, `RANBIN`, `RANEXP`,
+`RANNOR` and `RANPOI`. Positive legacy seeds select a stream per Spark task
+and partition. Nonpositive seeds use system randomness. Row order, partitioning,
+worker reuse and execution plans can change the results. For exact replay,
+persist SAS draws with stable row identifiers and join them into the job.
+
+Supported RAND families include uniform, normal, Bernoulli, binomial,
+Poisson, integer, exponential, beta, gamma, chi-square, lognormal, Weibull,
+Student's t, F and table. Use `rand('binomial', probability, trials)` or
+`ranbin(seed, trials, probability)`. Unsupported families and parameter
+combinations return NULL by default. The Python kernels support strict mode.
+
+### Extended SAS functions
+
+The [coverage inventory](docs/sas-function-ownership.csv) lists each
+compiler path and direct Python API. The following example uses a numeric
+`id`, numeric measurements and character variables `a` and `b`.
+
+```sas
+data prepared;
+  set source;
+  label id='Customer code';
+  format id z5.;
+  display_id=vvalue(id);
+  caption=vlabel(id);
+  call sortc(a,b);
+  spread=iqr(of x1-x4);
+  cutoff=pctl(75,of x1-x4);
+  position=whichc('A',a,b);
+  event_id=uuidgen();
+run;
+```
+
+* `CALL SORTC` sorts distinct mutable character variables using their original
+  values. Retained targets are unsupported. In Python, `S.sortc(a,b)` returns
+  an array Column. Select its elements to assign the results together.
+  `SCANQ` enables quoted words and `NLITERAL` quotes nonstandard SAS names.
+* `VNAME`, `VLABEL` and `VVALUE` use variable references. Labels may come from
+  the schema's optional LABEL column or a DATA-step LABEL statement.
+  In Python use `S.vlabel("id", schema=df.schema)` or
+  `S.vvalue("id", schema=df.schema)` with Spark field metadata containing
+  `label` or `format`. An unlabeled variable uses its name. Numeric VVALUE
+  defaults to an approximation of BEST12. Explicit formats use the supported
+  PUT families. Binary UUIDs use `uuidgen(1,1)` with a constant binary flag.
+  Spark controls warning logging.
+* `INPUTC`, `INPUTN`, `PUTC` and `PUTN` take character format names.
+  Constant names can use PROC FORMAT mappings, or `rules=` in Python.
+  Dynamic names use Python for the supported built-in families, including
+  fixed-width character, numeric, COMMA, date, hexadecimal and BEST forms,
+  plus Z output. For example, `putn(id,'z3.',5)` overrides the width to five.
+  Custom catalog lookup requires a constant name.
+* `CHOOSEN` accepts negative positions from the end. `ORDINAL` includes
+  missing values in the ordering. `WHICHC` and `WHICHN` return a one-based
+  position, zero for no match and NULL for a missing search key.
+* `CSS`, `CV`, `USS`, `GEOMEAN`, `HARMEAN`, `IQR` and `PCTL` work across
+  values in one row and skip missing observations. PCTL uses SAS
+  [definition 5](https://support.sas.com/documentation/cdl/en/lefunctionsref/63354/HTML/default/n1m9jbizvp3gwsn1lwf0snogk53i.htm).
+  These functions accept explicit OF lists and numbered ranges in DATA steps.
+* `COMPOUND(a,f,r,n)`, `MORT(a,p,r,n)` and `SAVING(f,p,r,n)` use fractional
+  rates and one missing parameter. [COMPOUND](https://support.sas.com/documentation/cdl/en/lrdict/64316/HTML/default/a000245874.htm)
+  requires a known rate. [NPV](https://support.sas.com/documentation/cdl/en/lrdict/64316/HTML/default/a000245922.htm)
+  takes a percentage rate before frequency and cash flows. IRR takes frequency
+  followed by cash flows and returns a percentage. Frequency zero selects
+  continuous discounting. Rate solving uses a bounded search and bisection.
+  Multiple roots can produce different answers from SAS. Unbracketed rates
+  return NULL by default.
+* `ARCOS`, `ARSIN`, `ATAN`, `ATAN2`, `COS`, `COSH`, `SIN`, `SINH`, `TAN`
+  and `TANH` use native Spark math. Angles are in radians.
 
 ### Spark function coverage
 

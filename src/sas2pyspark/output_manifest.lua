@@ -26,7 +26,7 @@ end
 local function encode_column(column)
   local sas=column.sas
   local descriptor={type=quote(sas.type),length=sas.length and tostring(sas.length),
-    format=sas.format and quote(sas.format),informat=sas.informat and quote(sas.informat)}
+    label=sas.label and quote(sas.label),format=sas.format and quote(sas.format),informat=sas.informat and quote(sas.informat)}
   if sas.temporal then
     descriptor.temporal=object({kind=quote(sas.temporal.kind),unit=quote(sas.temporal.unit),
       epoch=quote(sas.temporal.epoch)})

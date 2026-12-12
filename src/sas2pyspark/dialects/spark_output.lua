@@ -20,7 +20,7 @@ local function format_kind(format)
 end
 
 local function map_column(column)
-  local sas={type=column.type,length=column.length,format=column.format,informat=column.informat}
+  local sas={type=column.type,length=column.length,label=column.label,format=column.format,informat=column.informat}
   if column.type=='numeric' then
     local kind=column.semantic_kind or format_kind(column.format) or format_kind(column.informat)
     local units=temporal_units[kind]

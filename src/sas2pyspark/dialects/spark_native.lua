@@ -85,4 +85,27 @@ end
 function M.TRANSTRN(a)
   return 'REPLACE('..text(a[1])..', '..text(a[2])..', '..text(a[3])..')'
 end
+for name,fn in pairs{ARCOS='ACOS',ARSIN='ASIN',ATAN='ATAN',ATAN2='ATAN2',COS='COS',
+    COSH='COSH',SIN='SIN',SINH='SINH',TAN='TAN',TANH='TANH'} do
+  M[name]=function(a)
+    local expr=fn..'('..table.concat(a,', ')..')'
+    if name=='ARCOS' or name=='ARSIN' then
+      return 'CASE WHEN ABS('..num(a[1])..') <= 1 THEN '..expr..' END'
+    elseif name=='COSH' or name=='SINH' then
+      return 'CASE WHEN ABS('..expr..') <= 1.7976931348623157E308 THEN '..expr..' END'
+    end
+    return expr
+  end
+end
+function M.SAS_UNIFORM() return 'RAND()' end
+function M.SAS_NORMAL() return 'RANDN()' end
+function M.SAS_UUID_BINARY() return "UNHEX(REPLACE(UUID(), '-', ''))" end
+function M.UUIDGEN() return 'UUID()' end
+
+function M.SAS_SORTC(a)
+  local index=table.remove(a)
+  for i,v in ipairs(a) do a[i]='RTRIM('..text(v)..')' end
+  return 'GET(SORT_ARRAY(ARRAY('..table.concat(a,', ')..')), CAST('..index..' AS INT))'
+end
+
 return M

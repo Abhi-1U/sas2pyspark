@@ -8,6 +8,7 @@ local column_helpers={
   ROUND='round', INT='int', ABS='abs', SIGN='sign', SQRT='sqrt', EXP='exp',
   LOG='log', LOG2='log2', LOG10='log10', LOG1PX='log1px',
   SUM='sum', MEAN='mean', MIN='min', MAX='max', COALESCE='coalesce',
+  CHOOSEN='choosen', ORDINAL='ordinal', WHICHN='whichn', WHICHC='whichc', CSS='css', CV='cv', USS='uss', GEOMEAN='geomean', HARMEAN='harmean', PCTL='pctl', IQR='iqr',
   STD='std', VAR='var', MEDIAN='median', LARGEST='largest', SMALLEST='smallest', CMISS='cmiss',
   N='n', NMISS='nmiss', RANGE='range',
 }

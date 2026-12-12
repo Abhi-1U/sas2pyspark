@@ -569,7 +569,9 @@ function M.lower_program(model,validation,opts)
   for _,step in ipairs(ordered_values(assert(model.steps,'semantic model steps required'))) do
     local graph
     if step.kind=='data_step' then graph=M.lower_data_step(step,ctx)
-    elseif step.kind=='proc' then graph=M.lower_proc(step,ctx)
+    elseif step.kind=='proc' then
+      -- Logical sorts have already supplied the order to later semantic plans.
+      if not step.logical_sort then graph=M.lower_proc(step,ctx) end
     else append(ctx,diagnostic('IR-003','Unknown model step: '..tostring(step.kind),step.span)) end
     if graph then subgraphs[#subgraphs+1]=graph end
   end

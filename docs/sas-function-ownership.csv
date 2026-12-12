@@ -53,8 +53,8 @@ SUBSTRN,Character,Occasional,2,4,Python UDF,,52,Delegated,No,"UDF: char_pad,subs
 VERIFY,Character,Occasional,2,4,Python UDF,,53,Delegated,No,UDF: verify,verify,Python UDF,"VERIFY(s,s)",,Executed,Executed,Delegated,No,UDF: verify,verify,Python UDF,"VERIFY(s,s)"
 PRXPOSN,Character,Occasional,2,3,Python UDF,,54,Delegated,No,UDF: prxposn_handle,prxposn,Python UDF,"prxposn(pattern,1,s)",Requires preceding compatible match and same source in generated code.,Integration suite,Executed,Delegated,No,UDF: prxposn_handle,prxposn,Python UDF,"prxposn(pattern,1,s)"
 PRXSUBSTR,Character,Occasional,2,3,Python UDF,,55,Delegated,No,"UDF: prxsubstr_position,prxsubstr_length",,No,"call prxsubstr(pattern,s,p,l)",CALL routine with internal Python kernels only.,Integration suite,,Delegated,No,"UDF: prxsubstr_position,prxsubstr_length",,No,"call prxsubstr(pattern,s,p,l)"
-SCANQ,Character,Occasional,2,0,-,,56,Neither,No,No,,No,,,,,Neither,No,No,,No,
-SORTC,Character,Occasional,2,0,-,,57,Neither,No,No,,No,,,,,Neither,No,No,,No,
+SCANQ,Character,Occasional,2,0,-,,56,Neither,No,No,,No,,,,,Delegated,No,UDF: scanq,scanq,Python UDF,"SCANQ('a,""b,c"",d',2,',')"
+SORTC,Character,Occasional,2,0,-,,57,Neither,No,No,,No,,,,,Both,Native,Native,sortc,Native Column,"CALL SORTC(s,t)"
 LENGTHM,Character,Rare,1,5,Native,,58,Delegated,No,UDF: lengthm,lengthm,Native Column,LENGTHM(s),Character input shown. Numeric length folds to 12.,Executed,Executed,Both,Native,Native,lengthm,Native Column,LENGTHM(s)
 ANYCNTRL,Character,Rare,1,4,Python UDF,,59,Delegated,No,UDF: anycntrl,anycntrl,Python UDF,ANYCNTRL(s),,Executed,Executed,Delegated,No,UDF: anycntrl,anycntrl,Python UDF,ANYCNTRL(s)
 ANYFIRST,Character,Rare,1,4,Python UDF,,60,Delegated,No,UDF: anyfirst,anyfirst,Python UDF,ANYFIRST(s),,Executed,Executed,Delegated,No,UDF: anyfirst,anyfirst,Python UDF,ANYFIRST(s)
@@ -101,16 +101,16 @@ URLDECODE,Character,Rare,1,4,Python UDF,,100,Delegated,No,UDF: urldecode,urldeco
 URLENCODE,Character,Rare,1,4,Python UDF,,101,Delegated,No,UDF: urlencode,urlencode,Python UDF,URLENCODE(s),,Executed,Executed,Delegated,No,UDF: urlencode,urlencode,Python UDF,URLENCODE(s)
 PRXNEXT,Character,Rare,1,3,Python UDF,,102,Delegated,No,"UDF: prxnext_start,prxnext_position,prxnext_length",,No,"call prxnext(pattern,st,-1,s,pp,ll)",CALL routine with internal Python kernels only.,Integration suite,,Delegated,No,"UDF: prxnext_start,prxnext_position,prxnext_length",,No,"call prxnext(pattern,st,-1,s,pp,ll)"
 PRXPAREN,Character,Rare,1,3,Python UDF,,103,Delegated,No,UDF: prxparen_handle,prxparen,Python UDF,prxparen(pattern),Requires preceding compatible match in generated code.,Integration suite,Executed,Delegated,No,UDF: prxparen_handle,prxparen,Python UDF,prxparen(pattern)
-NLITERAL,Character,Rare,1,0,-,,104,Neither,No,No,,No,,,,,Neither,No,No,,No,
-VLABEL,Character,Rare,1,0,-,,105,Neither,No,No,,No,,,,,Neither,No,No,,No,
-VNAME,Character,Rare,1,0,-,,106,Neither,No,No,,No,,,,,Neither,No,No,,No,
-VVALUE,Character,Rare,1,0,-,,107,Neither,No,No,,No,,,,,Neither,No,No,,No,
+NLITERAL,Character,Rare,1,0,-,,104,Neither,No,No,,No,,,,,Delegated,No,UDF: nliteral,nliteral,Python UDF,NLITERAL('a b')
+VLABEL,Character,Rare,1,0,-,,105,Neither,No,No,,No,,,,,Both,Native,Native,vlabel,Native Column,VLABEL(x)
+VNAME,Character,Rare,1,0,-,,106,Neither,No,No,,No,,,,,Both,Native,Native,vname,Native Column,VNAME(x)
+VVALUE,Character,Rare,1,0,-,,107,Neither,No,No,,No,,,,,Both,Native subset,Native or UDF,vvalue,Native or UDF,VVALUE(x)
 PUT,Conversion & formats,Very common,5,1,Native,"only $HEXw./HEXw.; no Z5., 8.2, COMMA, DATE9., YYMMDD10., $CHAR, user PROC FORMAT",108,Both,native,native,put,Native Column,"PUT(x,8.2)","Compiler supports selected numeric, date, character, hex and VALUE formats. Python only HEX and $HEX. Z5. rejected by both.",Executed,Executed,Both,Native,Native,put,Native Column,"PUT(x,8.2)"
 INPUT,Conversion & formats,Very common,5,0,-,no numeric or date informats at all,109,Compiler only,native,native,,No,"input('12345',8.2)","Selected numeric (including BEST), date, character and INVALUE informats. Constant name required.",Executed,,Both,Native,Native,input,Native Column,"input('12345',8.2)"
-INPUTC,Conversion & formats,Occasional,2,0,-,,110,Neither,No,No,,No,,,,,Neither,No,No,,No,
-INPUTN,Conversion & formats,Occasional,2,0,-,,111,Neither,No,No,,No,,,,,Neither,No,No,,No,
-PUTC,Conversion & formats,Occasional,2,0,-,,112,Neither,No,No,,No,,,,,Neither,No,No,,No,
-PUTN,Conversion & formats,Occasional,2,0,-,,113,Neither,No,No,,No,,,,,Neither,No,No,,No,
+INPUTC,Conversion & formats,Occasional,2,0,-,,110,Neither,No,No,,No,,,,,Both,Native subset,Native or UDF,inputc,Native or UDF,"INPUTC('abc','$char2.')"
+INPUTN,Conversion & formats,Occasional,2,0,-,,111,Neither,No,No,,No,,,,,Both,Native subset,Native or UDF,inputn,Native or UDF,"INPUTN('01JAN1960','date9.')"
+PUTC,Conversion & formats,Occasional,2,0,-,,112,Neither,No,No,,No,,,,,Both,Native subset,Native or UDF,putc,Native or UDF,"PUTC('x','$char3.')"
+PUTN,Conversion & formats,Occasional,2,0,-,,113,Neither,No,No,,No,,,,,Both,Native subset,Native or UDF,putn,Native or UDF,"PUTN(23,'z5.')"
 RETAIN / sum statement (with_running_state),DATA-step constructs,Very common,5,4,Native,rounding variant uses collect_list+aggregate = O(n^2) per group,114,Workflow,See report,Plan dependent,with_running_state,DataFrame / Column helper,,Selected plans only. See workflow section.,,,Workflow,See report,Plan dependent,with_running_state,DataFrame / Column helper,
 "fixed-width char / blank-insensitive compare (text_eq, pad_group)",DATA-step constructs,Very common,5,4,Native,,115,Workflow,See report,Plan dependent,"text_eq, pad_group",DataFrame / Column helper,,Selected plans only. See workflow section.,,,Workflow,See report,Plan dependent,"text_eq, pad_group",DataFrame / Column helper,
 MERGE unique-key check (assert_unique),DATA-step constructs,Common,4,5,Native,,116,Workflow,See report,Plan dependent,assert_unique,DataFrame / Column helper,,Selected plans only. See workflow section.,,,Workflow,See report,Plan dependent,assert_unique,DataFrame / Column helper,
@@ -168,7 +168,7 @@ MD5,Hash & binary,Regular,3,5,Native,,167,Both,native,native,md5,Native Column,M
 SHA256,Hash & binary,Regular,3,5,Native,,168,Both,native,native,sha256,Native Column,SHA256(s),,Executed,Executed,Both,Native,Native,sha256,Native Column,SHA256(s)
 SHA1,Hash & binary,Occasional,2,5,Native,,169,Both,native,native,sha1,Native Column,SHA1(s),,Executed,Executed,Both,Native,Native,sha1,Native Column,SHA1(s)
 SHA256HEX,Hash & binary,Occasional,2,5,Native,,170,Runtime only,No,No,sha256_hex,Native Column,,"Python helper is sha256_hex. Compiler equivalent is put(sha256(s),$hex64.).",,Executed,Runtime only,No,No,sha256_hex,Native Column,
-UUIDGEN,Hash & binary,Occasional,2,0,-,non-deterministic,171,Neither,No,No,,No,,,,,Neither,No,No,,No,
+UUIDGEN,Hash & binary,Occasional,2,0,-,non-deterministic,171,Neither,No,No,,No,,,,,Both,Native,Native,uuidgen,Native Column,UUIDGEN()
 SHA224,Hash & binary,Rare,1,5,Native,,172,Both,native,native,sha224,Native Column,SHA224(s),,Executed,Executed,Both,Native,Native,sha224,Native Column,SHA224(s)
 SHA384,Hash & binary,Rare,1,5,Native,,173,Both,native,native,sha384,Native Column,SHA384(s),,Executed,Executed,Both,Native,Native,sha384,Native Column,SHA384(s)
 SHA512,Hash & binary,Rare,1,5,Native,,174,Both,native,native,sha512,Native Column,SHA512(s),,Executed,Executed,Both,Native,Native,sha512,Native Column,SHA512(s)
@@ -195,20 +195,20 @@ SQRT,Numeric & aggregate,Regular,3,5,Native,,194,Both,native,native,sqrt,Native 
 CMISS,Numeric & aggregate,Regular,3,0,-,row-wise (across variables) versions absent,195,Compiler only,native,native,,No,"CMISS(s,x)",Mixed numeric and character arguments. Blanks and NULL count as missing.,Executed,,Both,Native,Native,cmiss,Native Column,"CMISS(s,x)"
 LARGEST,Numeric & aggregate,Regular,3,0,-,row-wise (across variables) versions absent,196,Neither,No,No,,No,,,,,Both,Native,Native,largest,Native Column,"LARGEST(1,x,y)"
 MEDIAN,Numeric & aggregate,Regular,3,0,-,row-wise (across variables) versions absent,197,Neither,No,No,,No,,PROC MEANS output supported. No row-wise implementation.,,,Both,Native,Native,median,Native Column,"MEDIAN(x,y)"
-RAND,Numeric & aggregate,Regular,3,0,-,SAS RNG streams cannot be reproduced; document as non-portable,198,Neither,No,No,,No,,,,,Neither,No,No,,No,
+RAND,Numeric & aggregate,Regular,3,0,-,SAS RNG streams cannot be reproduced; document as non-portable,198,Neither,No,No,,No,,,,,Both,Native subset,Native or UDF,rand,Native or UDF,RAND('uniform')
 SMALLEST,Numeric & aggregate,Regular,3,0,-,row-wise (across variables) versions absent,199,Neither,No,No,,No,,,,,Both,Native,Native,smallest,Native Column,"SMALLEST(1,x,y)"
 STD,Numeric & aggregate,Regular,3,0,-,row-wise (across variables) versions absent,200,Neither,No,No,,No,,Aggregate in PROC SQL and PROC MEANS. No row-wise implementation.,,,Both,Native,Native,std,Native Column,"STD(x,y)"
 EXP,Numeric & aggregate,Occasional,2,5,Native,,201,Both,native,native,exp,Native Column,EXP(x),,Executed,Executed,Both,Native,Native,exp,Native Column,EXP(x)
 RANGE,Numeric & aggregate,Occasional,2,5,Native,,202,Both,native,native,range,Native Column,"RANGE(x,y)",,Executed,Executed,Both,Native,Native,range,Native Column,"RANGE(x,y)"
 SIGN,Numeric & aggregate,Occasional,2,5,Native,,203,Both,native,native,sign,Native Column,SIGN(x),,Executed,Executed,Both,Native,Native,sign,Native Column,SIGN(x)
-CHOOSEN,Numeric & aggregate,Occasional,2,0,-,,204,Neither,No,No,,No,,,,,Neither,No,No,,No,
-NORMAL,Numeric & aggregate,Occasional,2,0,-,,205,Neither,No,No,,No,,,,,Neither,No,No,,No,
-ORDINAL,Numeric & aggregate,Occasional,2,0,-,,206,Neither,No,No,,No,,,,,Neither,No,No,,No,
-RANUNI,Numeric & aggregate,Occasional,2,0,-,,207,Neither,No,No,,No,,,,,Neither,No,No,,No,
-UNIFORM,Numeric & aggregate,Occasional,2,0,-,,208,Neither,No,No,,No,,,,,Neither,No,No,,No,
+CHOOSEN,Numeric & aggregate,Occasional,2,0,-,,204,Neither,No,No,,No,,,,,Both,Native,Native,choosen,Native Column,"CHOOSEN(-1,4,8)"
+NORMAL,Numeric & aggregate,Occasional,2,0,-,,205,Neither,No,No,,No,,,,,Delegated,No,UDF: normal,normal,Python UDF,NORMAL(10)
+ORDINAL,Numeric & aggregate,Occasional,2,0,-,,206,Neither,No,No,,No,,,,,Both,Native,Native,ordinal,Native Column,"ORDINAL(2,5,.,1)"
+RANUNI,Numeric & aggregate,Occasional,2,0,-,,207,Neither,No,No,,No,,,,,Delegated,No,UDF: ranuni,ranuni,Python UDF,RANUNI(11)
+UNIFORM,Numeric & aggregate,Occasional,2,0,-,,208,Neither,No,No,,No,,,,,Delegated,No,UDF: uniform,uniform,Python UDF,UNIFORM(12)
 VAR,Numeric & aggregate,Occasional,2,0,-,,209,Neither,No,No,,No,,Aggregate in PROC SQL and PROC MEANS. No row-wise implementation.,,,Both,Native,Native,var,Native Column,"VAR(x,y)"
-WHICHC,Numeric & aggregate,Occasional,2,0,-,,210,Neither,No,No,,No,,,,,Neither,No,No,,No,
-WHICHN,Numeric & aggregate,Occasional,2,0,-,,211,Neither,No,No,,No,,,,,Neither,No,No,,No,
+WHICHC,Numeric & aggregate,Occasional,2,0,-,,210,Neither,No,No,,No,,,,,Both,Native,Native,whichc,Native Column,"WHICHC('b ','a','b')"
+WHICHN,Numeric & aggregate,Occasional,2,0,-,,211,Neither,No,No,,No,,,,,Both,Native,Native,whichn,Native Column,"WHICHN(2,3,.,2)"
 CEILZ,Numeric & aggregate,Rare,1,5,Native,,212,Delegated,No,UDF: ceilz,ceilz,Native Column,CEILZ(x),,Executed,Executed,Both,Native,Native,ceilz,Native Column,CEILZ(x)
 FLOORZ,Numeric & aggregate,Rare,1,5,Native,,213,Delegated,No,UDF: floorz,floorz,Native Column,FLOORZ(x),,Executed,Executed,Both,Native,Native,floorz,Native Column,FLOORZ(x)
 INTZ,Numeric & aggregate,Rare,1,5,Native,,214,Delegated,No,UDF: intz,intz,Native Column,INTZ(x),,Executed,Executed,Both,Native,Native,intz,Native Column,INTZ(x)
@@ -232,29 +232,29 @@ LBETA,Numeric & aggregate,Rare,1,4,Python UDF,special math; some need mpmath on 
 LGAMMA,Numeric & aggregate,Rare,1,4,Python UDF,special math; some need mpmath on executors,232,Delegated,No,UDF: lgamma,lgamma,Python UDF,LGAMMA(x),,Executed,Executed,Delegated,No,UDF: lgamma,lgamma,Python UDF,LGAMMA(x)
 TRIGAMMA,Numeric & aggregate,Rare,1,4,Python UDF,special math; some need mpmath on executors,233,Delegated,No,UDF: trigamma,trigamma,Python UDF,TRIGAMMA(x),,Executed,Executed,Delegated,No,UDF: trigamma,trigamma,Python UDF,TRIGAMMA(x)
 TRUNC,Numeric & aggregate,Rare,1,4,Python UDF,special math; some need mpmath on executors,234,Delegated,No,UDF: trunc,trunc,Python UDF,"TRUNC(x,8)",,Matched on retry,Matched on retry,Delegated,No,UDF: trunc,trunc,Python UDF,"TRUNC(x,8)"
-ARCOS,Numeric & aggregate,Rare,1,0,-,,235,Neither,No,No,,No,,,,,Neither,No,No,,No,
-ARSIN,Numeric & aggregate,Rare,1,0,-,,236,Neither,No,No,,No,,,,,Neither,No,No,,No,
-ATAN,Numeric & aggregate,Rare,1,0,-,,237,Neither,No,No,,No,,,,,Neither,No,No,,No,
-ATAN2,Numeric & aggregate,Rare,1,0,-,,238,Neither,No,No,,No,,,,,Neither,No,No,,No,
-COMPOUND,Numeric & aggregate,Rare,1,0,-,,239,Neither,No,No,,No,,,,,Neither,No,No,,No,
-COS,Numeric & aggregate,Rare,1,0,-,,240,Neither,No,No,,No,,,,,Neither,No,No,,No,
-COSH,Numeric & aggregate,Rare,1,0,-,,241,Neither,No,No,,No,,,,,Neither,No,No,,No,
-CSS,Numeric & aggregate,Rare,1,0,-,,242,Neither,No,No,,No,,,,,Neither,No,No,,No,
-CV,Numeric & aggregate,Rare,1,0,-,,243,Neither,No,No,,No,,,,,Neither,No,No,,No,
-GEOMEAN,Numeric & aggregate,Rare,1,0,-,,244,Neither,No,No,,No,,,,,Neither,No,No,,No,
-HARMEAN,Numeric & aggregate,Rare,1,0,-,,245,Neither,No,No,,No,,,,,Neither,No,No,,No,
-IQR,Numeric & aggregate,Rare,1,0,-,,246,Neither,No,No,,No,,,,,Neither,No,No,,No,
-IRR,Numeric & aggregate,Rare,1,0,-,,247,Neither,No,No,,No,,,,,Neither,No,No,,No,
-MORT,Numeric & aggregate,Rare,1,0,-,,248,Neither,No,No,,No,,,,,Neither,No,No,,No,
-NPV,Numeric & aggregate,Rare,1,0,-,,249,Neither,No,No,,No,,,,,Neither,No,No,,No,
-PCTL,Numeric & aggregate,Rare,1,0,-,,250,Neither,No,No,,No,,,,,Neither,No,No,,No,
-RANBIN,Numeric & aggregate,Rare,1,0,-,,251,Neither,No,No,,No,,,,,Neither,No,No,,No,
-RANEXP,Numeric & aggregate,Rare,1,0,-,,252,Neither,No,No,,No,,,,,Neither,No,No,,No,
-RANNOR,Numeric & aggregate,Rare,1,0,-,,253,Neither,No,No,,No,,,,,Neither,No,No,,No,
-RANPOI,Numeric & aggregate,Rare,1,0,-,,254,Neither,No,No,,No,,,,,Neither,No,No,,No,
-SAVING,Numeric & aggregate,Rare,1,0,-,,255,Neither,No,No,,No,,,,,Neither,No,No,,No,
-SIN,Numeric & aggregate,Rare,1,0,-,,256,Neither,No,No,,No,,,,,Neither,No,No,,No,
-SINH,Numeric & aggregate,Rare,1,0,-,,257,Neither,No,No,,No,,,,,Neither,No,No,,No,
-TAN,Numeric & aggregate,Rare,1,0,-,,258,Neither,No,No,,No,,,,,Neither,No,No,,No,
-TANH,Numeric & aggregate,Rare,1,0,-,,259,Neither,No,No,,No,,,,,Neither,No,No,,No,
-USS,Numeric & aggregate,Rare,1,0,-,,260,Neither,No,No,,No,,,,,Neither,No,No,,No,
+ARCOS,Numeric & aggregate,Rare,1,0,-,,235,Neither,No,No,,No,,,,,Both,Native,Native,arcos,Native Column,ARCOS(1)
+ARSIN,Numeric & aggregate,Rare,1,0,-,,236,Neither,No,No,,No,,,,,Both,Native,Native,arsin,Native Column,ARSIN(1)
+ATAN,Numeric & aggregate,Rare,1,0,-,,237,Neither,No,No,,No,,,,,Both,Native,Native,atan,Native Column,ATAN(1)
+ATAN2,Numeric & aggregate,Rare,1,0,-,,238,Neither,No,No,,No,,,,,Both,Native,Native,atan2,Native Column,"ATAN2(1,-1)"
+COMPOUND,Numeric & aggregate,Rare,1,0,-,,239,Neither,No,No,,No,,,,,Delegated,No,UDF: compound,compound,Python UDF,"COMPOUND(100,.,0.1,2)"
+COS,Numeric & aggregate,Rare,1,0,-,,240,Neither,No,No,,No,,,,,Both,Native,Native,cos,Native Column,COS(0)
+COSH,Numeric & aggregate,Rare,1,0,-,,241,Neither,No,No,,No,,,,,Both,Native,Native,cosh,Native Column,COSH(0)
+CSS,Numeric & aggregate,Rare,1,0,-,,242,Neither,No,No,,No,,,,,Both,Native,Native,css,Native Column,"CSS(1,.,2,3)"
+CV,Numeric & aggregate,Rare,1,0,-,,243,Neither,No,No,,No,,,,,Both,Native,Native,cv,Native Column,"CV(1,2,3)"
+GEOMEAN,Numeric & aggregate,Rare,1,0,-,,244,Neither,No,No,,No,,,,,Both,Native,Native,geomean,Native Column,"GEOMEAN(1,.,4)"
+HARMEAN,Numeric & aggregate,Rare,1,0,-,,245,Neither,No,No,,No,,,,,Both,Native,Native,harmean,Native Column,"HARMEAN(2,6)"
+IQR,Numeric & aggregate,Rare,1,0,-,,246,Neither,No,No,,No,,,,,Both,Native,Native,iqr,Native Column,"IQR(4,2,1,3)"
+IRR,Numeric & aggregate,Rare,1,0,-,,247,Neither,No,No,,No,,,,,Delegated,No,UDF: irr,irr,Python UDF,"IRR(2,-100,110)"
+MORT,Numeric & aggregate,Rare,1,0,-,,248,Neither,No,No,,No,,,,,Delegated,No,UDF: mort,mort,Python UDF,"MORT(100,.,0,10)"
+NPV,Numeric & aggregate,Rare,1,0,-,,249,Neither,No,No,,No,,,,,Delegated,No,UDF: npv,npv,Python UDF,"NPV(21,2,-100,110)"
+PCTL,Numeric & aggregate,Rare,1,0,-,,250,Neither,No,No,,No,,,,,Both,Native,Native,pctl,Native Column,"PCTL(25,4,.,2,1,3)"
+RANBIN,Numeric & aggregate,Rare,1,0,-,,251,Neither,No,No,,No,,,,,Delegated,No,UDF: ranbin,ranbin,Python UDF,"RANBIN(13,8,0.5)"
+RANEXP,Numeric & aggregate,Rare,1,0,-,,252,Neither,No,No,,No,,,,,Delegated,No,UDF: ranexp,ranexp,Python UDF,RANEXP(14)
+RANNOR,Numeric & aggregate,Rare,1,0,-,,253,Neither,No,No,,No,,,,,Delegated,No,UDF: rannor,rannor,Python UDF,RANNOR(15)
+RANPOI,Numeric & aggregate,Rare,1,0,-,,254,Neither,No,No,,No,,,,,Delegated,No,UDF: ranpoi,ranpoi,Python UDF,"RANPOI(16,3)"
+SAVING,Numeric & aggregate,Rare,1,0,-,,255,Neither,No,No,,No,,,,,Delegated,No,UDF: saving,saving,Python UDF,"SAVING(.,100,0.1,2)"
+SIN,Numeric & aggregate,Rare,1,0,-,,256,Neither,No,No,,No,,,,,Both,Native,Native,sin,Native Column,SIN(0)
+SINH,Numeric & aggregate,Rare,1,0,-,,257,Neither,No,No,,No,,,,,Both,Native,Native,sinh,Native Column,SINH(0)
+TAN,Numeric & aggregate,Rare,1,0,-,,258,Neither,No,No,,No,,,,,Both,Native,Native,tan,Native Column,TAN(0)
+TANH,Numeric & aggregate,Rare,1,0,-,,259,Neither,No,No,,No,,,,,Both,Native,Native,tanh,Native Column,TANH(0)
+USS,Numeric & aggregate,Rare,1,0,-,,260,Neither,No,No,,No,,,,,Both,Native,Native,uss,Native Column,"USS(2,3)"

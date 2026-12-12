@@ -303,7 +303,11 @@ local function emit_one(ir, ctx)
   if mode~="create" and mode~="replace" then
     return fail(ir, "SQL-SORT-008", "Unsupported output mode; overwrite policy must be resolved upstream")
   end
-  if mode=="replace" and type(d.render_replace_table)~="function" then
+  -- The Spark adapter supplies a replacement CTAS for Iceberg. Delta captures
+  -- the SELECT behind the CTAS and passes it to the transactional table writer.
+  local spark_replace=mode=="replace" and d.name=='pyspark' and ctx.options and
+    (ctx.options.spark_profile=='minio-delta' or ctx.options.spark_output_policy=='replace')
+  if mode=="replace" and not spark_replace and type(d.render_replace_table)~="function" then
     return fail(ir, "DIA-SORT-002", "Dialect requires a safe replacement strategy for PROC SORT overwrite")
   end
   -- Avoid dropping/overwriting input via a naïve CREATE TABLE AS SELECT.
@@ -343,7 +347,7 @@ local function emit_one(ir, ctx)
     local statement
     if project then
       statement=create(target,query)
-    elseif mode=="replace" then
+    elseif mode=="replace" and not spark_replace then
       statement = d.render_replace_table(target, query, ir)
     elseif type(d.render_create_table_as)=="function" then
       statement = d.render_create_table_as(target, query, ir)
@@ -383,9 +387,11 @@ function M.emit(ir,ctx)
   for key,value in pairs(ir.dupout) do duplicate[key]=value end
   local other,errors=emit_one(duplicate,ctx)
   if not other then return nil,errors end
-  for _,statement in ipairs(other.statements) do
-    result.statements[#result.statements+1]=statement
-  end
+  -- Capture the rejected observations before replacing their source.
+  local first,last=result.statements,other.statements
+  if ir.target.mode=='replace' then first,last=last,first end
+  for _,statement in ipairs(last) do first[#first+1]=statement end
+  result.statements=first
   result.sql=table.concat(result.statements,";\n")
   return result,issues
 end
@@ -397,7 +403,9 @@ function M.split_dataframe(plan,ranked,tables,ctx)
   local output=require('sas2pyspark.dialects.spark_output')
   local d=ctx.dialect
   local lines={'ranked_rows = '..py.call('spark.sql',{py.sql_string(ranked,false)})..'.persist()', 'try:'}
-  for i,branch in ipairs{plan,plan.dupout} do
+  local branches={plan,plan.dupout}
+  for _,i in ipairs(plan.target.mode=='replace' and {2,1} or {1,2}) do
+    local branch=branches[i]
     local fields={}
     for j,col in ipairs(branch.columns) do
       fields[j]=py.literal(output.field(d,d.quote_identifier(col.raw),tables[i].columns[j]))

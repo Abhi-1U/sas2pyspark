@@ -1,0 +1,263 @@
+﻿Function,Compiler recognizes,Compiler native Spark,Python UDF,Native PySpark API,Python function,Conditions and limitations,Notes
+ABS,Yes,Yes,No,Yes,abs,Uses double-precision SAS numeric values.,Example — ABS(x)
+AIRY,Yes,No,Yes,No,airy,Requires mpmath on Spark executors.,Example — AIRY(x)
+ANYALNUM,Yes,No,Yes,No,anyalnum,Uses ASCII character classes and one-based UTF-8 byte positions. Returns zero when no match is found.,Example — ANYALNUM(s)
+ANYALPHA,Yes,No,Yes,No,anyalpha,Uses ASCII character classes and one-based UTF-8 byte positions. Returns zero when no match is found.,Example — ANYALPHA(s)
+ANYCNTRL,Yes,No,Yes,No,anycntrl,Uses ASCII character classes and one-based UTF-8 byte positions. Returns zero when no match is found.,Example — ANYCNTRL(s)
+ANYDIGIT,Yes,No,Yes,No,anydigit,Uses ASCII character classes and one-based UTF-8 byte positions. Returns zero when no match is found.,Example — ANYDIGIT(s)
+ANYFIRST,Yes,No,Yes,No,anyfirst,Uses ASCII character classes and one-based UTF-8 byte positions. Returns zero when no match is found.,Example — ANYFIRST(s)
+ANYGRAPH,Yes,No,Yes,No,anygraph,Uses ASCII character classes and one-based UTF-8 byte positions. Returns zero when no match is found.,Example — ANYGRAPH(s)
+ANYLOWER,Yes,No,Yes,No,anylower,Uses ASCII character classes and one-based UTF-8 byte positions. Returns zero when no match is found.,Example — ANYLOWER(s)
+ANYNAME,Yes,No,Yes,No,anyname,Uses ASCII character classes and one-based UTF-8 byte positions. Returns zero when no match is found.,Example — ANYNAME(s)
+ANYPRINT,Yes,No,Yes,No,anyprint,Uses ASCII character classes and one-based UTF-8 byte positions. Returns zero when no match is found.,Example — ANYPRINT(s)
+ANYPUNCT,Yes,No,Yes,No,anypunct,Uses ASCII character classes and one-based UTF-8 byte positions. Returns zero when no match is found.,Example — ANYPUNCT(s)
+ANYSPACE,Yes,No,Yes,No,anyspace,Uses ASCII character classes and one-based UTF-8 byte positions. Returns zero when no match is found.,Example — ANYSPACE(s)
+ANYUPPER,Yes,No,Yes,No,anyupper,Uses ASCII character classes and one-based UTF-8 byte positions. Returns zero when no match is found.,Example — ANYUPPER(s)
+ANYXDIGIT,Yes,No,Yes,No,anyxdigit,Uses ASCII character classes and one-based UTF-8 byte positions. Returns zero when no match is found.,Example — ANYXDIGIT(s)
+ARCOS,Yes,Yes,No,Yes,arcos,Input must be between -1 and 1. Result is in radians.,Example — ARCOS(1)
+ARSIN,Yes,Yes,No,Yes,arsin,Input must be between -1 and 1. Result is in radians.,Example — ARSIN(1)
+ATAN,Yes,Yes,No,Yes,atan,Result is in radians.,Example — ATAN(1)
+ATAN2,Yes,Yes,No,Yes,atan2,Result is in radians.,"Example — ATAN2(1,-1)"
+BETA,Yes,No,Yes,No,beta,Requires mpmath on Spark executors.,"Example — BETA(x,x)"
+BYTE,Yes,No,Yes,No,byte,Character codes are limited to 0 through 255.,Example — BYTE(x)
+CAT,Yes,Conditional,Conditional,Conditional,cat,Character inputs run natively. Numeric conversion uses Python. Direct calls need character_only=True for native execution.,Example — CAT(s)
+CATQ,Yes,No,Yes,No,catq,Quoting and type handling use Python even for character inputs.,"Example — CATQ(s,s)"
+CATS,Yes,Conditional,Conditional,Conditional,cats,Character inputs run natively. Numeric conversion uses Python. Direct calls need character_only=True for native execution.,Example — CATS(s)
+CATT,Yes,Conditional,Conditional,Conditional,catt,Character inputs run natively. Numeric conversion uses Python. Direct calls need character_only=True for native execution.,Example — CATT(s)
+CATX,Yes,Conditional,Conditional,Conditional,catx,Character inputs run natively. Numeric conversion uses Python. Direct calls need character_only=True for native execution.,"Example — CATX(',',s,s)"
+CEIL,Yes,Yes,No,Yes,ceil,Uses SAS-style fuzz near integer boundaries.,Example — CEIL(x)
+CEILZ,Yes,Yes,No,Yes,ceilz,Does not apply fuzz near integer boundaries.,Example — CEILZ(x)
+CHAR,Yes,No,Yes,No,char,Uses UTF-8 bytes. Multibyte characters can occupy several positions.,"Example — CHAR(s,x)"
+CHOOSEC,Yes,No,Yes,No,choosec,One-based selection. Negative indices count from the end.,"Example — CHOOSEC(x,s)"
+CHOOSEN,Yes,Yes,No,Yes,choosen,One-based selection. Negative indices count from the end.,"Example — CHOOSEN(-1,4,8)"
+CMISS,Yes,Yes,No,Yes,cmiss,Numeric NULLs and blank or NULL character values count as missing.,"Example — CMISS(s,x)"
+COALESCE,Yes,Yes,No,Yes,coalesce,Returns the first nonmissing value of the required type.,"Example — COALESCE(x,y)"
+COALESCEC,Yes,Yes,No,Yes,coalescec,Returns the first nonmissing value of the required type.,"Example — COALESCEC(s,s)"
+COLLATE,Yes,No,Yes,No,collate,Character codes are limited to 0 through 255.,Example — COLLATE()
+COMPARE,Yes,No,Yes,No,compare,Compares character inputs with selected modifiers.,"Example — COMPARE(s,s)"
+COMPBL,Yes,Yes,No,Yes,compbl,Collapses consecutive spaces.,Example — COMPBL(s)
+COMPFUZZ,Yes,No,Yes,No,compfuzz,Uses floating-point tolerances near boundaries.,"Example — COMPFUZZ(x,x)"
+COMPGED,Yes,No,Yes,No,compged,Byte-based edit distance. Long input pairs can be expensive. Uses built-in costs.,"Example — COMPGED(s,s)"
+COMPLEV,Yes,No,Yes,No,complev,Byte-based edit distance. Long input pairs can be expensive. Uses built-in costs.,"Example — COMPLEV(s,s)"
+COMPOUND,Yes,No,Yes,No,compound,Exactly one unknown is required. The rate must be known and nonnegative.,"Example — COMPOUND(100,.,0.1,2)"
+COMPRESS,Yes,Conditional,Conditional,Conditional,compress,Native for supported literal ASCII lists and modifiers. Dynamic arguments use Python. Dynamic lists with O are rejected.,"Example — COMPRESS(s,'a')"
+CONSTANT,Yes,No,Yes,No,constant,Only recognized constant names and parameters are accepted.,Example — CONSTANT('EXACTINT')
+COS,Yes,Yes,No,Yes,cos,Input angles are in radians.,Example — COS(0)
+COSH,Yes,Yes,No,Yes,cosh,Uses double-precision hyperbolic functions.,Example — COSH(0)
+COUNT,Yes,Conditional,Conditional,No,count,Character substring count uses Python. PROC SQL COUNT with one argument is a native aggregate.,"COUNT(s,t) uses a UDF. SELECT COUNT(*) uses Spark."
+COUNTC,Yes,No,Yes,No,countc,Supported modifier sets vary by function. Unsupported options can yield NULL.,"Example — COUNTC(s,s)"
+COUNTW,Yes,Conditional,Conditional,Conditional,countw,Native for eligible literal ASCII delimiters and modifiers. Dynamic options and quote handling use Python. Direct native modifiers are M and O.,Example — COUNTW(s)
+CSS,Yes,Yes,No,Yes,css,Row-wise numeric calculation skips missing values.,"Example — CSS(1,.,2,3)"
+CV,Yes,Yes,No,Yes,cv,Requires two observed values and a nonzero mean. Returns a percentage.,"Example — CV(1,2,3)"
+DAIRY,Yes,No,Yes,No,dairy,Requires mpmath on Spark executors.,Example — DAIRY(x)
+DATDIF,Yes,No,Yes,No,datdif,Supports ACT/ACT and 30/360.,"Example — DATDIF(x,y,'ACT/ACT')"
+DATE,Yes,Yes,No,Yes,date,Uses the Spark session time zone. Current time is evaluated for the query.,Example — DATE()
+DATEJUL,Yes,No,Yes,No,datejul,Returns a SAS date in days since 1 January 1960.,Example — DATEJUL(x)
+DATEPART,Yes,Yes,No,Yes,datepart,Expects a SAS datetime in seconds since 1 January 1960.,Example — DATEPART(x)
+DATETIME,Yes,Yes,No,Yes,datetime,Uses the Spark session time zone. Current time is evaluated for the query.,Example — DATETIME()
+DAY,Yes,Yes,No,Yes,day,Expects a SAS date in days since 1 January 1960.,Example — DAY(x)
+DEQUOTE,Yes,No,Yes,No,dequote,Handles doubled quote characters. Output width can affect quoted values.,Example — DEQUOTE(s)
+DHMS,Yes,Yes,No,Yes,dhms,Combines a SAS date and time fields into SAS datetime seconds.,"Example — DHMS(x,y,0,0)"
+DIGAMMA,Yes,No,Yes,No,digamma,Requires mpmath on Spark executors.,Example — DIGAMMA(x)
+DIVIDE,Yes,No,Yes,No,divide,Invalid domains and nonfinite results can yield NULL.,"Example — DIVIDE(x,x)"
+ERF,Yes,No,Yes,No,erf,Invalid domains and nonfinite results can yield NULL.,Example — ERF(x)
+ERFC,Yes,No,Yes,No,erfc,Invalid domains and nonfinite results can yield NULL.,Example — ERFC(x)
+EXP,Yes,Yes,No,Yes,exp,Overflow can produce a missing value.,Example — EXP(x)
+FACT,Yes,No,Yes,No,fact,Accepts values from 0 through 170. Fractional values use the gamma function.,Example — FACT(x)
+FIND,Yes,Conditional,Conditional,Conditional,find,Two arguments run natively. Modifiers or a start position require Python.,"Example — FIND(s,s)"
+FINDC,Yes,No,Yes,No,findc,Supported modifier sets vary by function. Unsupported options can yield NULL.,Example — FINDC(s)
+FINDW,Yes,No,Yes,No,findw,Supported modifier sets vary by function. Unsupported options can yield NULL.,"Example — FINDW(s,s)"
+FIRST,Yes,No,Yes,No,first,Uses UTF-8 bytes. Multibyte characters can occupy several positions.,Example — FIRST(s)
+FLOOR,Yes,Yes,No,Yes,floor,Uses SAS-style fuzz near integer boundaries.,Example — FLOOR(x)
+FLOORZ,Yes,Yes,No,Yes,floorz,Does not apply fuzz near integer boundaries.,Example — FLOORZ(x)
+FUZZ,Yes,No,Yes,No,fuzz,Uses floating-point tolerances near boundaries.,Example — FUZZ(x)
+GAMMA,Yes,No,Yes,No,gamma,Invalid domains and nonfinite results can yield NULL.,Example — GAMMA(x)
+GEOMEAN,Yes,Yes,No,Yes,geomean,Ignores missing values. A negative input gives NULL and zero gives zero for nonnegative data.,"Example — GEOMEAN(1,.,4)"
+HARMEAN,Yes,Yes,No,Yes,harmean,Ignores missing values. A negative input gives NULL and zero gives zero for nonnegative data.,"Example — HARMEAN(2,6)"
+HMS,Yes,Yes,No,Yes,hms,"Returns seconds from the supplied hour, minute and second.","Example — HMS(x,y,0)"
+HOLIDAY,Yes,No,Yes,No,holiday,Limited to named holidays defined in the runtime calendar.,"Example — HOLIDAY('NEWYEAR',2024)"
+HOUR,Yes,Yes,No,Yes,hour,Uses seconds as input. This row describes the extraction function.,Example — HOUR(x)
+HTMLDECODE,Yes,No,Yes,No,htmldecode,Uses Python HTML escaping or entity decoding.,Example — HTMLDECODE(s)
+HTMLENCODE,Yes,No,Yes,No,htmlencode,Uses Python HTML escaping or entity decoding.,Example — HTMLENCODE(s)
+IFC,Yes,Yes,No,Yes,ifc,The optional fourth argument supplies the result for a missing condition.,"Example — IFC(x,s,s)"
+IFN,Yes,Yes,No,Yes,ifn,The optional fourth argument supplies the result for a missing condition.,"Example — IFN(x,1,0)"
+INDEX,Yes,Yes,No,Yes,index,Uses UTF-8 bytes. Multibyte characters can occupy several positions.,"Example — INDEX(s,'a')"
+INDEXC,Yes,No,Yes,No,indexc,Uses UTF-8 bytes. Multibyte characters can occupy several positions.,"Example — INDEXC(s,s)"
+INDEXW,Yes,No,Yes,No,indexw,Uses space as the default word delimiter.,"Example — INDEXW(s,s)"
+INPUT,Yes,Yes,No,Yes,input,"Constant informat only. Supports numeric, BEST, COMMA, character, selected dates and custom INVALUE rules.","Example — input('12345',8.2)"
+INPUTC,Yes,Conditional,Conditional,Conditional,inputc,Supported literal names and fixed overrides can run natively. Dynamic names use Python for built-ins. Custom rules require a constant name.,"Example — INPUTC('abc','$char2.')"
+INPUTN,Yes,Conditional,Conditional,Conditional,inputn,Supported literal names and fixed overrides can run natively. Dynamic names use Python for built-ins. Custom rules require a constant name.,"Example — INPUTN('01JAN1960','date9.')"
+INT,Yes,Yes,No,Yes,int,Uses SAS-style fuzz near integer boundaries.,Example — INT(x)
+INTCINDEX,Yes,No,Yes,No,intcindex,Limited to the interval definitions and metadata implemented in the runtime calendar.,"Example — INTCINDEX('month',x)"
+INTCK,Yes,Conditional,Conditional,Conditional,intck,"Supported literal intervals and options run natively. Dynamic values use Python. Includes HOUR, MINUTE, SECOND, WEEKDAY, SEMIMONTH and TENDAY. No custom INTERVALDS calendars.","Example — INTCK('month',x,y)"
+INTCYCLE,Yes,No,Yes,No,intcycle,Limited to the interval definitions and metadata implemented in the runtime calendar.,Example — INTCYCLE('month')
+INTFIT,Yes,No,Yes,No,intfit,"Requires increasing integer inputs. Supported kinds are D, DT and OBS.","Example — INTFIT(0,31,'D')"
+INTFMT,Yes,No,Yes,No,intfmt,Limited to the interval definitions and metadata implemented in the runtime calendar.,Example — INTFMT('month')
+INTGET,Yes,No,Yes,No,intget,Infers an interval from three increasing values. Uses magnitude to distinguish dates from datetimes.,"Example — INTGET(0,31,60)"
+INTINDEX,Yes,No,Yes,No,intindex,Limited to the interval definitions and metadata implemented in the runtime calendar.,"Example — INTINDEX('month',x)"
+INTNX,Yes,Conditional,Conditional,Conditional,intnx,"Supported literal intervals and options run natively. Dynamic values use Python. Includes HOUR, MINUTE, SECOND, WEEKDAY, SEMIMONTH and TENDAY. No custom INTERVALDS calendars.","Example — INTNX('month',x,1,'same')"
+INTSEAS,Yes,No,Yes,No,intseas,Limited to the interval definitions and metadata implemented in the runtime calendar.,Example — INTSEAS('month')
+INTSHIFT,Yes,No,Yes,No,intshift,Limited to the interval definitions and metadata implemented in the runtime calendar.,Example — INTSHIFT('month')
+INTTEST,Yes,No,Yes,No,inttest,Limited to the interval definitions and metadata implemented in the runtime calendar.,Example — INTTEST(s)
+INTZ,Yes,Yes,No,Yes,intz,Does not apply fuzz near integer boundaries.,Example — INTZ(x)
+IQR,Yes,Yes,No,Yes,iqr,Uses SAS percentile definition 5 over nonmissing values. Percentiles range from 0 to 100.,"Example — IQR(4,2,1,3)"
+IRR,Yes,No,Yes,No,irr,Rates are percentages. Frequency zero selects continuous discounting. Missing payments count as zero. Multiple roots may give different results from SAS.,"Example — IRR(2,-100,110)"
+JULDATE,Yes,No,Yes,No,juldate,Expects a SAS date in days since 1 January 1960.,Example — JULDATE(x)
+JULDATE7,Yes,No,Yes,No,juldate7,Expects a SAS date in days since 1 January 1960.,Example — JULDATE7(x)
+KBYTE,Yes,No,Yes,No,kbyte,Requires a valid Unicode code point.,Example — KBYTE(x)
+KCOMPRESS,Yes,No,Yes,No,kcompress,Supported modifier sets vary by function. Unsupported options can yield NULL.,Example — KCOMPRESS(s)
+KCOUNTW,Yes,No,Yes,No,kcountw,Runtime alias of COUNTW. Native for eligible literal ASCII delimiters and modifiers. Dynamic options and quote handling use Python. Direct native modifiers are M and O.,Additional registry entry. Example — KCOUNTW(s)
+KCVT,Yes,No,Yes,No,kcvt,Checks both codecs and returns Unicode text. It does not store the destination byte stream.,"Example — KCVT(s,'utf-8','latin1')"
+KINDEX,Yes,No,Yes,No,kindex,Uses Unicode characters. Combining sequences can span multiple characters.,"Example — KINDEX(s,s)"
+KINDEXC,Yes,No,Yes,No,kindexc,Uses Unicode characters. Combining sequences can span multiple characters.,"Example — KINDEXC(s,s)"
+KLEFT,Yes,No,Yes,No,kleft,Runtime alias of LEFT. Character input. Fixed-width padding can affect the result.,Additional registry entry. Example — KLEFT(s)
+KLENGTH,Yes,No,Yes,No,klength,Uses Unicode characters. Combining sequences can span multiple characters.,Example — KLENGTH(s)
+KLENGTHB,Yes,No,Yes,No,klengthb,Measures UTF-8 bytes after trimming trailing spaces.,Example — KLENGTHB(s)
+KLOWCASE,Yes,No,Yes,No,klowcase,Runtime alias of LOWCASE. Case conversion may differ from SAS locale-specific rules.,Additional registry entry. Example — KLOWCASE(s)
+KPROPCASE,Yes,No,Yes,No,kpropcase,Runtime alias of PROPCASE. Case conversion may differ from SAS locale-specific rules.,Additional registry entry. Example — KPROPCASE(s)
+KRANK,Yes,No,Yes,No,krank,Uses Unicode characters. Combining sequences can span multiple characters.,Example — KRANK(s)
+KRIGHT,Yes,No,Yes,No,kright,Runtime alias of RIGHT. Character input. Fixed-width padding can affect the result.,Additional registry entry. Example — KRIGHT(s)
+KSCAN,Yes,No,Yes,No,kscan,Supported modifier sets vary by function. Unsupported options can yield NULL.,"Example — KSCAN(s,x)"
+KSTRIP,Yes,No,Yes,No,kstrip,Runtime alias of STRIP. Removes leading and trailing spaces.,Additional registry entry. Example — KSTRIP(s)
+KSUBSTR,Yes,No,Yes,No,ksubstr,Uses Unicode characters. Combining sequences can span multiple characters.,"Example — KSUBSTR(s,x)"
+KSUBSTRB,Yes,No,Yes,No,ksubstrb,Uses UTF-8 bytes. Multibyte characters can occupy several positions.,"Example — KSUBSTRB(s,x)"
+KTRANSLATE,Yes,No,Yes,No,ktranslate,Runtime alias of TRANSLATE. Requires one or more target and source character pairs.,"Additional registry entry. Example — KTRANSLATE(s,s,s)"
+KTRANWRD,Yes,No,Yes,No,ktranwrd,Runtime alias of TRANWRD. An empty replacement becomes one space.,"Additional registry entry. Example — KTRANWRD(s,s,s)"
+KTRIM,Yes,No,Yes,No,ktrim,Runtime alias of TRIM. Returns one space for a blank or empty input.,Additional registry entry. Example — KTRIM(s)
+KTRIMN,Yes,No,Yes,No,ktrimn,Runtime alias of TRIMN. Can return an empty string after removing trailing blanks.,Additional registry entry. Example — KTRIMN(s)
+KUPCASE,Yes,No,Yes,No,kupcase,Runtime alias of UPCASE. Case conversion may differ from SAS locale-specific rules.,Additional registry entry. Example — KUPCASE(s)
+KVERIFY,Yes,No,Yes,No,kverify,Uses Unicode characters. Combining sequences can span multiple characters.,"Example — KVERIFY(s,s)"
+LARGEST,Yes,Yes,No,Yes,largest,One-based integer rank excludes missing values. Invalid ranks give NULL.,"Example — LARGEST(1,x,y)"
+LBETA,Yes,No,Yes,No,lbeta,Requires mpmath on Spark executors.,"Example — LBETA(x,x)"
+LEFT,Yes,No,Yes,No,left,Character input. Fixed-width padding can affect the result.,Example — LEFT(s)
+LENGTH,Yes,Yes,No,Yes,length,Counts UTF-8 bytes without trailing spaces. Numeric input gives 12. Blank character values give 1.,Example — LENGTH(s)
+LENGTHC,Yes,Yes,No,Yes,lengthc,Uses declared width when known. Pass width explicitly in Python to preserve the SAS field width.,Example — LENGTHC(s)
+LENGTHM,Yes,Yes,No,Yes,lengthm,Uses declared width when known. Pass width explicitly in Python to preserve the SAS field width.,Example — LENGTHM(s)
+LENGTHN,Yes,Yes,No,Yes,lengthn,Counts UTF-8 bytes without trailing spaces. Numeric input gives 12. Blank character values give 0.,Example — LENGTHN(s)
+LGAMMA,Yes,No,Yes,No,lgamma,Invalid domains and nonfinite results can yield NULL.,Example — LGAMMA(x)
+LOG,Yes,Yes,No,Yes,log,Requires positive input.,Example — LOG(x)
+LOG10,Yes,Yes,No,Yes,log10,Requires positive input.,Example — LOG10(x)
+LOG1PX,Yes,Yes,No,Yes,log1px,Requires input greater than -1.,Example — LOG1PX(x)
+LOG2,Yes,Yes,No,Yes,log2,Requires positive input.,Example — LOG2(x)
+LOWCASE,Yes,Yes,No,Yes,lowcase,Case conversion may differ from SAS locale-specific rules.,Example — LOWCASE(s)
+MAX,Yes,Yes,No,Yes,max,Row-wise numeric calculation skips missing values.,"Example — MAX(x,y)"
+MD5,Yes,Yes,No,Yes,md5,Returns binary bytes. Use a matching $HEX width for printable output.,Example — MD5(s)
+MDY,Yes,Yes,No,Yes,mdy,Returns a SAS date in days since 1 January 1960.,"Example — MDY(1,2,x)"
+MEAN,Yes,Yes,No,Yes,mean,Row-wise numeric calculation skips missing values.,"Example — MEAN(x,y)"
+MEDIAN,Yes,Yes,No,Yes,median,Row-wise numeric calculation skips missing values.,"Example — MEDIAN(x,y)"
+MIN,Yes,Yes,No,Yes,min,Row-wise numeric calculation skips missing values.,"Example — MIN(x,y)"
+MINUTE,Yes,Yes,No,Yes,minute,Uses seconds as input. This row describes the extraction function.,Example — MINUTE(x)
+MISSING,Yes,Yes,No,Yes,missing,Numeric NULLs and blank or NULL character values count as missing.,Example — MISSING(x)
+MOD,Yes,No,Yes,No,mod,Zero divisor gives NULL. Integer arithmetic still runs inside a Python UDF. Only MOD applies fuzz.,"Example — MOD(x,3)"
+MODZ,Yes,No,Yes,No,modz,Zero divisor gives NULL. Integer arithmetic still runs inside a Python UDF. Only MOD applies fuzz.,"Example — MODZ(x,3)"
+MONTH,Yes,Yes,No,Yes,month,Expects a SAS date in days since 1 January 1960.,Example — MONTH(x)
+MORT,Yes,No,Yes,No,mort,Supply one missing parameter and fractional interest rates. Rate solving uses a bounded numerical search.,"Example — MORT(100,.,0,10)"
+N,Yes,Yes,No,Yes,n,Counts numeric arguments across a row. Use CMISS for mixed types.,"Example — N(x,y)"
+NLITERAL,Yes,No,Yes,No,nliteral,Simple SAS identifiers up to 32 characters pass through. Other names are quoted.,Example — NLITERAL('a b')
+NMISS,Yes,Yes,No,Yes,nmiss,Counts numeric arguments across a row. Use CMISS for mixed types.,"Example — NMISS(x,y)"
+NORMAL,Yes,No,Yes,No,normal,"Random streams depend on task, partition and row order. Positive seeds do not reproduce SAS draws.",Example — NORMAL(10)
+NOTALNUM,Yes,No,Yes,No,notalnum,Uses ASCII character classes and one-based UTF-8 byte positions. Returns zero when no match is found.,Example — NOTALNUM(s)
+NOTALPHA,Yes,No,Yes,No,notalpha,Uses ASCII character classes and one-based UTF-8 byte positions. Returns zero when no match is found.,Example — NOTALPHA(s)
+NOTCNTRL,Yes,No,Yes,No,notcntrl,Uses ASCII character classes and one-based UTF-8 byte positions. Returns zero when no match is found.,Example — NOTCNTRL(s)
+NOTDIGIT,Yes,No,Yes,No,notdigit,Uses ASCII character classes and one-based UTF-8 byte positions. Returns zero when no match is found.,Example — NOTDIGIT(s)
+NOTFIRST,Yes,No,Yes,No,notfirst,Uses ASCII character classes and one-based UTF-8 byte positions. Returns zero when no match is found.,Example — NOTFIRST(s)
+NOTGRAPH,Yes,No,Yes,No,notgraph,Uses ASCII character classes and one-based UTF-8 byte positions. Returns zero when no match is found.,Example — NOTGRAPH(s)
+NOTLOWER,Yes,No,Yes,No,notlower,Uses ASCII character classes and one-based UTF-8 byte positions. Returns zero when no match is found.,Example — NOTLOWER(s)
+NOTNAME,Yes,No,Yes,No,notname,Uses ASCII character classes and one-based UTF-8 byte positions. Returns zero when no match is found.,Example — NOTNAME(s)
+NOTPRINT,Yes,No,Yes,No,notprint,Uses ASCII character classes and one-based UTF-8 byte positions. Returns zero when no match is found.,Example — NOTPRINT(s)
+NOTPUNCT,Yes,No,Yes,No,notpunct,Uses ASCII character classes and one-based UTF-8 byte positions. Returns zero when no match is found.,Example — NOTPUNCT(s)
+NOTSPACE,Yes,No,Yes,No,notspace,Uses ASCII character classes and one-based UTF-8 byte positions. Returns zero when no match is found.,Example — NOTSPACE(s)
+NOTUPPER,Yes,No,Yes,No,notupper,Uses ASCII character classes and one-based UTF-8 byte positions. Returns zero when no match is found.,Example — NOTUPPER(s)
+NOTXDIGIT,Yes,No,Yes,No,notxdigit,Uses ASCII character classes and one-based UTF-8 byte positions. Returns zero when no match is found.,Example — NOTXDIGIT(s)
+NPV,Yes,No,Yes,No,npv,Rates are percentages. Frequency zero selects continuous discounting. Missing payments count as zero.,"Example — NPV(21,2,-100,110)"
+NWKDOM,Yes,No,Yes,No,nwkdom,Sunday is 1. Occurrence 5 denotes the last matching weekday.,"Example — NWKDOM(x,x,x,x)"
+ORDINAL,Yes,Yes,No,Yes,ordinal,Ranks in ascending order including missing values first.,"Example — ORDINAL(2,5,.,1)"
+PCTL,Yes,Yes,No,Yes,pctl,Uses SAS percentile definition 5 over nonmissing values. Percentiles range from 0 to 100.,"Example — PCTL(25,4,.,2,1,3)"
+PROPCASE,Yes,No,Yes,No,propcase,Case conversion may differ from SAS locale-specific rules.,Example — PROPCASE(s)
+PRXCHANGE,Yes,Conditional,Conditional,Conditional,prxchange,Native for simple literal s/text/replacement/ with count -1. Other supported forms use Python. The Python regex dialect supports a subset of SAS syntax.,"Native example — PRXCHANGE('s/a/b/',-1,s)"
+PRXMATCH,Yes,Conditional,Conditional,Conditional,prxmatch,Supported literal /pattern/ expressions run natively. Handles and dynamic patterns use Python. Direct native calls require simple literal text.,"Example — PRXMATCH('/a/',s)"
+PRXNEXT,Yes,No,Yes,No,Internal only,DATA-step CALL routine with internal UDFs. No direct public Python function or cross-row regex state.,"After PRXMATCH with a parsed handle, use call prxnext(pattern,st,-1,s,pp,ll)."
+PRXPAREN,Yes,No,Yes,No,prxparen,Requires a compatible preceding match on the same row. Direct Python takes explicit match inputs.,"After PRXMATCH with a parsed handle, use prxparen(pattern)."
+PRXPARSE,Yes,No,Yes,Driver only,prxparse,Requires a constant pattern. The compiler assigns a job-local handle. Direct Python validates the literal on the driver.,Example — PRXPARSE('/a/')
+PRXPOSN,Yes,No,Yes,No,prxposn,Requires a compatible preceding match on the same row. Direct Python takes explicit match inputs.,"After PRXMATCH with a parsed handle, use prxposn(pattern,1,s)."
+PRXSUBSTR,Yes,No,Yes,No,Internal only,DATA-step CALL routine with internal UDFs. No direct public Python function or cross-row regex state.,"After PRXMATCH with a parsed handle, use call prxsubstr(pattern,s,p,l)."
+PUT,Yes,Yes,No,Yes,put,"Constant format only. Supports numeric, COMMA, Z, character, HEX, selected dates and custom VALUE rules.","Example — PUT(x,8.2)"
+PUTC,Yes,Conditional,Conditional,Conditional,putc,Supported literal names and fixed overrides can run natively. Dynamic names use Python for built-ins. Custom rules require a constant name.,"Example — PUTC('x','$char3.')"
+PUTN,Yes,Conditional,Conditional,Conditional,putn,Supported literal names and fixed overrides can run natively. Dynamic names use Python for built-ins. Custom rules require a constant name.,"Example — PUTN(23,'z5.')"
+QTR,Yes,Yes,No,Yes,qtr,Expects a SAS date in days since 1 January 1960.,Example — QTR(x)
+QUOTE,Yes,No,Yes,No,quote,Handles doubled quote characters. Output width can affect quoted values.,Example — QUOTE(s)
+RANBIN,Yes,No,Yes,No,ranbin,"Random streams depend on task, partition and row order. Positive seeds do not reproduce SAS draws. Argument order is seed, trials, probability.","Example — RANBIN(13,8,0.5)"
+RAND,Yes,Conditional,Conditional,Conditional,rand,"Literal uniform or normal without parameters runs natively. Other supported distributions and dynamic names use Python. SAS sequences are not reproducible. Binomial arguments are probability, trials.",Example — RAND('uniform')
+RANEXP,Yes,No,Yes,No,ranexp,"Random streams depend on task, partition and row order. Positive seeds do not reproduce SAS draws.",Example — RANEXP(14)
+RANGE,Yes,Yes,No,Yes,range,Row-wise numeric calculation skips missing values.,"Example — RANGE(x,y)"
+RANK,Yes,No,Yes,No,rank,Uses UTF-8 bytes. Multibyte characters can occupy several positions.,Example — RANK(s)
+RANNOR,Yes,No,Yes,No,rannor,"Random streams depend on task, partition and row order. Positive seeds do not reproduce SAS draws.",Example — RANNOR(15)
+RANPOI,Yes,No,Yes,No,ranpoi,"Random streams depend on task, partition and row order. Positive seeds do not reproduce SAS draws.","Example — RANPOI(16,3)"
+RANUNI,Yes,No,Yes,No,ranuni,"Random streams depend on task, partition and row order. Positive seeds do not reproduce SAS draws.",Example — RANUNI(11)
+REPEAT,Yes,No,Yes,No,repeat,The count specifies additional copies after the original. Results over 32767 bytes give NULL.,"Example — REPEAT(s,x)"
+REVERSE,Yes,No,Yes,No,reverse,Character input. Fixed-width padding can affect the result.,Example — REVERSE(s)
+RIGHT,Yes,No,Yes,No,right,Character input. Fixed-width padding can affect the result.,Example — RIGHT(s)
+ROUND,Yes,Yes,No,Yes,round,SAS-compatible rounding uses fuzz. Idiomatic Spark rounding can differ near ties.,Example — ROUND(x)
+ROUNDE,Yes,Yes,No,Yes,rounde,Rounds ties to even. ROUNDE applies fuzz and ROUNDZ does not.,Example — ROUNDE(x)
+ROUNDZ,Yes,Yes,No,Yes,roundz,Rounds ties to even. ROUNDE applies fuzz and ROUNDZ does not.,Example — ROUNDZ(x)
+SAVING,Yes,No,Yes,No,saving,Supply one missing parameter and fractional interest rates. Rate solving uses a bounded numerical search.,"Example — SAVING(.,100,0.1,2)"
+SCAN,Yes,Conditional,Conditional,Conditional,scan,Native for eligible literal ASCII delimiters and modifiers. Dynamic options and quote handling use Python. Direct native modifiers are M and O.,"Example — SCAN(s,1,',')"
+SCANQ,Yes,No,Yes,No,scanq,Enables quoted-word scanning. Use R to strip enclosing quotes.,"Example — SCANQ('a,""b,c"",d',2,',')"
+SECOND,Yes,Yes,No,Yes,second,Uses seconds as input. This row describes the extraction function.,Example — SECOND(x)
+SHA1,Yes,Yes,No,Yes,sha1,Returns binary bytes. Use a matching $HEX width for printable output.,Example — SHA1(s)
+SHA224,Yes,Yes,No,Yes,sha224,Returns binary bytes. Use a matching $HEX width for printable output.,Example — SHA224(s)
+SHA256,Yes,Yes,No,Yes,sha256,Returns binary bytes. Use a matching $HEX width for printable output.,Example — SHA256(s)
+SHA256HEX,No,No,No,Yes,sha256_hex,"Direct Python helper only. Use PUT(SHA256(s),$HEX64.) in SAS.",Python example — sha256_hex(s)
+SHA384,Yes,Yes,No,Yes,sha384,Returns binary bytes. Use a matching $HEX width for printable output.,Example — SHA384(s)
+SHA512,Yes,Yes,No,Yes,sha512,Returns binary bytes. Use a matching $HEX width for printable output.,Example — SHA512(s)
+SIGN,Yes,Yes,No,Yes,sign,Uses double-precision SAS numeric values.,Example — SIGN(x)
+SIN,Yes,Yes,No,Yes,sin,Input angles are in radians.,Example — SIN(0)
+SINH,Yes,Yes,No,Yes,sinh,Uses double-precision hyperbolic functions.,Example — SINH(0)
+SMALLEST,Yes,Yes,No,Yes,smallest,One-based integer rank excludes missing values. Invalid ranks give NULL.,"Example — SMALLEST(1,x,y)"
+SORTC,Yes,Yes,No,Yes,sortc,Use CALL SORTC on distinct mutable character variables. Retained targets are unsupported. The Python helper returns a sorted array.,"Example — CALL SORTC(s,t)"
+SOUNDEX,Yes,No,Yes,No,soundex,Phonetic matching is intended for English names.,Example — SOUNDEX(s)
+SPEDIS,Yes,No,Yes,No,spedis,Byte-based edit distance. Long input pairs can be expensive. Uses built-in costs.,"Example — SPEDIS(s,s)"
+SQRT,Yes,Yes,No,Yes,sqrt,Requires nonnegative input.,Example — SQRT(x)
+STD,Yes,Yes,No,Yes,std,Row-wise sample statistic requires two nonmissing values. Single-argument PROC SQL is an aggregate.,"Example — STD(x,y)"
+STRIP,Yes,Yes,No,Yes,strip,Removes leading and trailing spaces.,Example — STRIP(s)
+SUBPAD,Yes,No,Yes,No,subpad,Uses UTF-8 bytes. Multibyte characters can occupy several positions.,"Example — SUBPAD(s,x)"
+SUBSTR,Yes,Yes,No,Yes,substr,Uses UTF-8 byte positions. Drops partial characters at slice boundaries.,"Example — SUBSTR(s,2)"
+SUBSTRN,Yes,No,Yes,No,substrn,Uses UTF-8 bytes. Multibyte characters can occupy several positions.,"Example — SUBSTRN(s,x)"
+SUM,Yes,Yes,No,Yes,sum,Row-wise numeric calculation skips missing values.,"Example — SUM(x,y)"
+TAN,Yes,Yes,No,Yes,tan,Input angles are in radians.,Example — TAN(0)
+TANH,Yes,Yes,No,Yes,tanh,Uses double-precision hyperbolic functions.,Example — TANH(0)
+TIME,Yes,Yes,No,Yes,time,Uses the Spark session time zone. Current time is evaluated for the query.,Example — TIME()
+TIMEPART,Yes,Yes,No,Yes,timepart,Expects a SAS datetime in seconds since 1 January 1960.,Example — TIMEPART(x)
+TODAY,Yes,Yes,No,Yes,today,Uses the Spark session time zone. Current time is evaluated for the query.,Example — TODAY()
+TRANSLATE,Yes,No,Yes,No,translate,Requires one or more target and source character pairs.,"Example — TRANSLATE(s,s,s)"
+TRANSTRN,Yes,Yes,No,Yes,transtrn,An empty replacement deletes the matching text.,"Example — TRANSTRN(s,s,s)"
+TRANWRD,Yes,Yes,No,Yes,tranwrd,An empty replacement becomes one space.,"Example — TRANWRD(s,s,s)"
+TRIGAMMA,Yes,No,Yes,No,trigamma,Requires mpmath on Spark executors.,Example — TRIGAMMA(x)
+TRIM,Yes,Yes,No,Yes,trim,Returns one space for a blank or empty input.,Example — TRIM(s)
+TRIMN,Yes,Yes,No,Yes,trimn,Can return an empty string after removing trailing blanks.,Example — TRIMN(s)
+TRUNC,Yes,No,Yes,No,trunc,Storage length must be an integer from 3 through 8 bytes.,"Example — TRUNC(x,8)"
+TZONEID,Yes,No,Yes,No,tzoneid,Uses Spark session settings and IANA time-zone data. Historical and daylight-saving conversions depend on zone data.,Example — TZONEID()
+TZONENAME,Yes,No,Yes,No,tzonename,Uses Spark session settings and IANA time-zone data. Historical and daylight-saving conversions depend on zone data.,Example — TZONENAME()
+TZONEOFF,Yes,No,Yes,No,tzoneoff,Uses Spark session settings and IANA time-zone data. Historical and daylight-saving conversions depend on zone data.,Example — TZONEOFF()
+TZONES2U,Yes,No,Yes,No,tzones2u,Uses Spark session settings and IANA time-zone data. Historical and daylight-saving conversions depend on zone data.,Example — TZONES2U()
+TZONEU2S,Yes,No,Yes,No,tzoneu2s,Uses Spark session settings and IANA time-zone data. Historical and daylight-saving conversions depend on zone data.,Example — TZONEU2S()
+TZONOFF,Yes,No,Yes,No,tzonoff,Uses Spark session settings and IANA time-zone data. Historical and daylight-saving conversions depend on zone data.,Additional alias of TZONEOFF. Additional registry entry. Example — TZONOFF()
+TZONUE2S,Yes,No,Yes,No,tzonue2s,Uses Spark session settings and IANA time-zone data. Historical and daylight-saving conversions depend on zone data.,Additional alias of TZONEU2S. Additional registry entry. Example — TZONUE2S()
+UNIFORM,Yes,No,Yes,No,uniform,"Random streams depend on task, partition and row order. Positive seeds do not reproduce SAS draws.",Example — UNIFORM(12)
+UPCASE,Yes,Yes,No,Yes,upcase,Case conversion may differ from SAS locale-specific rules.,Example — UPCASE(s)
+URLDECODE,Yes,No,Yes,No,urldecode,Uses form encoding with + for a space.,Example — URLDECODE(s)
+URLENCODE,Yes,No,Yes,No,urlencode,Uses form encoding with + for a space.,Example — URLENCODE(s)
+USS,Yes,Yes,No,Yes,uss,Row-wise numeric calculation skips missing values.,"Example — USS(2,3)"
+UUIDGEN,Yes,Yes,No,Yes,uuidgen,Nondeterministic. The binary flag must be constant. Spark controls warning logging.,Example — UUIDGEN()
+VAR,Yes,Yes,No,Yes,var,Row-wise sample statistic requires two nonmissing values. Single-argument PROC SQL is an aggregate.,"Example — VAR(x,y)"
+VERIFY,Yes,No,Yes,No,verify,Uses UTF-8 bytes. Multibyte characters can occupy several positions.,"Example — VERIFY(s,s)"
+VLABEL,Yes,Yes,No,Yes,vlabel,Requires a variable reference. Supply schema metadata for labels in Python. Missing labels default to the variable name.,Example — VLABEL(x)
+VNAME,Yes,Yes,No,Yes,vname,Requires a variable reference. Supply schema metadata for labels in Python. Missing labels default to the variable name.,Example — VNAME(x)
+VVALUE,Yes,Conditional,Conditional,Conditional,vvalue,Character values and supported assigned formats run natively. Default numeric formatting uses a Python approximation of BEST12.,Native example with an assigned format — FORMAT x Z5. followed by VVALUE(x).
+WEEK,Yes,No,Yes,No,week,"Supports methods U, W and V. U is the default.",Example — WEEK(x)
+WEEKDAY,Yes,Yes,No,Yes,weekday,Expects a SAS date in days since 1 January 1960.,Example — WEEKDAY(x)
+WHICHC,Yes,Yes,No,Yes,whichc,One-based result. An absent match gives zero and a missing search key gives NULL.,"Example — WHICHC('b ','a','b')"
+WHICHN,Yes,Yes,No,Yes,whichn,One-based result. An absent match gives zero and a missing search key gives NULL.,"Example — WHICHN(2,3,.,2)"
+YEAR,Yes,Yes,No,Yes,year,Expects a SAS date in days since 1 January 1960.,Example — YEAR(x)
+YRDIF,Yes,No,Yes,No,yrdif,"Supports AGE, 30/360, ACT/ACT, ACT/360 and ACT/365.","Example — YRDIF(x,x)"
+YYQ,Yes,No,Yes,No,yyq,Returns a SAS date in days since 1 January 1960.,"Example — YYQ(x,x)"

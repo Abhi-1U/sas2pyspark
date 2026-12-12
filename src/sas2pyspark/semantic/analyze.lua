@@ -113,7 +113,7 @@ local function columns_for(name, node, ctx)
     local semantic_kind=field.semantic_kind or (type(field.type)=='table' and field.type.semantic_kind or nil)
     columns[i]={name=ctx.options.preserve_source_names and field.name or key, source_name=field.name,
       type={kind=kind,length=length,semantic_kind=semantic_kind,representation=semantic_kind and 'sas' or nil},
-      attributes={format=field.format,informat=field.informat,length=length}}
+      attributes={label=field.label,format=field.format,informat=field.informat,length=length}}
     if ctx.options.native_columns and field.nullable==false then columns[i].attributes.nonnull=true end
   end
   return columns
@@ -232,14 +232,89 @@ end
 
 local function runtime_supported(ctx,name)
   local dialect=ctx.options.dialect:lower()
+  if name=='VNAME' or name=='VLABEL' or name=='VVALUE' or name=='RAND' or
+      name=='PUTN' or name=='PUTC' or name=='INPUTN' or name=='INPUTC' then return spark(ctx) end
   return spark_runtime.specs[name] and (dialect=='pyspark' or
     dialect=='spark' and spark_runtime.native[name] and name~='SUBSTR')
 end
 
-local function runtime_scalar_function(node,name,arguments,resolve,in_sql)
+local function runtime_scalar_function(node,name,arguments,resolve,ctx,in_sql)
+  if name=='VNAME' or name=='VLABEL' or name=='VVALUE' then
+    if #arguments~=1 then reject(node,'FUNC-ARITY',name..' requires one variable') end
+    local ref=resolve(arguments[1])
+    local field=ref.output_name or ref.name
+    if not field or (ref.kind~='variable' and ref.kind~='identifier') then
+      reject(node,'FUNC-TYPE',name..' requires a variable reference')
+    end
+    local key,attr=field:lower(),ref.attributes or {}
+    if name~='VVALUE' then
+      local label=(ctx.labels or {})[key] or attr.label
+      local value=name=='VLABEL' and label and label~='' and label or field
+      return {kind='literal',span=node.span,value=value,type={kind='character',length=name=='VNAME' and 32 or 256}}
+    end
+    local fmt=(ctx.step_formats or {})[key]
+    if fmt==nil then fmt=attr.format end
+    if fmt and fmt~='' and not fmt:upper():match('^BEST%d*%.$') then
+      local literal={kind='literal',value=fmt,type={kind='character',length=#fmt},span=node.span}
+      return spark_formats.resolve(node,'PUT',{ref,literal},function(x) return x end,ctx,reject)
+    end
+    if ref.type.kind=='character' then return ref end
+    if ctx.options.dialect:lower()=='spark' then
+      reject(node,'FUNC-FORMAT','Numeric VVALUE without a supported explicit format requires PySpark')
+    end
+    if fmt and fmt:upper():match('^BEST%d+%.$') then
+      local literal={kind='literal',value=fmt,type={kind='character',length=#fmt},span=node.span}
+      return spark_runtime.resolve(node,'PUTN',{ref,literal},function(x) return x end,reject)
+    end
+    return spark_runtime.resolve(node,name,{ref},function(x) return x end,reject)
+  end
   local result=spark_runtime.resolve(node,name,arguments,resolve,reject)
   local args=result.args
   local first=args[1]
+  if name=='UUIDGEN' and args[2] then
+    local binary=numeric_functions.constant_numeric(args[2])
+    if not binary then reject(node,'FUNC-TYPE','UUIDGEN binary flag must be constant') end
+    if binary~=0 then
+      result.type={kind='character',semantic_kind='digest',length=16}
+      result.function_id='SAS_UUID_BINARY'
+    end
+  end
+  if name=='RAND' and #args==1 and first.kind=='literal' and not first.macro_parts then
+    local dist=first.value:upper():match('^%s*(.-)%s*$')
+    if dist=='UNIFORM' or dist=='UNIF' or dist=='NORMAL' or dist=='NORM' then
+      result.function_id=dist:sub(1,1)=='U' and 'SAS_UNIFORM' or 'SAS_NORMAL'
+      result.args={}
+      return result
+    end
+  end
+  local conversion=name=='INPUTC' or name=='INPUTN' or name=='PUTC' or name=='PUTN'
+  if conversion and
+      args[2].kind=='literal' and not args[2].macro_parts then
+    local fmt=args[2].value:upper():match('^%s*(.-)%s*$')
+    if (name:sub(-1)=='C')~=(fmt:sub(1,1)=='$') then
+      reject(node,'FUNC-TYPE',name..' format has the wrong type')
+    end
+    local reading=name:sub(1,1)=='I'
+    if fmt=='BEST.' then fmt=reading and 'BEST32.' or 'BEST12.' end
+    local constant=true
+    if #args>2 then
+      local width=numeric_functions.constant_numeric(args[3])
+      local decimals=numeric_functions.constant_numeric(args[4])
+      local family,d=fmt:match('^(.-)%d*%.(%d*)$')
+      if family and width and not args[3].macro_parts and
+          (not args[4] or decimals and not args[4].macro_parts) then
+        fmt=family..math.floor(width)..'.'..(decimals and math.floor(decimals) or d)
+      else constant=false end
+    end
+    if constant and (reading or not fmt:match('^BEST%d*%.$')) and
+        not (reading and fmt:match('^%$?HEX%d*%.$')) then
+      local literal={kind='literal',value=fmt,type={kind='character',length=#fmt},span=node.span}
+      return spark_formats.resolve(node,name:sub(1,-2),{first,literal},function(x) return x end,ctx,reject)
+    end
+  end
+  if (conversion or name=='RAND') and ctx.options.dialect:lower()=='spark' then
+    reject(node,'FUNC-TYPE','This form of '..name..' requires PySpark')
+  end
   if name=='LENGTH' or name=='LENGTHN' or name=='LENGTHC' or name=='LENGTHM' then
     if first.type.kind=='numeric' then
       return {kind='literal',value=12,type=numeric,span=node.span}
@@ -356,7 +431,7 @@ local function scalar(n, bindings, ctx)
       col.retained.read=true
       col.retained.reads=(col.retained.reads or 0)+1
     end
-    return {kind='variable',span=n.span,name=col.name,version_id=col.version_id,type=col.type}
+    return {kind='variable',span=n.span,name=col.name,version_id=col.version_id,type=col.type,attributes=col.attributes}
   elseif n.tag=='Literal' then
     if n.kind=='missing' then
       if n.value~='.' and ctx.options.missing_policy=='preserve' then
@@ -425,7 +500,7 @@ local function scalar(n, bindings, ctx)
       return spark_runtime.resolve(n,'SAS_'..name..(last.start and '_NEXT' or ''),args,function(arg) return arg end,reject)
     end
     if runtime_supported(ctx,name) then
-      return runtime_scalar_function(n,name,n.arguments,function(arg) return scalar(arg,bindings,ctx) end)
+      return runtime_scalar_function(n,name,n.arguments,function(arg) return scalar(arg,bindings,ctx) end,ctx)
     end
     if spark(ctx) and (spark_scalar_functions[name] or character.functions[name] and name~='SAS_RESIZE') then
       return spark_scalar_function(n,name,n.arguments,function(arg) return scalar(arg,bindings,ctx) end)
@@ -647,6 +722,16 @@ local function order_metadata(name,node,ctx)
   local output=ctx.outputs[key]
   if output and output.order_invalidated then
     metadata={}
+  elseif output and output.inherited_order then
+    local effective={}
+    for field,value in pairs(metadata) do effective[field]=value end
+    for field,value in pairs(output.inherited_order) do
+      -- A supplied sequence for this output has priority over inference.
+      if effective[field]==nil and not (field=='sequence' and metadata.key) then
+        effective[field]=value
+      end
+    end
+    metadata=effective
   elseif output and output.sort_order then
     local effective={}
     for field,value in pairs(metadata) do effective[field]=value end
@@ -661,6 +746,56 @@ local function order_metadata(name,node,ctx)
   end
   ctx.observation_orders[key]=metadata
   return metadata
+end
+
+-- An implicit single-SET step preserves relative order, even after filtering.
+-- Match versions, not just names: an assignment can replace a key in the PDV.
+local function inherit_set_order(input,outputs,ctx)
+  local meta=order_metadata(input.name,input,ctx)
+  if not (meta.sorted_by or meta.sequence or meta.key or meta.unique_by or meta.synthetic_key) then return end
+  local physical={}
+  for _,col in ipairs(input.columns) do
+    physical[col.version_id]=col
+  end
+  for _,output in ipairs(outputs) do
+    local names={}
+    for _,col in ipairs(output.columns) do
+      local source=physical[col.version_id]
+      if source then names[(source.source_name or source.name):lower()]=col end
+    end
+    local function remap(terms,prefix)
+      local result={}
+      if type(terms)~='table' then return end
+      for _,term in ipairs(terms) do
+        local name=type(term)=='table' and term.name or term
+        local mapped=type(name)=='string' and names[name:lower()]
+        if not mapped then
+          if prefix then break end
+          return nil
+        end
+        result[#result+1]=type(term)=='table' and {name=mapped.name,descending=term.descending} or mapped.name
+      end
+      if #result>0 then return result end
+    end
+    local inherited={sorted_by=remap(meta.sorted_by,true),sequence=remap(meta.sequence)}
+    if not meta.sequence and meta.stable and meta.unique and type(meta.key)=='string'
+        and (meta.source=='metadata' or meta.source=='proven') then
+      local key=names[meta.key:lower()]
+      if key and key.type.kind=='numeric' then inherited.sequence={{name=key.name}} end
+    end
+    local synthetic=meta.synthetic_key or meta.synthetic and meta.key
+    if type(synthetic)=='string' and names[synthetic:lower()] then
+      inherited.synthetic_key=names[synthetic:lower()].name
+    end
+    for _,key in ipairs(unique_keys(meta)) do
+      local mapped=remap(key)
+      if mapped then
+        inherited.unique_by=inherited.unique_by or {}
+        table.insert(inherited.unique_by,mapped)
+      end
+    end
+    if next(inherited) then output.inherited_order=inherited end
+  end
 end
 
 local function sort_statement(ast,ctx)
@@ -682,8 +817,8 @@ local function sort_statement(ast,ctx)
       reject(option,'SEM-SORT-OPTION','Unsupported or repeated PROC SORT option '..name)
     end
   end
-  if not refs.DATA or not refs.OUT then
-    reject(ast,'SEM-SORT-OPTION','PROC SORT requires explicit DATA= and OUT= datasets')
+  if not refs.DATA or not refs.OUT and not spark(ctx) then
+    reject(ast,'SEM-SORT-OPTION',spark(ctx) and 'PROC SORT requires DATA=' or 'PROC SORT requires explicit DATA= and OUT= datasets')
   end
   if refs.DUPOUT and not mode then
     reject(refs.DUPOUT,'SEM-SORT-DUPOUT','DUPOUT= requires NODUPKEY, NODUP or NODUPRECS')
@@ -692,9 +827,16 @@ local function sort_statement(ast,ctx)
   if #ast.statements~=1 or not by.variables or by.notsorted or #by.variables==0 then
     reject(ast,'SEM-SORT-BY','PROC SORT requires one ordinary BY statement')
   end
-  local source,target=dataset(refs.DATA,ctx,true),dataset(refs.OUT,ctx,true)
-  if symbols.dataset_key(source)==symbols.dataset_key(target) then
-    reject(refs.OUT,'SEM-OVERWRITE','In-place PROC SORT requires a replacement strategy')
+  local source=dataset(refs.DATA,ctx,true)
+  local target=refs.OUT and dataset(refs.OUT,ctx,true) or source
+  local in_place=symbols.dataset_key(source)==symbols.dataset_key(target)
+  if in_place then
+    if not spark(ctx) then reject(refs.OUT,'SEM-OVERWRITE','In-place PROC SORT requires a replacement strategy') end
+    -- Preserve the physical spelling, including an implicit WORK library.
+    target=source
+    if #(refs.DATA.options or {})>0 or refs.OUT and #(refs.OUT.options or {})>0 then
+      reject(ast,'SEM-SORT-PROJECTION','Use a distinct OUT= for a PROC SORT with in-place dataset options')
+    end
   end
   local duplicates=refs.DUPOUT and dataset(refs.DUPOUT,ctx,true)
   if duplicates then
@@ -714,6 +856,12 @@ local function sort_statement(ast,ctx)
   end
   local plan={kind='ProcSort',span=ast.span,validated=true,support_level=1,
     source={name=source,alias='__sas_sort_input'},target={name=target},columns={},by={}}
+  if in_place and mode then
+    if ctx.options.spark_profile~='minio-delta' and ctx.options.spark_output_policy~='replace' then
+      reject(ast,'SEM-SORT-REPLACE','In-place deduplication requires the minio-delta profile, Iceberg replacement or a distinct OUT=')
+    end
+    plan.target.mode='replace'
+  end
   local metadata=order_metadata(source,refs.DATA,ctx)
   local physical={}
   for _,column in ipairs(source_columns) do physical[(column.source_name or column.name):lower()]=column end
@@ -830,13 +978,33 @@ local function sort_statement(ast,ctx)
     end
     return {name=branch.target.name,columns=columns,sort_order=sort_order}
   end
-  local outputs={output(refs.OUT,plan)}
+  local outputs={output(refs.OUT or refs.DATA,plan)}
+  if in_place then
+    outputs[1].in_place=true
+    if not mode then
+      -- Preserve the original fields and descriptors. The consumers of the
+      -- sort (BY, MERGE, LAG, retained state, etc.) emit their own ordering.
+      local order=outputs[1].sort_order
+      if not order.sequence then
+        for _,key in ipairs(order.unique_by) do
+          local covered=true
+          for _,name in ipairs(key) do
+            if not seen[name:lower()] then covered=false;break end
+          end
+          if covered then order.sequence=order.sorted_by;break end
+        end
+      end
+      ctx.report({code='SEM-SORT-LOGICAL',severity='info',span=ast.span,
+        message='In-place sort of '..source..' supplies BY order to this program without rewriting the Spark table'})
+      outputs[1].logical_sort=true
+    end
+  end
   if duplicates then
     plan.dupout={target={name=duplicates},columns={},duplicates=true}
     outputs[2]=output(refs.DUPOUT,plan.dupout)
   end
   return {kind='proc',proc_kind='sort',span=ast.span,plan=plan,input={name=source,span=refs.DATA.span,
-    columns=input},output_target=target},nil,nil,outputs
+    columns=input},output_target=target,logical_sort=outputs[1].logical_sort},nil,nil,outputs
 end
 
 local function source_order(input,scope,node,ctx)
@@ -942,6 +1110,8 @@ local function spark_data_step(ast,ctx)
   local step={kind='data_step',span=ast.span,inputs={},statements={},output_targets={},input_schema={}}
   local targets,bindings,keys,positions,declared,initials={}, {}, {}, {}, {}, {}
   local sums,skip,merge_flags,formats,informats,retained={},{},{},{},{},{}
+  local labels={}
+  ctx.labels,ctx.step_formats=labels,formats
   local step_arrays,hidden={},{}
   bindings[array_scope]=step_arrays
   local has_input=false
@@ -955,7 +1125,27 @@ local function spark_data_step(ast,ctx)
     return false
   end
   for _,st in ipairs(ast.statements) do
-    if st.kind=='SumStatement' then
+    if st.kind=='AttributeStatement' and st.attribute=='LABEL' then
+      local entries=st.entries
+      for i=1,#entries,3 do
+        local a,eq,b=entries[i],entries[i+1],entries[i+2]
+        local label=b and b.kind=='Literal' and literals.scan(b.value,1)
+        if a.kind~='Identifier' or not eq or eq.kind~='Equals' or not label or label.kind~='string' then
+          reject(st,'SEM-LABEL','Expected variable = quoted label')
+        end
+        labels[a.value.key]=label.value
+      end
+    elseif st.kind=='AttributeStatement' and st.attribute=='FORMAT' then
+      local names={}
+      for _,entry in ipairs(st.entries) do
+        if entry.kind=='Identifier' then names[#names+1]=entry.value.key
+        elseif entry.kind=='FormatSpec' and #names>0 then
+          for _,key in ipairs(names) do formats[key]=entry.value end
+          names={}
+        else reject(st,'SEM-FORMAT','Expected a variable list followed by a SAS format') end
+      end
+      for _,key in ipairs(names) do formats[key]=false end
+    elseif st.kind=='SumStatement' then
       if sums[st.target.key] then reject(st,'SEM-SUM-WRITES','Expected one sum statement per accumulator') end
       sums[st.target.key]={}
     elseif st.kind=='Assignment' and not st.subscript and reads_target(st.value or st.expression,st.target.key) then
@@ -1176,13 +1366,40 @@ local function spark_data_step(ast,ctx)
     end
     step.by_plan={span=st.span,prefix=prefix,candidates=flags}
   end
+  local single_set_schema
   local function require_order(st,full_merge)
     if step.inline then return step.inline.order end
     local first=step.inputs[1]
     if not first or #step.inputs~=1 and not step.merge then
       reject(st,'SEM-ORDER-REQUIRED','Observation-order operations require one SET input or an eligible MERGE')
     end
-    if not step.merge then return source_order(first,column_index(step.input_schema,true),st,ctx) end
+    if not step.merge then
+      -- A SET projection can hide the tie breaker required by a downstream
+      -- window. Read it privately, without binding it as a SAS variable.
+      if single_set_schema then
+        local input=first
+        local meta=order_metadata(input.name,input,ctx)
+        local needed={}
+        if meta.sequence then
+          for _,term in ipairs(meta.sequence) do needed[term.name:lower()]=true end
+        elseif type(meta.key)=='string' and meta.stable and meta.unique then needed[meta.key:lower()]=true end
+        local present=column_index(step.input_schema,true)
+        local helper_name='__sas_iteration_order'
+        for _,col in ipairs(single_set_schema) do
+          local physical=col.source_name or col.name
+          local key=physical:lower()
+          if needed[key] and not present[key] then
+            while bindings[helper_name] do helper_name=helper_name..'_' end
+            local helper=version(helper_name,col.type,nil,physical)
+            helper.automatic=true
+            input.columns[#input.columns+1]=helper
+            step.input_schema[#step.input_schema+1]=helper
+            helper_name=helper_name..'_'
+          end
+        end
+      end
+      return source_order(first,column_index(step.input_schema,true),st,ctx)
+    end
     local left={}
     for _,field in ipairs(step.merge.fields) do
       if field.left then
@@ -1692,7 +1909,6 @@ local function spark_data_step(ast,ctx)
   end
   local statement_options={}
   local where,inline_infile,inline_fields
-  local single_set_schema
   local function inline_input(st,position)
     if step.inline or #step.inputs>0 or #step.statements>0 or #st.fields==0 then
       reject(st,'SEM-DATALINES','Expected one simple list INPUT before executable statements')
@@ -1823,6 +2039,25 @@ local function spark_data_step(ast,ctx)
           resolved.args[1].type.kind=='numeric' then
         ctx.prx_capture={handle=resolved.args[1],source=resolved.args[2]}
       end
+    elseif st.kind=='CallStatement' and st.routine.key=='sortc' then
+      local args,seen={},{}
+      if #st.arguments==0 then reject(st,'FUNC-ARITY','CALL SORTC needs character variables') end
+      for i,arg in ipairs(st.arguments) do
+        local key=arg.tag=='VariableRef' and arg.name.key
+        if not key or seen[key] or retained[key] or sums[key] then
+          reject(arg,'FUNC-SORTC','CALL SORTC requires distinct mutable variables')
+        end
+        seen[key]=true
+        args[i]=scalar(arg,bindings,ctx)
+        if args[i].type.kind~='character' then reject(arg,'FUNC-TYPE','CALL SORTC requires character variables') end
+      end
+      -- Snapshot every input version before assigning any of the targets.
+      for i,arg in ipairs(st.arguments) do
+        local values={table.unpack(args)}
+        values[#values+1]={kind='literal',value=i-1,type=numeric,span=st.span}
+        assignment({target=arg.name,span=st.span},nil,nil,nil,
+          {kind='call',function_id='SAS_SORTC',args=values,type=args[i].type,span=st.span})
+      end
     elseif st.kind=='CallStatement' and ctx.options.dialect:lower()=='pyspark' and
         (st.routine.key=='prxchange' or st.routine.key=='prxsubstr' or st.routine.key=='prxnext' or capture_call) then
       local a=st.arguments
@@ -1908,7 +2143,9 @@ local function spark_data_step(ast,ctx)
     elseif st.kind=='AttributeStatement' and st.attribute=='RETAIN' then retain_sum(st)
     elseif st.kind=='AttributeStatement' and #st.options==0 and #st.entries>0 then
       local mode,entries=st.attribute,st.entries
-      if mode=='KEEP' or mode=='DROP' then
+      if mode=='LABEL' then
+        for i=1,#entries,3 do reserve(entries[i].value.key) end
+      elseif mode=='KEEP' or mode=='DROP' then
         local key=mode:lower()
         statement_options[key]=statement_options[key] or {}
         for _,item in ipairs(entries) do
@@ -1926,13 +2163,17 @@ local function spark_data_step(ast,ctx)
         end
       elseif mode=='LENGTH' then
         declare_lengths(st)
-      elseif mode=='FORMAT' or mode=='INFORMAT' then
-        local attributes=mode=='FORMAT' and formats or informats
+      elseif mode=='FORMAT' then
+        for _,entry in ipairs(entries) do
+          if entry.kind=='Identifier' then reserve(entry.value.key) end
+        end
+      elseif mode=='INFORMAT' then
+        local attributes=informats
         local names={}
         for _,entry in ipairs(entries) do
           if entry.kind=='Identifier' then
             local key=entry.value.key
-            if mode=='INFORMAT' and inline_fields and inline_fields[key] then
+            if inline_fields and inline_fields[key] then
               reject(st,'SEM-DATALINES','Place inline INFORMAT declarations before INPUT')
             end
             names[#names+1]=key
@@ -1967,28 +2208,6 @@ local function spark_data_step(ast,ctx)
       -- The folded IF left must run after the iteration counter, so
       -- observations belonging only to the right input still increment it.
       if step.merge and step.merge.left_only then step.merge.left_marker=step.merge.markers[1] end
-      if single_set_schema then
-        local input=step.inputs[1]
-        local meta=order_metadata(input.name,input,ctx)
-        local needed={}
-        if meta.sequence then
-          for _,term in ipairs(meta.sequence) do needed[term.name:lower()]=true end
-        elseif type(meta.key)=='string' and meta.stable and meta.unique then needed[meta.key:lower()]=true end
-        local present=column_index(step.input_schema,true)
-        local helper_name='__sas_iteration_order'
-        for _,col in ipairs(single_set_schema) do
-          local physical=col.source_name or col.name
-          local key=physical:lower()
-          if needed[key] and not present[key] then
-            while bindings[helper_name] do helper_name=helper_name..'_' end
-            local helper=version(helper_name,col.type,nil,physical)
-            helper.automatic=true
-            input.columns[#input.columns+1]=helper
-            step.input_schema[#step.input_schema+1]=helper
-            helper_name=helper_name..'_'
-          end
-        end
-      end
       iteration.order=require_order(iteration,step.merge~=nil)
       step.iteration=iteration
     end
@@ -2024,6 +2243,12 @@ local function spark_data_step(ast,ctx)
   local function format_column(col)
     local key=col.name:lower()
     col.attributes=with_informat(with_format(col.attributes,formats[key]),informats[key])
+    if labels[key] then
+      local attr={}
+      for k,v in pairs(col.attributes or {}) do attr[k]=v end
+      attr.label=labels[key]
+      col.attributes=attr
+    end
     return col
   end
   for _,key in ipairs(keys) do
@@ -2092,6 +2317,9 @@ local function spark_data_step(ast,ctx)
     for _,target in ipairs(step.output_targets) do
       if not emitted[target.name] then reject(ast,'SEM-OUTPUT','No explicit OUTPUT writes to '..target.name) end
     end
+  end
+  if single_set_schema and not explicit then
+    inherit_set_order(step.inputs[1],visible,ctx)
   end
   step.final_versions=order
   return step,nil,nil,visible
@@ -2366,7 +2594,7 @@ local function spark_sql_statement(st,ctx,noprint)
         end
         local summary_call=aggregates[name] and #n.args==1
         if runtime_supported(ctx,name) and not n.distinct and not summary_call then
-          return runtime_scalar_function(n,name,n.args,function(arg) return expr(arg,allow_aggregate) end,true)
+          return runtime_scalar_function(n,name,n.args,function(arg) return expr(arg,allow_aggregate) end,ctx,true)
         end
         if (spark_scalar_functions[name] or character.functions[name] and name~='SAS_RESIZE') and not n.distinct then
           return spark_scalar_function(n,name,n.args,function(arg) return expr(arg,allow_aggregate) end)
@@ -2595,6 +2823,7 @@ function M.analyze(ast,context)
   local diagnostics={}
   ctx.report=function(d) diagnostics[#diagnostics+1]=d end
   local function add(node,build)
+    ctx.labels,ctx.step_formats=nil,nil
     ctx.step=node
     local ok,step,target,cols,outputs=pcall(build,node,ctx)
     ctx.queue_call=nil
@@ -2608,7 +2837,7 @@ function M.analyze(ast,context)
     outputs=outputs or (target and {{name=target,columns=cols}} or {})
     step.output_schemas={}
     for _,output in ipairs(outputs) do
-      if ctx.outputs[symbols.dataset_key(output.name)] and not step.updates_output then
+      if ctx.outputs[symbols.dataset_key(output.name)] and not step.updates_output and not output.in_place then
         diagnostics[#diagnostics+1]={code='SEM-OVERWRITE',severity='error',span=node.span,
           message='Replacing an earlier output requires a replacement strategy for '..output.name}
         return
@@ -2616,18 +2845,18 @@ function M.analyze(ast,context)
     end
     for _,output in ipairs(outputs) do
       local key=symbols.dataset_key(output.name)
-      local recorded=not step.updates_output or model.output_schema[key]~=nil
+      local recorded=not output.logical_sort and (not step.updates_output or model.output_schema[key]~=nil)
       local columns={}
       local resolved={}
       for position,col in ipairs(output.columns) do
         local stored={}
         for k,v in pairs(col) do stored[k]=v end
-        stored.source_name=col.name
+        stored.source_name=output.logical_sort and col.source_name or col.name
         resolved[position]=stored
         local attributes=col.attributes or {}
         columns[position]={name=col.name, type=col.type.kind, varnum=position,
           length=attributes.length or col.type.length or (col.type.kind=='numeric' and 8 or nil),
-          format=attributes.format, informat=attributes.informat, semantic_kind=col.type.semantic_kind}
+          label=attributes.label, format=attributes.format, informat=attributes.informat, semantic_kind=col.type.semantic_kind}
       end
       if recorded then
         step.output_schemas[#step.output_schemas+1]={name=output.name,columns=columns}

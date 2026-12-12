@@ -253,9 +253,98 @@ describe('PROC SORT and matched DATA steps',function()
     rejects('data x; y=missing(); run;','FUNC-ARITY')
   end)
 
+  it('uses the same logical order for either in-place spelling',function()
+    for _,target in ipairs{'spark','pyspark'} do
+      for _,out in ipairs{'',' out=fd.customers'} do
+        local sort='proc sort data=FD.Customers'..out..'; by descending Customer_ID; run;'
+        local result=compile(sort,options(target))
+        assert.equals(0,#result.sql.statements)
+        assert.equals(0,#result.sql.output_manifest.tables)
+        assert.equals('SEM-SORT-LOGICAL',result.diagnostics[1].code)
+        local job=compile(sort..'data copy; set FD.Customers; position=_n_; run;',options(target))
+        assert.equals(1,#job.sql.statements)
+        assert.matches('`Customer_ID` DESC',job.sql.statements[1].sql,1,true)
+      end
+    end
+  end)
+
+  it('sorts a prior output repeatedly without creating a second copy',function()
+    local opts=options()
+    opts.observation_order.stage={key='Deposit_ID',stable=true,unique=true,source='metadata'}
+    local result=compile([[
+      data stage; set FD.Applications; run;
+      proc sort data=stage out=WORK.stage; by descending Principal; run;
+      proc sort data=stage; by Client_ID; run;
+      data result; set stage; position=_n_; run;
+    ]],opts)
+    assert.equals(2,#result.sql.statements)
+    assert.equals(2,#result.sql.output_manifest.tables)
+    local sql=result.sql.statements[2].sql
+    assert.matches('ORDER BY `Client_ID`, `Principal` DESC, `Deposit_ID`',sql,1,true)
+  end)
+
+  it('retains a renamed input sequence through SET copies and private sort columns',function()
+    for _,target in ipairs{'spark','pyspark'} do
+      local opts=options(target)
+      opts.observation_order['fd.applications']={key='Deposit_ID',stable=true,unique=true,source='metadata'}
+      local result=compile([[
+        data stage(rename=(Deposit_ID=ordinal)); set FD.Applications; run;
+        proc sort data=stage; by descending Client_ID; run;
+        data copied; set stage; if Principal>0; run;
+        data heads; set copied(keep=Client_ID Principal);
+          by descending Client_ID; if first.Client_ID;
+        run;
+      ]],opts)
+      assert.equals(3,#result.sql.statements)
+      assert.matches('ORDER BY `Client_ID` DESC, `ordinal`',result.sql.statements[3].sql,1,true)
+      assert.same({'Client_ID','Principal'},names(result.sql.output_manifest.tables[3].columns))
+    end
+  end)
+
+  it('discards sequence evidence when the key changes, disappears or rows multiply',function()
+    local opts=options()
+    opts.observation_order['fd.applications']={key='Deposit_ID',stable=true,unique=true,source='metadata'}
+    for _,change in ipairs{'Deposit_ID=0;', 'drop Deposit_ID;', 'output; output;'} do
+      rejects('data stage; set FD.Applications; '..change..[[
+        run; proc sort data=stage out=stage; by Client_ID; run;
+        data numbered; set stage; position=_n_; run;
+      ]],'SEM-ORDER-REQUIRED',opts)
+    end
+  end)
+
+  it('requires a tie breaker for order-sensitive reads of nonunique keys',function()
+    rejects([[
+      proc sort data=FD.Applications; by Client_ID; run;
+      data result; set FD.Applications; position=_n_; run;
+    ]],'SEM-ORDER-REQUIRED')
+  end)
+
+  it('routes in-place deduplication to replacement-capable profiles only',function()
+    local source='proc sort data=FD.Customers nodupkey dupout=FD.Dups;by Customer_Name;run;'
+    rejects(source,'SEM-SORT-REPLACE')
+    local opts=options('pyspark')
+    opts.observation_order['fd.customers']={key='Customer_ID',unique=true,stable=true,source='metadata'}
+    opts.spark_profile='minio-hive'
+    rejects(source,'SEM-SORT-REPLACE',opts)
+    opts.spark_profile='minio-delta'
+    local result=compile(source,opts)
+    assert.equals('FD.Dups',result.sql.statements[1].write_target)
+    assert.equals('FD.Customers',result.sql.statements[2].write_target)
+    local job=result.sql.python
+    assert.is_true(job:find('sas.write(duplicate_rows',1,true)<job:find('sas.write(kept_rows',1,true))
+    opts.spark_profile=nil
+    opts.spark_table_provider='iceberg'
+    opts.spark_output_policy='replace'
+    local sql=compile(source,opts).sql.statements
+    assert.matches('CREATE OR REPLACE TABLE `FD`.`Dups` USING ICEBERG',sql[1].sql,1,true)
+    assert.matches('CREATE OR REPLACE TABLE `FD`.`Customers` USING ICEBERG',sql[2].sql,1,true)
+  end)
+
   it('rejects unsafe PROC SORT forms and unresolved sort keys',function()
-    rejects('proc sort data=FD.Customers; by Customer_ID; run;','SEM-SORT-OPTION')
-    rejects('proc sort data=FD.Customers out=FD.Customers; by Customer_ID; run;','SEM-OVERWRITE')
+    rejects('proc sort data=FD.Customers(drop=Customer_Name); by Customer_ID; run;','SEM-SORT-PROJECTION')
+    rejects('proc sort data=FD.Customers out=FD.Customers(keep=Customer_ID); by Customer_ID; run;','SEM-SORT-PROJECTION')
+    rejects('proc sort data=FD.Customers; by Customer_ID; run;','SEM-SORT-OPTION',options('postgres'))
+    rejects('proc sort data=FD.Customers out=FD.Customers; by Customer_ID; run;','SEM-OVERWRITE',options('postgres'))
     rejects('proc sort data=FD.Customers out=FD.Sorted nodupkey; by Customer_ID; run;','SEM-ORDER-REQUIRED')
     rejects('proc sort data=FD.Customers out=FD.Sorted; by Missing_Key; run;','SEM-SORT-BY')
   end)

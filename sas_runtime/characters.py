@@ -889,3 +889,17 @@ def cat_typed(kind, option, *pairs):
     if kind == "catq":
         return catq.__wrapped__(option, *values)
     return {"cat": cat, "cats": cats, "catt": catt}[kind].__wrapped__(*values)
+
+
+@scalar("string")
+def scanq(value, count, delimiters=_DELIMITERS, modifiers=""):
+    return _scan(value, count, delimiters, _flags(modifiers) + "q")
+
+
+@scalar("string")
+def nliteral(value):
+    name = _text(value).rstrip(" ")
+    if re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]{0,31}", name):
+        return name
+    quote = '"' if "'" in name and not any(c in name for c in '"&%') else "'"
+    return quote + name.replace(quote, quote * 2) + quote + "n"

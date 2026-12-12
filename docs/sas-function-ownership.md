@@ -6,17 +6,24 @@ The [row-by-row audit](sas-function-ownership.csv) preserves the seven original 
 
 | Named operations | Before | Current |
 |---|---:|---:|
-| Native compiler path for at least one form, plus Python implementation | 49 | 86 |
-| Compiler relies on Python UDFs | 143 | 116 |
+| Native compiler path for at least one form, plus Python implementation | 49 | 117 |
+| Compiler relies on Python UDFs | 143 | 130 |
 | Compiler only | 4 | 0 |
 | Runtime only | 2 | 1 |
-| Neither | 50 | 45 |
+| Neither | 50 | 0 |
 
-Of 248 named operations, the compiler recognizes 202 and the runtime implements
-203 including two internal CALL routines. The remaining Python-only name is
+Of 248 named operations, the compiler recognizes 247 and the runtime implements
+248 including two internal CALL routines. The remaining Python-only name is
 `sha256_hex`. The compiler equivalent is `put(sha256(s),$hex64.)`.
 The counts reflect implementation availability. They do not measure full
 SAS equivalence, throughput or the original weighted scores.
+
+The last 45 reviewed names now have compiler and runtime paths. Of those,
+31 can use a native expression for at least one form and 14 require Python.
+The [integration test](../tests/integration/spark_extended_functions.py)
+exercises all 45 through generated PySpark and direct Python calls. See the
+[function notes](../README.md#extended-sas-functions) for supported forms
+and differences from SAS.
 
 The compiler can now use Spark expressions for all 19 previously delegated
 functions identified below. IFN, Z formatting and five row-wise statistics

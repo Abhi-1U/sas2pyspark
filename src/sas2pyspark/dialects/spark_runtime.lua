@@ -8,6 +8,27 @@ local function add(names, min, shape, result, kernel, metadata)
   end
 end
 
+local volatile={UUIDGEN=true}
+for name in ('RAND NORMAL RANUNI UNIFORM RANBIN RANEXP RANNOR RANPOI'):gmatch('%S+') do
+  volatile[name]=true
+end
+add('RAND',1,'cn*')
+add('NORMAL RANUNI UNIFORM RANEXP RANNOR',1,'n')
+add('RANBIN',3,'nnn')
+add('RANPOI',2,'nn')
+add('SCANQ',2,'cncc',200)
+add('NLITERAL',1,'c',200)
+add('VVALUE',1,'a',200)
+add('INPUTC PUTC',2,'ccn',200)
+add('INPUTN',2,'ccnn')
+add('PUTN',2,'ncnn',200)
+add('UUIDGEN',0,'nn',36)
+add('ARCOS ARSIN ATAN COS COSH SIN SINH TAN TANH',1,'n')
+add('ATAN2',2,'nn')
+add('COMPOUND MORT SAVING',4,'nnnn')
+add('NPV',4,'nnn*')
+add('IRR',3,'nn*')
+
 add('MOD MODZ DIVIDE TRUNC BETA LBETA',2,'nn')
 add('FUZZ FACT GAMMA LGAMMA DIGAMMA TRIGAMMA ERF ERFC AIRY DAIRY INTZ CEIL CEILZ FLOOR FLOORZ',1,'n')
 add('COMPFUZZ',2,'nnnn')
@@ -140,7 +161,7 @@ function M.resolve(node,name,arguments,resolve,reject)
   end
   return {kind='call',function_id=name,args=args,type=typ,span=node.span,
     resolved_signature=spec.metadata and {length=args[1].type.length} or nil,
-    semantics=not name:match('^TZON') and {replay_safe=true} or nil}
+    semantics=not volatile[name] and not name:match('^TZON') and {replay_safe=true} or nil}
 end
 
 function M.bind(functions,used,patterns)
