@@ -878,3 +878,14 @@ def spedis(query, keyword):
     source = _bytes(keyword).rstrip(b" ")
     distance = _weighted_edit(target, source, spelling=True) / max(1, len(target))
     return math.floor(distance) if distance > 1 else distance
+
+
+@scalar("string")
+def cat_typed(kind, option, *pairs):
+    values = ["." if numeric and value is None else _cat_item(value)
+              for value, numeric in zip(pairs[::2], pairs[1::2])]
+    if kind == "catx":
+        return catx.__wrapped__(option, *values)
+    if kind == "catq":
+        return catq.__wrapped__(option, *values)
+    return {"cat": cat, "cats": cats, "catt": catt}[kind].__wrapped__(*values)

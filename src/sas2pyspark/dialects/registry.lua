@@ -169,6 +169,9 @@ function M.resolve(name,context)
       adapter.runtime_patterns={index={}}
       require('sas2pyspark.dialects.spark_runtime').bind(adapter.functions,adapter.runtime_functions,adapter.runtime_patterns)
     end
+    for name,render in pairs(require('sas2pyspark.dialects.spark_native')) do
+      if key=='pyspark' or name~='SUBSTR' then adapter.functions[name]=render end
+    end
     for name,render in pairs(require('sas2pyspark.dialects.spark_numeric').functions) do
       adapter.functions[name]=render
     end

@@ -1,6 +1,7 @@
 --- Compile the supported SAS character operations to Spark scalar expressions.
 local M={functions={}}
 local signatures={
+  COUNTW={min=1,max=3,kinds={'character','character','character'}},
   SCAN={min=2,max=4,kinds={'character','numeric','character','character'},length=200},
   SUBSTR={min=2,max=3,kinds={'character','numeric','numeric'},length='source'},
   COMPRESS={min=1,max=3,kinds={'character','character','character'},length='source'},
@@ -72,12 +73,12 @@ function M.resolve(node,name,arguments,resolve,reject)
   local extra={}
   if M.digests[name] then
     extra.byte_width=M.byte_width(args[1])
-  elseif name=='SCAN' or name=='COMPRESS' then
+  elseif name=='SCAN' or name=='COUNTW' or name=='COMPRESS' then
     local scan=name=='SCAN'
-    local chars=constant(args[scan and 3 or 2],reject,node) or (scan and ' !$%&()*+,-./;<^|' or ' ')
+    local chars=constant(args[scan and 3 or 2],reject,node) or (name~='COMPRESS' and ' !$%&()*+,-./;<^|' or ' ')
     local modifiers=(constant(args[scan and 4 or 3],reject,node) or ''):lower()
-    extra.pattern=char_class(chars,modifiers,{i=true,k=true,o=true,m=scan},reject,node)
-    extra.keep_empty=scan and modifiers:find('m',1,true)~=nil
+    extra.pattern=char_class(chars,modifiers,{i=true,k=true,o=true,m=name~='COMPRESS'},reject,node)
+    extra.keep_empty=name~='COMPRESS' and modifiers:find('m',1,true)~=nil
   elseif name=='PRXMATCH' then
     local pattern=constant(args[1],reject,node)
     local body,flags=pattern:match('^/(.*)/([imsx]*)$')
@@ -133,6 +134,14 @@ function M.functions.SCAN(args,node,ctx)
   local split='SPLIT('..src..', '..pattern..', -1)'
   if not spec.keep_empty then split="FILTER("..split..", x -> x <> '')" end
   return "COALESCE(SUBSTRING(TRY_ELEMENT_AT("..split..', NULLIF('..index..", 0)), 1, 200), '')"
+end
+
+function M.functions.COUNTW(args,node,ctx)
+  local spec=node.resolved_signature
+  local pattern=ctx.dialect.render_literal(spec.pattern,{kind='character'})
+  local parts='SPLIT('..str(args[1])..', '..pattern..', -1)'
+  if not spec.keep_empty then parts="FILTER("..parts..", x -> x <> '')" end
+  return 'SIZE('..parts..')'
 end
 
 function M.functions.PRXMATCH(args,node,ctx)

@@ -1,0 +1,260 @@
+function,category,commonality,commonality_1to5,coverage_0to5,implementation,notes,source_line,classification,spark_sql,pyspark_sql,python_api,direct_python,example,audit_note,live_compiler,live_python,current_class,current_spark_sql,current_pyspark_sql,current_python_api,current_direct_python,current_example
+STRIP,Character,Very common,5,5,Native,"TRIM returns 1 blank for empty, like SAS",2,Delegated,No,UDF: strip,strip,Native Column,STRIP(s),,Executed,Executed,Both,Native,Native,strip,Native Column,STRIP(s)
+TRIM,Character,Very common,5,5,Native,"TRIM returns 1 blank for empty, like SAS",3,Delegated,No,UDF: trim,trim,Native Column,TRIM(s),,Executed,Executed,Both,Native,Native,trim,Native Column,TRIM(s)
+UPCASE,Character,Very common,5,5,Native,"TRIM returns 1 blank for empty, like SAS",4,Delegated,No,UDF: upcase,upcase,Native Column,UPCASE(s),,Executed,Executed,Both,Native,Native,upcase,Native Column,UPCASE(s)
+CATX,Character,Very common,5,4,Python UDF,native wrapper + UDF kernel + typeof dispatch per column,5,Both,native,"UDF: catx,char_fit",catx,Wrapper + UDF,"CATX(',',s,s)",Standalone Spark SQL has a separate character renderer.,Executed,Executed,Both,Native,"Native for character-only, mixed uses UDF",catx,"Native for character-only, mixed uses UDF","CATX(',',s,s)"
+COMPRESS,Character,Very common,5,4,Python UDF,full modifier support; Python UDF = slow for the most common string functions,6,Both,native,Native or UDF,compress,Python UDF,"COMPRESS(s,'a')",Eligible literals use native expressions. Dynamic arguments use UDF.,Executed,Executed,Both,Native,Native or UDF,compress,Native or UDF,"COMPRESS(s,'a')"
+SCAN,Character,Very common,5,4,Python UDF,full modifier support; Python UDF = slow for the most common string functions,7,Both,native,Native or UDF,scan,Python UDF,"SCAN(s,1,',')",Eligible literals use native expressions. Dynamic arguments use UDF.,Executed,Executed,Both,Native,Native or UDF,scan,Native or UDF,"SCAN(s,1,',')"
+SUBSTR,Character,Very common,5,4,Python UDF,full modifier support; Python UDF = slow for the most common string functions,8,Both,native,"UDF: substr,char_pad",substr,Python UDF,"SUBSTR(s,2)",Standalone Spark SQL renderer differs from PySpark UDF route.,Executed,Executed,Both,Native,Native,substr,Native Column,"SUBSTR(s,2)"
+COMPBL,Character,Common,4,5,Native,byte-based positions (UTF-8),9,Delegated,No,UDF: compbl,compbl,Native Column,COMPBL(s),,Executed,Executed,Both,Native,Native,compbl,Native Column,COMPBL(s)
+INDEX,Character,Common,4,5,Native,byte-based positions (UTF-8),10,Both,native,native,index,Native Column,"INDEX(s,'a')",,Executed,Executed,Both,Native,Native,index,Native Column,"INDEX(s,'a')"
+LENGTH,Character,Common,4,5,Native,byte-based positions (UTF-8),11,Delegated,No,UDF: length,length,Native Column,LENGTH(s),Character input shown. Numeric length folds to 12.,Executed,Executed,Both,Native,Native,length,Native Column,LENGTH(s)
+LENGTHN,Character,Common,4,5,Native,byte-based positions (UTF-8),12,Delegated,No,UDF: lengthn,lengthn,Native Column,LENGTHN(s),Character input shown. Numeric length folds to 12.,Executed,Executed,Both,Native,Native,lengthn,Native Column,LENGTHN(s)
+LOWCASE,Character,Common,4,5,Native,byte-based positions (UTF-8),13,Delegated,No,UDF: lowcase,lowcase,Native Column,LOWCASE(s),,Executed,Executed,Both,Native,Native,lowcase,Native Column,LOWCASE(s)
+CATS,Character,Common,4,4,Python UDF,,14,Delegated,No,"UDF: cats,char_fit",cats,Wrapper + UDF,CATS(s),,Executed,Executed,Both,No,"Native for character-only, mixed uses UDF",cats,"Native for character-only, mixed uses UDF",CATS(s)
+COUNTW,Character,Common,4,4,Python UDF,,15,Delegated,No,UDF: countw,countw,Python UDF,COUNTW(s),,Executed,Executed,Both,Native,Native or UDF,countw,Native or UDF,COUNTW(s)
+FIND,Character,Common,4,4,Python UDF,,16,Delegated,No,UDF: find,find,Python UDF,"FIND(s,s)",,Executed,Executed,Both,No,Native or UDF,find,Native or UDF,"FIND(s,s)"
+TRANWRD,Character,Common,4,4,Python UDF,,17,Delegated,No,UDF: tranwrd,tranwrd,Python UDF,"TRANWRD(s,s,s)",,Executed,Executed,Both,Native,Native,tranwrd,Native Column,"TRANWRD(s,s,s)"
+PRXCHANGE,Character,Common,4,3,Python UDF,"Python re subset: \p, (?P, \K, \R, case escapes unsupported -> row-level NULL, not an error",18,Delegated,No,UDF: prxchange,prxchange,Python UDF,"PRXCHANGE('s/a/b/',1,s)",,Executed,Executed,Both,No,Native or UDF,prxchange,Native or UDF,"PRXCHANGE('s/a/b/',1,s)"
+PRXMATCH,Character,Common,4,3,Python UDF,"Python re subset: \p, (?P, \K, \R, case escapes unsupported -> row-level NULL, not an error",19,Both,native,Native or UDF,prxmatch,Python UDF,"PRXMATCH('/a/',s)",Eligible literals use native expressions. Dynamic arguments use UDF.,Executed,Executed,Both,Native,Native or UDF,prxmatch,Native or UDF,"PRXMATCH('/a/',s)"
+PRXPARSE,Character,Common,4,3,Native,literal validated at build time (raises); handle IDs compile-level,20,Delegated,No,UDF: prxparse_compiled,prxparse,Literal validator,PRXPARSE('/a/'),Literal required. Direct Python validates and returns pattern. Generated jobs assign numeric handles.,Executed,Validator called,Delegated,No,UDF: prxparse_compiled,prxparse,Literal validator,PRXPARSE('/a/')
+TRIMN,Character,Regular,3,5,Native,,21,Delegated,No,UDF: trimn,trimn,Native Column,TRIMN(s),,Executed,Executed,Both,Native,Native,trimn,Native Column,TRIMN(s)
+ANYALPHA,Character,Regular,3,4,Python UDF,,22,Delegated,No,UDF: anyalpha,anyalpha,Python UDF,ANYALPHA(s),,Executed,Executed,Delegated,No,UDF: anyalpha,anyalpha,Python UDF,ANYALPHA(s)
+ANYDIGIT,Character,Regular,3,4,Python UDF,,23,Delegated,No,UDF: anydigit,anydigit,Python UDF,ANYDIGIT(s),,Executed,Executed,Delegated,No,UDF: anydigit,anydigit,Python UDF,ANYDIGIT(s)
+CAT,Character,Regular,3,4,Python UDF,,24,Delegated,No,"UDF: char_fit,char_pad,cat",cat,Wrapper + UDF,CAT(s),,Executed,Executed,Both,No,"Native for character-only, mixed uses UDF",cat,"Native for character-only, mixed uses UDF",CAT(s)
+CATT,Character,Regular,3,4,Python UDF,,25,Delegated,No,"UDF: catt,char_fit",catt,Wrapper + UDF,CATT(s),,Executed,Executed,Both,No,"Native for character-only, mixed uses UDF",catt,"Native for character-only, mixed uses UDF",CATT(s)
+COUNT,Character,Regular,3,4,Python UDF,,26,Delegated,No,UDF: count,count,Python UDF,"COUNT(s,s)",Character COUNT here. Single-argument PROC SQL COUNT is an aggregate.,Executed,Executed,Delegated,No,UDF: count,count,Python UDF,"COUNT(s,s)"
+INDEXC,Character,Regular,3,4,Python UDF,,27,Delegated,No,UDF: indexc,indexc,Python UDF,"INDEXC(s,s)",,Executed,Executed,Delegated,No,UDF: indexc,indexc,Python UDF,"INDEXC(s,s)"
+LEFT,Character,Regular,3,4,Python UDF,,28,Delegated,No,UDF: left,left,Python UDF,LEFT(s),,Executed,Executed,Delegated,No,UDF: left,left,Python UDF,LEFT(s)
+PROPCASE,Character,Regular,3,4,Python UDF,,29,Delegated,No,UDF: propcase,propcase,Python UDF,PROPCASE(s),,Executed,Executed,Delegated,No,UDF: propcase,propcase,Python UDF,PROPCASE(s)
+TRANSLATE,Character,Regular,3,4,Python UDF,,30,Delegated,No,UDF: translate,translate,Python UDF,"TRANSLATE(s,s,s)",,Executed,Executed,Delegated,No,UDF: translate,translate,Python UDF,"TRANSLATE(s,s,s)"
+LENGTHC,Character,Occasional,2,5,Native,,31,Delegated,No,UDF: lengthc,lengthc,Native Column,LENGTHC(s),Character input shown. Numeric length folds to 12.,Executed,Executed,Both,Native,Native,lengthc,Native Column,LENGTHC(s)
+ANYALNUM,Character,Occasional,2,4,Python UDF,,32,Delegated,No,UDF: anyalnum,anyalnum,Python UDF,ANYALNUM(s),,Executed,Executed,Delegated,No,UDF: anyalnum,anyalnum,Python UDF,ANYALNUM(s)
+ANYSPACE,Character,Occasional,2,4,Python UDF,,33,Delegated,No,UDF: anyspace,anyspace,Python UDF,ANYSPACE(s),,Executed,Executed,Delegated,No,UDF: anyspace,anyspace,Python UDF,ANYSPACE(s)
+CATQ,Character,Occasional,2,4,Python UDF,,34,Delegated,No,"UDF: char_fit,char_pad,catq",catq,Wrapper + UDF,"CATQ(s,s)",,Executed,Executed,Delegated,No,UDF: catq,catq,Wrapper + UDF,"CATQ(s,s)"
+CHAR,Character,Occasional,2,4,Python UDF,,35,Delegated,No,UDF: char,char,Python UDF,"CHAR(s,x)",,Executed,Executed,Delegated,No,UDF: char,char,Python UDF,"CHAR(s,x)"
+CHOOSEC,Character,Occasional,2,4,Python UDF,,36,Delegated,No,UDF: choosec,choosec,Python UDF,"CHOOSEC(x,s)",,Executed,Executed,Delegated,No,UDF: choosec,choosec,Python UDF,"CHOOSEC(x,s)"
+COMPARE,Character,Occasional,2,4,Python UDF,,37,Delegated,No,UDF: compare,compare,Python UDF,"COMPARE(s,s)",,Executed,Executed,Delegated,No,UDF: compare,compare,Python UDF,"COMPARE(s,s)"
+COMPGED,Character,Occasional,2,4,Python UDF,,38,Delegated,No,UDF: compged,compged,Python UDF,"COMPGED(s,s)",,Executed,Executed,Delegated,No,UDF: compged,compged,Python UDF,"COMPGED(s,s)"
+COMPLEV,Character,Occasional,2,4,Python UDF,,39,Delegated,No,UDF: complev,complev,Python UDF,"COMPLEV(s,s)",,Executed,Executed,Delegated,No,UDF: complev,complev,Python UDF,"COMPLEV(s,s)"
+COUNTC,Character,Occasional,2,4,Python UDF,,40,Delegated,No,UDF: countc,countc,Python UDF,"COUNTC(s,s)",,Executed,Executed,Delegated,No,UDF: countc,countc,Python UDF,"COUNTC(s,s)"
+DEQUOTE,Character,Occasional,2,4,Python UDF,,41,Delegated,No,UDF: dequote,dequote,Python UDF,DEQUOTE(s),,Executed,Executed,Delegated,No,UDF: dequote,dequote,Python UDF,DEQUOTE(s)
+FINDC,Character,Occasional,2,4,Python UDF,,42,Delegated,No,UDF: findc,findc,Python UDF,FINDC(s),,Executed,Executed,Delegated,No,UDF: findc,findc,Python UDF,FINDC(s)
+FINDW,Character,Occasional,2,4,Python UDF,,43,Delegated,No,UDF: findw,findw,Python UDF,"FINDW(s,s)",,Executed,Executed,Delegated,No,UDF: findw,findw,Python UDF,"FINDW(s,s)"
+FIRST,Character,Occasional,2,4,Python UDF,,44,Delegated,No,UDF: first,first,Python UDF,FIRST(s),,Executed,Executed,Delegated,No,UDF: first,first,Python UDF,FIRST(s)
+INDEXW,Character,Occasional,2,4,Python UDF,,45,Delegated,No,UDF: indexw,indexw,Python UDF,"INDEXW(s,s)",,Executed,Executed,Delegated,No,UDF: indexw,indexw,Python UDF,"INDEXW(s,s)"
+NOTALPHA,Character,Occasional,2,4,Python UDF,,46,Delegated,No,UDF: notalpha,notalpha,Python UDF,NOTALPHA(s),,Executed,Executed,Delegated,No,UDF: notalpha,notalpha,Python UDF,NOTALPHA(s)
+NOTDIGIT,Character,Occasional,2,4,Python UDF,,47,Delegated,No,UDF: notdigit,notdigit,Python UDF,NOTDIGIT(s),,Executed,Executed,Delegated,No,UDF: notdigit,notdigit,Python UDF,NOTDIGIT(s)
+QUOTE,Character,Occasional,2,4,Python UDF,,48,Delegated,No,"UDF: char_pad,quote,char_fit",quote,Python UDF,QUOTE(s),,Executed,Executed,Delegated,No,UDF: quote,quote,Python UDF,QUOTE(s)
+REPEAT,Character,Occasional,2,4,Python UDF,,49,Delegated,No,"UDF: char_pad,repeat",repeat,Python UDF,"REPEAT(s,x)",,Executed,Executed,Delegated,No,UDF: repeat,repeat,Python UDF,"REPEAT(s,x)"
+REVERSE,Character,Occasional,2,4,Python UDF,,50,Delegated,No,UDF: reverse,reverse,Python UDF,REVERSE(s),,Executed,Executed,Delegated,No,UDF: reverse,reverse,Python UDF,REVERSE(s)
+RIGHT,Character,Occasional,2,4,Python UDF,,51,Delegated,No,UDF: right,right,Python UDF,RIGHT(s),,Executed,Executed,Delegated,No,UDF: right,right,Python UDF,RIGHT(s)
+SUBSTRN,Character,Occasional,2,4,Python UDF,,52,Delegated,No,"UDF: char_pad,substrn",substrn,Python UDF,"SUBSTRN(s,x)",,Executed,Executed,Delegated,No,UDF: substrn,substrn,Python UDF,"SUBSTRN(s,x)"
+VERIFY,Character,Occasional,2,4,Python UDF,,53,Delegated,No,UDF: verify,verify,Python UDF,"VERIFY(s,s)",,Executed,Executed,Delegated,No,UDF: verify,verify,Python UDF,"VERIFY(s,s)"
+PRXPOSN,Character,Occasional,2,3,Python UDF,,54,Delegated,No,UDF: prxposn_handle,prxposn,Python UDF,"prxposn(pattern,1,s)",Requires preceding compatible match and same source in generated code.,Integration suite,Executed,Delegated,No,UDF: prxposn_handle,prxposn,Python UDF,"prxposn(pattern,1,s)"
+PRXSUBSTR,Character,Occasional,2,3,Python UDF,,55,Delegated,No,"UDF: prxsubstr_position,prxsubstr_length",,No,"call prxsubstr(pattern,s,p,l)",CALL routine with internal Python kernels only.,Integration suite,,Delegated,No,"UDF: prxsubstr_position,prxsubstr_length",,No,"call prxsubstr(pattern,s,p,l)"
+SCANQ,Character,Occasional,2,0,-,,56,Neither,No,No,,No,,,,,Neither,No,No,,No,
+SORTC,Character,Occasional,2,0,-,,57,Neither,No,No,,No,,,,,Neither,No,No,,No,
+LENGTHM,Character,Rare,1,5,Native,,58,Delegated,No,UDF: lengthm,lengthm,Native Column,LENGTHM(s),Character input shown. Numeric length folds to 12.,Executed,Executed,Both,Native,Native,lengthm,Native Column,LENGTHM(s)
+ANYCNTRL,Character,Rare,1,4,Python UDF,,59,Delegated,No,UDF: anycntrl,anycntrl,Python UDF,ANYCNTRL(s),,Executed,Executed,Delegated,No,UDF: anycntrl,anycntrl,Python UDF,ANYCNTRL(s)
+ANYFIRST,Character,Rare,1,4,Python UDF,,60,Delegated,No,UDF: anyfirst,anyfirst,Python UDF,ANYFIRST(s),,Executed,Executed,Delegated,No,UDF: anyfirst,anyfirst,Python UDF,ANYFIRST(s)
+ANYGRAPH,Character,Rare,1,4,Python UDF,,61,Delegated,No,UDF: anygraph,anygraph,Python UDF,ANYGRAPH(s),,Executed,Executed,Delegated,No,UDF: anygraph,anygraph,Python UDF,ANYGRAPH(s)
+ANYLOWER,Character,Rare,1,4,Python UDF,,62,Delegated,No,UDF: anylower,anylower,Python UDF,ANYLOWER(s),,Executed,Executed,Delegated,No,UDF: anylower,anylower,Python UDF,ANYLOWER(s)
+ANYNAME,Character,Rare,1,4,Python UDF,,63,Delegated,No,UDF: anyname,anyname,Python UDF,ANYNAME(s),,Executed,Executed,Delegated,No,UDF: anyname,anyname,Python UDF,ANYNAME(s)
+ANYPRINT,Character,Rare,1,4,Python UDF,,64,Delegated,No,UDF: anyprint,anyprint,Python UDF,ANYPRINT(s),,Executed,Executed,Delegated,No,UDF: anyprint,anyprint,Python UDF,ANYPRINT(s)
+ANYPUNCT,Character,Rare,1,4,Python UDF,,65,Delegated,No,UDF: anypunct,anypunct,Python UDF,ANYPUNCT(s),,Executed,Executed,Delegated,No,UDF: anypunct,anypunct,Python UDF,ANYPUNCT(s)
+ANYUPPER,Character,Rare,1,4,Python UDF,,66,Delegated,No,UDF: anyupper,anyupper,Python UDF,ANYUPPER(s),,Executed,Executed,Delegated,No,UDF: anyupper,anyupper,Python UDF,ANYUPPER(s)
+ANYXDIGIT,Character,Rare,1,4,Python UDF,,67,Delegated,No,UDF: anyxdigit,anyxdigit,Python UDF,ANYXDIGIT(s),,Executed,Executed,Delegated,No,UDF: anyxdigit,anyxdigit,Python UDF,ANYXDIGIT(s)
+BYTE,Character,Rare,1,4,Python UDF,,68,Delegated,No,UDF: byte,byte,Python UDF,BYTE(x),,Executed,Executed,Delegated,No,UDF: byte,byte,Python UDF,BYTE(x)
+COLLATE,Character,Rare,1,4,Python UDF,,69,Delegated,No,UDF: collate,collate,Python UDF,COLLATE(),,Executed,Executed,Delegated,No,UDF: collate,collate,Python UDF,COLLATE()
+HTMLDECODE,Character,Rare,1,4,Python UDF,,70,Delegated,No,UDF: htmldecode,htmldecode,Python UDF,HTMLDECODE(s),,Executed,Executed,Delegated,No,UDF: htmldecode,htmldecode,Python UDF,HTMLDECODE(s)
+HTMLENCODE,Character,Rare,1,4,Python UDF,,71,Delegated,No,UDF: htmlencode,htmlencode,Python UDF,HTMLENCODE(s),,Executed,Executed,Delegated,No,UDF: htmlencode,htmlencode,Python UDF,HTMLENCODE(s)
+KBYTE,Character,Rare,1,4,Python UDF,,72,Delegated,No,UDF: kbyte,kbyte,Python UDF,KBYTE(x),,Executed,Executed,Delegated,No,UDF: kbyte,kbyte,Python UDF,KBYTE(x)
+KCOMPRESS,Character,Rare,1,4,Python UDF,,73,Delegated,No,UDF: kcompress,kcompress,Python UDF,KCOMPRESS(s),,Executed,Executed,Delegated,No,UDF: kcompress,kcompress,Python UDF,KCOMPRESS(s)
+KCVT,Character,Rare,1,4,Python UDF,,74,Delegated,No,UDF: kcvt,kcvt,Python UDF,"KCVT(s,'utf-8','latin1')",,Matched on retry,Matched on retry,Delegated,No,UDF: kcvt,kcvt,Python UDF,"KCVT(s,'utf-8','latin1')"
+KINDEX,Character,Rare,1,4,Python UDF,,75,Delegated,No,UDF: kindex,kindex,Python UDF,"KINDEX(s,s)",,Executed,Executed,Delegated,No,UDF: kindex,kindex,Python UDF,"KINDEX(s,s)"
+KINDEXC,Character,Rare,1,4,Python UDF,,76,Delegated,No,UDF: kindexc,kindexc,Python UDF,"KINDEXC(s,s)",,Executed,Executed,Delegated,No,UDF: kindexc,kindexc,Python UDF,"KINDEXC(s,s)"
+KLENGTH,Character,Rare,1,4,Python UDF,,77,Delegated,No,UDF: klength,klength,Python UDF,KLENGTH(s),,Executed,Executed,Delegated,No,UDF: klength,klength,Python UDF,KLENGTH(s)
+KLENGTHB,Character,Rare,1,4,Python UDF,,78,Delegated,No,UDF: klengthb,klengthb,Python UDF,KLENGTHB(s),,Executed,Executed,Delegated,No,UDF: klengthb,klengthb,Python UDF,KLENGTHB(s)
+KRANK,Character,Rare,1,4,Python UDF,,79,Delegated,No,UDF: krank,krank,Python UDF,KRANK(s),,Executed,Executed,Delegated,No,UDF: krank,krank,Python UDF,KRANK(s)
+KSCAN,Character,Rare,1,4,Python UDF,,80,Delegated,No,UDF: kscan,kscan,Python UDF,"KSCAN(s,x)",,Executed,Executed,Delegated,No,UDF: kscan,kscan,Python UDF,"KSCAN(s,x)"
+KSUBSTR,Character,Rare,1,4,Python UDF,,81,Delegated,No,"UDF: ksubstr,char_pad",ksubstr,Python UDF,"KSUBSTR(s,x)",,Executed,Executed,Delegated,No,UDF: ksubstr,ksubstr,Python UDF,"KSUBSTR(s,x)"
+KSUBSTRB,Character,Rare,1,4,Python UDF,,82,Delegated,No,UDF: ksubstrb,ksubstrb,Python UDF,"KSUBSTRB(s,x)",,Executed,Executed,Delegated,No,UDF: ksubstrb,ksubstrb,Python UDF,"KSUBSTRB(s,x)"
+KVERIFY,Character,Rare,1,4,Python UDF,,83,Delegated,No,UDF: kverify,kverify,Python UDF,"KVERIFY(s,s)",,Executed,Executed,Delegated,No,UDF: kverify,kverify,Python UDF,"KVERIFY(s,s)"
+NOTALNUM,Character,Rare,1,4,Python UDF,,84,Delegated,No,UDF: notalnum,notalnum,Python UDF,NOTALNUM(s),,Executed,Executed,Delegated,No,UDF: notalnum,notalnum,Python UDF,NOTALNUM(s)
+NOTCNTRL,Character,Rare,1,4,Python UDF,,85,Delegated,No,UDF: notcntrl,notcntrl,Python UDF,NOTCNTRL(s),,Executed,Executed,Delegated,No,UDF: notcntrl,notcntrl,Python UDF,NOTCNTRL(s)
+NOTFIRST,Character,Rare,1,4,Python UDF,,86,Delegated,No,UDF: notfirst,notfirst,Python UDF,NOTFIRST(s),,Executed,Executed,Delegated,No,UDF: notfirst,notfirst,Python UDF,NOTFIRST(s)
+NOTGRAPH,Character,Rare,1,4,Python UDF,,87,Delegated,No,UDF: notgraph,notgraph,Python UDF,NOTGRAPH(s),,Executed,Executed,Delegated,No,UDF: notgraph,notgraph,Python UDF,NOTGRAPH(s)
+NOTLOWER,Character,Rare,1,4,Python UDF,,88,Delegated,No,UDF: notlower,notlower,Python UDF,NOTLOWER(s),,Executed,Executed,Delegated,No,UDF: notlower,notlower,Python UDF,NOTLOWER(s)
+NOTNAME,Character,Rare,1,4,Python UDF,,89,Delegated,No,UDF: notname,notname,Python UDF,NOTNAME(s),,Executed,Executed,Delegated,No,UDF: notname,notname,Python UDF,NOTNAME(s)
+NOTPRINT,Character,Rare,1,4,Python UDF,,90,Delegated,No,UDF: notprint,notprint,Python UDF,NOTPRINT(s),,Executed,Executed,Delegated,No,UDF: notprint,notprint,Python UDF,NOTPRINT(s)
+NOTPUNCT,Character,Rare,1,4,Python UDF,,91,Delegated,No,UDF: notpunct,notpunct,Python UDF,NOTPUNCT(s),,Executed,Executed,Delegated,No,UDF: notpunct,notpunct,Python UDF,NOTPUNCT(s)
+NOTSPACE,Character,Rare,1,4,Python UDF,,92,Delegated,No,UDF: notspace,notspace,Python UDF,NOTSPACE(s),,Executed,Executed,Delegated,No,UDF: notspace,notspace,Python UDF,NOTSPACE(s)
+NOTUPPER,Character,Rare,1,4,Python UDF,,93,Delegated,No,UDF: notupper,notupper,Python UDF,NOTUPPER(s),,Executed,Executed,Delegated,No,UDF: notupper,notupper,Python UDF,NOTUPPER(s)
+NOTXDIGIT,Character,Rare,1,4,Python UDF,,94,Delegated,No,UDF: notxdigit,notxdigit,Python UDF,NOTXDIGIT(s),,Executed,Executed,Delegated,No,UDF: notxdigit,notxdigit,Python UDF,NOTXDIGIT(s)
+RANK,Character,Rare,1,4,Python UDF,,95,Delegated,No,UDF: rank,rank,Python UDF,RANK(s),,Executed,Executed,Delegated,No,UDF: rank,rank,Python UDF,RANK(s)
+SOUNDEX,Character,Rare,1,4,Python UDF,,96,Delegated,No,UDF: soundex,soundex,Python UDF,SOUNDEX(s),,Executed,Executed,Delegated,No,UDF: soundex,soundex,Python UDF,SOUNDEX(s)
+SPEDIS,Character,Rare,1,4,Python UDF,,97,Delegated,No,UDF: spedis,spedis,Python UDF,"SPEDIS(s,s)",,Executed,Executed,Delegated,No,UDF: spedis,spedis,Python UDF,"SPEDIS(s,s)"
+SUBPAD,Character,Rare,1,4,Python UDF,,98,Delegated,No,"UDF: subpad,char_pad",subpad,Python UDF,"SUBPAD(s,x)",,Executed,Executed,Delegated,No,UDF: subpad,subpad,Python UDF,"SUBPAD(s,x)"
+TRANSTRN,Character,Rare,1,4,Python UDF,,99,Delegated,No,UDF: transtrn,transtrn,Python UDF,"TRANSTRN(s,s,s)",,Executed,Executed,Both,Native,Native,transtrn,Native Column,"TRANSTRN(s,s,s)"
+URLDECODE,Character,Rare,1,4,Python UDF,,100,Delegated,No,UDF: urldecode,urldecode,Python UDF,URLDECODE(s),,Executed,Executed,Delegated,No,UDF: urldecode,urldecode,Python UDF,URLDECODE(s)
+URLENCODE,Character,Rare,1,4,Python UDF,,101,Delegated,No,UDF: urlencode,urlencode,Python UDF,URLENCODE(s),,Executed,Executed,Delegated,No,UDF: urlencode,urlencode,Python UDF,URLENCODE(s)
+PRXNEXT,Character,Rare,1,3,Python UDF,,102,Delegated,No,"UDF: prxnext_start,prxnext_position,prxnext_length",,No,"call prxnext(pattern,st,-1,s,pp,ll)",CALL routine with internal Python kernels only.,Integration suite,,Delegated,No,"UDF: prxnext_start,prxnext_position,prxnext_length",,No,"call prxnext(pattern,st,-1,s,pp,ll)"
+PRXPAREN,Character,Rare,1,3,Python UDF,,103,Delegated,No,UDF: prxparen_handle,prxparen,Python UDF,prxparen(pattern),Requires preceding compatible match in generated code.,Integration suite,Executed,Delegated,No,UDF: prxparen_handle,prxparen,Python UDF,prxparen(pattern)
+NLITERAL,Character,Rare,1,0,-,,104,Neither,No,No,,No,,,,,Neither,No,No,,No,
+VLABEL,Character,Rare,1,0,-,,105,Neither,No,No,,No,,,,,Neither,No,No,,No,
+VNAME,Character,Rare,1,0,-,,106,Neither,No,No,,No,,,,,Neither,No,No,,No,
+VVALUE,Character,Rare,1,0,-,,107,Neither,No,No,,No,,,,,Neither,No,No,,No,
+PUT,Conversion & formats,Very common,5,1,Native,"only $HEXw./HEXw.; no Z5., 8.2, COMMA, DATE9., YYMMDD10., $CHAR, user PROC FORMAT",108,Both,native,native,put,Native Column,"PUT(x,8.2)","Compiler supports selected numeric, date, character, hex and VALUE formats. Python only HEX and $HEX. Z5. rejected by both.",Executed,Executed,Both,Native,Native,put,Native Column,"PUT(x,8.2)"
+INPUT,Conversion & formats,Very common,5,0,-,no numeric or date informats at all,109,Compiler only,native,native,,No,"input('12345',8.2)","Selected numeric (including BEST), date, character and INVALUE informats. Constant name required.",Executed,,Both,Native,Native,input,Native Column,"input('12345',8.2)"
+INPUTC,Conversion & formats,Occasional,2,0,-,,110,Neither,No,No,,No,,,,,Neither,No,No,,No,
+INPUTN,Conversion & formats,Occasional,2,0,-,,111,Neither,No,No,,No,,,,,Neither,No,No,,No,
+PUTC,Conversion & formats,Occasional,2,0,-,,112,Neither,No,No,,No,,,,,Neither,No,No,,No,
+PUTN,Conversion & formats,Occasional,2,0,-,,113,Neither,No,No,,No,,,,,Neither,No,No,,No,
+RETAIN / sum statement (with_running_state),DATA-step constructs,Very common,5,4,Native,rounding variant uses collect_list+aggregate = O(n^2) per group,114,Workflow,See report,Plan dependent,with_running_state,DataFrame / Column helper,,Selected plans only. See workflow section.,,,Workflow,See report,Plan dependent,with_running_state,DataFrame / Column helper,
+"fixed-width char / blank-insensitive compare (text_eq, pad_group)",DATA-step constructs,Very common,5,4,Native,,115,Workflow,See report,Plan dependent,"text_eq, pad_group",DataFrame / Column helper,,Selected plans only. See workflow section.,,,Workflow,See report,Plan dependent,"text_eq, pad_group",DataFrame / Column helper,
+MERGE unique-key check (assert_unique),DATA-step constructs,Common,4,5,Native,,116,Workflow,See report,Plan dependent,assert_unique,DataFrame / Column helper,,Selected plans only. See workflow section.,,,Workflow,See report,Plan dependent,assert_unique,DataFrame / Column helper,
+DO loop (do_rows),DATA-step constructs,Common,4,4,Native,aggregate+concat per iteration; fine for small N,117,Workflow,See report,Plan dependent,do_rows,DataFrame / Column helper,,Selected plans only. See workflow section.,,,Workflow,See report,Plan dependent,do_rows,DataFrame / Column helper,
+DAY,Date & time,Very common,5,5,Native,,118,Both,native,native,day,Native Column,DAY(x),,Executed,Executed,Both,Native,Native,day,Native Column,DAY(x)
+MDY,Date & time,Very common,5,5,Native,,119,Both,native,native,mdy,Native Column,"MDY(1,2,x)",,Executed,Executed,Both,Native,Native,mdy,Native Column,"MDY(1,2,x)"
+MONTH,Date & time,Very common,5,5,Native,,120,Both,native,native,month,Native Column,MONTH(x),,Executed,Executed,Both,Native,Native,month,Native Column,MONTH(x)
+YEAR,Date & time,Very common,5,5,Native,,121,Both,native,native,year,Native Column,YEAR(x),,Executed,Executed,Both,Native,Native,year,Native Column,YEAR(x)
+INTCK,Date & time,Very common,5,4,Native,"native for literal DAY/WEEK/MONTH/QTR/SEMIYEAR/YEAR(+DT, multiples, shifts); UDF if interval is a column",122,Both,native,Native or UDF,intck,Native Column,"INTCK('month',x,y)",Compiler accepts more literal intervals. Dynamic interval or method uses intck_dynamic.,Executed,Executed,Both,Native,Native or UDF,intck,Native or UDF,"INTCK('month',x,y)"
+INTNX,Date & time,Very common,5,4,Native,"native for literal DAY/WEEK/MONTH/QTR/SEMIYEAR/YEAR(+DT, multiples, shifts); UDF if interval is a column",123,Both,native,Native or UDF,intnx,Native Column,"INTNX('month',x,1)",Compiler accepts more literal intervals. Dynamic interval or alignment uses intnx_dynamic.,Executed,Executed,Both,Native,Native or UDF,intnx,Native or UDF,"INTNX('month',x,1)"
+DATE,Date & time,Common,4,5,Native,,124,Both,native,native,date,Native Column,DATE(),,Executed,Executed,Both,Native,Native,date,Native Column,DATE()
+DATEPART,Date & time,Common,4,5,Native,,125,Both,native,native,datepart,Native Column,DATEPART(x),,Executed,Executed,Both,Native,Native,datepart,Native Column,DATEPART(x)
+QTR,Date & time,Common,4,5,Native,,126,Delegated,No,UDF: qtr,qtr,Native Column,QTR(x),,Executed,Executed,Both,Native,Native,qtr,Native Column,QTR(x)
+TODAY,Date & time,Common,4,5,Native,,127,Both,native,native,today,Native Column,TODAY(),,Executed,Executed,Both,Native,Native,today,Native Column,TODAY()
+WEEKDAY,Date & time,Common,4,5,Native,,128,Both,native,native,weekday,Native Column,WEEKDAY(x),,Executed,Executed,Both,Native,Native,weekday,Native Column,WEEKDAY(x)
+DATETIME,Date & time,Common,4,0,-,trivial to add natively,129,Compiler only,native,native,,No,DATETIME(),,Executed,,Both,Native,Native,datetime,Native Column,DATETIME()
+HOUR,Date & time,Regular,3,5,Native,,130,Both,native,native,hour,Native Column,HOUR(x),,Executed,Executed,Both,Native,Native,hour,Native Column,HOUR(x)
+MINUTE,Date & time,Regular,3,5,Native,,131,Both,native,native,minute,Native Column,MINUTE(x),,Executed,Executed,Both,Native,Native,minute,Native Column,MINUTE(x)
+DATDIF,Date & time,Regular,3,4,Python UDF,,132,Delegated,No,UDF: datdif,datdif,Python UDF,"DATDIF(x,y,'ACT/ACT')",,Matched on retry,Matched on retry,Delegated,No,UDF: datdif,datdif,Python UDF,"DATDIF(x,y,'ACT/ACT')"
+WEEK,Date & time,Regular,3,4,Python UDF,,133,Delegated,No,UDF: week,week,Python UDF,WEEK(x),,Executed,Executed,Delegated,No,UDF: week,week,Python UDF,WEEK(x)
+YRDIF,Date & time,Regular,3,4,Python UDF,,134,Delegated,No,UDF: yrdif,yrdif,Python UDF,"YRDIF(x,x)",,Executed,Executed,Delegated,No,UDF: yrdif,yrdif,Python UDF,"YRDIF(x,x)"
+HMS,Date & time,Occasional,2,5,Native,,135,Both,native,native,hms,Native Column,"HMS(x,y,0)",,Executed,Executed,Both,Native,Native,hms,Native Column,"HMS(x,y,0)"
+SECOND,Date & time,Occasional,2,5,Native,,136,Both,native,native,second,Native Column,SECOND(x),,Executed,Executed,Both,Native,Native,second,Native Column,SECOND(x)
+TIMEPART,Date & time,Occasional,2,5,Native,,137,Both,native,native,timepart,Native Column,TIMEPART(x),,Executed,Executed,Both,Native,Native,timepart,Native Column,TIMEPART(x)
+YYQ,Date & time,Occasional,2,4,Python UDF,,138,Delegated,No,UDF: yyq,yyq,Python UDF,"YYQ(x,x)",,Executed,Executed,Delegated,No,UDF: yyq,yyq,Python UDF,"YYQ(x,x)"
+HOUR,Date & time,Occasional,2,0,-,"unsupported intervals raise ValueError (fail-fast, good)",139,Compiler only,Native literal,Native literal,,Unsupported,"intnx('hour',x,1)",Literal interval for INTNX and INTCK. Dynamic Python kernel lacks this unit.,INTNX and INTCK checked,INTNX rejected literal,Interval,Native literal,Native literal,"intnx, intck",Native literal or dynamic UDF,"intnx('hour',x,1)"
+INTNX/INTCK,Date & time,Occasional,2,0,-,"unsupported intervals raise ValueError (fail-fast, good)",140,Interval heading,See individual units,See individual units,,See individual units,,"CSV umbrella row, not a separate unit.",,,Interval heading,See individual units,See individual units,,See individual units,
+MINUTE,Date & time,Occasional,2,0,-,"unsupported intervals raise ValueError (fail-fast, good)",141,Compiler only,Native literal,Native literal,,Unsupported,"intnx('minute',x,1)",Literal interval for INTNX and INTCK. Dynamic Python kernel lacks this unit.,INTNX and INTCK checked,INTNX rejected literal,Interval,Native literal,Native literal,"intnx, intck",Native literal or dynamic UDF,"intnx('minute',x,1)"
+SECOND,Date & time,Occasional,2,0,-,"unsupported intervals raise ValueError (fail-fast, good)",142,Compiler only,Native literal,Native literal,,Unsupported,"intnx('second',x,1)",Literal interval for INTNX and INTCK. Dynamic Python kernel lacks this unit.,INTNX and INTCK checked,INTNX rejected literal,Interval,Native literal,Native literal,"intnx, intck",Native literal or dynamic UDF,"intnx('second',x,1)"
+SEMIMONTH,Date & time,Occasional,2,0,-,"unsupported intervals raise ValueError (fail-fast, good)",143,Compiler only,Native literal,Native literal,,Unsupported,"intnx('semimonth',x,1)",Literal interval for INTNX and INTCK. Dynamic Python kernel lacks this unit.,INTNX and INTCK checked,INTNX rejected literal,Interval,Native literal,Native literal,"intnx, intck",Native literal or dynamic UDF,"intnx('semimonth',x,1)"
+TENDAY,Date & time,Occasional,2,0,-,"unsupported intervals raise ValueError (fail-fast, good)",144,Compiler only,Native literal,Native literal,,Unsupported,"intnx('tenday',x,1)",Literal interval for INTNX and INTCK. Dynamic Python kernel lacks this unit.,INTNX and INTCK checked,INTNX rejected literal,Interval,Native literal,Native literal,"intnx, intck",Native literal or dynamic UDF,"intnx('tenday',x,1)"
+TIME,Date & time,Occasional,2,0,-,,145,Compiler only,native,native,,No,TIME(),,Executed,,Both,Native,Native,time,Native Column,TIME()
+WEEKDAY,Date & time,Occasional,2,0,-,"unsupported intervals raise ValueError (fail-fast, good)",146,Compiler only,Native literal,Native literal,,Unsupported,"intnx('weekday',x,1)",Literal interval for INTNX and INTCK. Dynamic Python kernel lacks this unit.,INTNX and INTCK checked,INTNX rejected literal,Interval,Native literal,Native literal,"intnx, intck",Native literal or dynamic UDF,"intnx('weekday',x,1)"
+DHMS,Date & time,Rare,1,5,Native,,147,Both,native,native,dhms,Native Column,"DHMS(x,y,0,0)",,Executed,Executed,Both,Native,Native,dhms,Native Column,"DHMS(x,y,0,0)"
+DATEJUL,Date & time,Rare,1,4,Python UDF,,148,Delegated,No,UDF: datejul,datejul,Python UDF,DATEJUL(x),,Executed,Executed,Delegated,No,UDF: datejul,datejul,Python UDF,DATEJUL(x)
+HOLIDAY,Date & time,Rare,1,4,Python UDF,,149,Delegated,No,UDF: holiday,holiday,Python UDF,"HOLIDAY('NEWYEAR',2024)",,Matched on retry,Matched on retry,Delegated,No,UDF: holiday,holiday,Python UDF,"HOLIDAY('NEWYEAR',2024)"
+INTCINDEX,Date & time,Rare,1,4,Python UDF,,150,Delegated,No,UDF: intcindex,intcindex,Python UDF,"INTCINDEX('month',x)",,Matched on retry,Matched on retry,Delegated,No,UDF: intcindex,intcindex,Python UDF,"INTCINDEX('month',x)"
+INTCYCLE,Date & time,Rare,1,4,Python UDF,,151,Delegated,No,UDF: intcycle,intcycle,Python UDF,INTCYCLE('month'),,Matched on retry,Matched on retry,Delegated,No,UDF: intcycle,intcycle,Python UDF,INTCYCLE('month')
+INTFIT,Date & time,Rare,1,4,Python UDF,,152,Delegated,No,UDF: intfit,intfit,Python UDF,"INTFIT(0,31,'D')",,Matched on retry,Matched on retry,Delegated,No,UDF: intfit,intfit,Python UDF,"INTFIT(0,31,'D')"
+INTFMT,Date & time,Rare,1,4,Python UDF,,153,Delegated,No,UDF: intfmt,intfmt,Python UDF,INTFMT('month'),,Matched on retry,Matched on retry,Delegated,No,UDF: intfmt,intfmt,Python UDF,INTFMT('month')
+INTGET,Date & time,Rare,1,4,Python UDF,,154,Delegated,No,UDF: intget,intget,Python UDF,"INTGET(0,31,60)",,Matched on retry,Matched on retry,Delegated,No,UDF: intget,intget,Python UDF,"INTGET(0,31,60)"
+INTINDEX,Date & time,Rare,1,4,Python UDF,,155,Delegated,No,UDF: intindex,intindex,Python UDF,"INTINDEX('month',x)",,Matched on retry,Matched on retry,Delegated,No,UDF: intindex,intindex,Python UDF,"INTINDEX('month',x)"
+INTSEAS,Date & time,Rare,1,4,Python UDF,,156,Delegated,No,UDF: intseas,intseas,Python UDF,INTSEAS('month'),,Matched on retry,Matched on retry,Delegated,No,UDF: intseas,intseas,Python UDF,INTSEAS('month')
+INTSHIFT,Date & time,Rare,1,4,Python UDF,,157,Delegated,No,UDF: intshift,intshift,Python UDF,INTSHIFT('month'),,Matched on retry,Matched on retry,Delegated,No,UDF: intshift,intshift,Python UDF,INTSHIFT('month')
+INTTEST,Date & time,Rare,1,4,Python UDF,,158,Delegated,No,UDF: inttest,inttest,Python UDF,INTTEST(s),,Executed,Executed,Delegated,No,UDF: inttest,inttest,Python UDF,INTTEST(s)
+JULDATE,Date & time,Rare,1,4,Python UDF,,159,Delegated,No,UDF: juldate,juldate,Python UDF,JULDATE(x),,Executed,Executed,Delegated,No,UDF: juldate,juldate,Python UDF,JULDATE(x)
+JULDATE7,Date & time,Rare,1,4,Python UDF,,160,Delegated,No,UDF: juldate7,juldate7,Python UDF,JULDATE7(x),,Executed,Executed,Delegated,No,UDF: juldate7,juldate7,Python UDF,JULDATE7(x)
+NWKDOM,Date & time,Rare,1,4,Python UDF,,161,Delegated,No,UDF: nwkdom,nwkdom,Python UDF,"NWKDOM(x,x,x,x)",,Executed,Executed,Delegated,No,UDF: nwkdom,nwkdom,Python UDF,"NWKDOM(x,x,x,x)"
+TZONEID,Date & time,Rare,1,4,Python UDF,,162,Delegated,No,UDF: tzoneid,tzoneid,Python UDF,TZONEID(),,Executed,Executed,Delegated,No,UDF: tzoneid,tzoneid,Python UDF,TZONEID()
+TZONENAME,Date & time,Rare,1,4,Python UDF,,163,Delegated,No,UDF: tzonename,tzonename,Python UDF,TZONENAME(),,Executed,Executed,Delegated,No,UDF: tzonename,tzonename,Python UDF,TZONENAME()
+TZONEOFF,Date & time,Rare,1,4,Python UDF,,164,Delegated,No,UDF: tzoneoff,tzoneoff,Python UDF,TZONEOFF(),,Executed,Executed,Delegated,No,UDF: tzoneoff,tzoneoff,Python UDF,TZONEOFF()
+TZONES2U,Date & time,Rare,1,4,Python UDF,,165,Delegated,No,UDF: tzones2u,tzones2u,Python UDF,TZONES2U(),,Executed,Executed,Delegated,No,UDF: tzones2u,tzones2u,Python UDF,TZONES2U()
+TZONEU2S,Date & time,Rare,1,4,Python UDF,,166,Delegated,No,UDF: tzoneu2s,tzoneu2s,Python UDF,TZONEU2S(),,Executed,Executed,Delegated,No,UDF: tzoneu2s,tzoneu2s,Python UDF,TZONEU2S()
+MD5,Hash & binary,Regular,3,5,Native,,167,Both,native,native,md5,Native Column,MD5(s),,Executed,Executed,Both,Native,Native,md5,Native Column,MD5(s)
+SHA256,Hash & binary,Regular,3,5,Native,,168,Both,native,native,sha256,Native Column,SHA256(s),,Executed,Executed,Both,Native,Native,sha256,Native Column,SHA256(s)
+SHA1,Hash & binary,Occasional,2,5,Native,,169,Both,native,native,sha1,Native Column,SHA1(s),,Executed,Executed,Both,Native,Native,sha1,Native Column,SHA1(s)
+SHA256HEX,Hash & binary,Occasional,2,5,Native,,170,Runtime only,No,No,sha256_hex,Native Column,,"Python helper is sha256_hex. Compiler equivalent is put(sha256(s),$hex64.).",,Executed,Runtime only,No,No,sha256_hex,Native Column,
+UUIDGEN,Hash & binary,Occasional,2,0,-,non-deterministic,171,Neither,No,No,,No,,,,,Neither,No,No,,No,
+SHA224,Hash & binary,Rare,1,5,Native,,172,Both,native,native,sha224,Native Column,SHA224(s),,Executed,Executed,Both,Native,Native,sha224,Native Column,SHA224(s)
+SHA384,Hash & binary,Rare,1,5,Native,,173,Both,native,native,sha384,Native Column,SHA384(s),,Executed,Executed,Both,Native,Native,sha384,Native Column,SHA384(s)
+SHA512,Hash & binary,Rare,1,5,Native,,174,Both,native,native,sha512,Native Column,SHA512(s),,Executed,Executed,Both,Native,Native,sha512,Native Column,SHA512(s)
+ABS,Numeric & aggregate,Very common,5,5,Native,ROUND uses fuzz; round_native() is NOT equivalent near x.xx4999.. ties,175,Both,native,native,abs,Native Column,ABS(x),,Executed,Executed,Both,Native,Native,abs,Native Column,ABS(x)
+COALESCE,Numeric & aggregate,Very common,5,5,Native,skips missing; OF-lists expanded by compiler,176,Both,native,native,coalesce,Native Column,"COALESCE(x,y)",,Executed,Executed,Both,Native,Native,coalesce,Native Column,"COALESCE(x,y)"
+MAX,Numeric & aggregate,Very common,5,5,Native,skips missing; OF-lists expanded by compiler,177,Both,native,native,max,Native Column,"MAX(x,y)",,Executed,Executed,Both,Native,Native,max,Native Column,"MAX(x,y)"
+MIN,Numeric & aggregate,Very common,5,5,Native,skips missing; OF-lists expanded by compiler,178,Both,native,native,min,Native Column,"MIN(x,y)",,Executed,Executed,Both,Native,Native,min,Native Column,"MIN(x,y)"
+MISSING,Numeric & aggregate,Very common,5,5,Native,ROUND uses fuzz; round_native() is NOT equivalent near x.xx4999.. ties,179,Both,native,native,missing,Native Column,MISSING(x),,Executed,Executed,Both,Native,Native,missing,Native Column,MISSING(x)
+ROUND,Numeric & aggregate,Very common,5,5,Native,ROUND uses fuzz; round_native() is NOT equivalent near x.xx4999.. ties,180,Both,native,native,round,Native Column,ROUND(x),Strict rounding adds fuzz. Idiomatic DataFrame generation can use Spark rounding.,Executed,Executed,Both,Native,Native,round,Native Column,ROUND(x)
+SUM,Numeric & aggregate,Very common,5,5,Native,skips missing; OF-lists expanded by compiler,181,Both,native,native,sum,Native Column,"SUM(x,y)",,Executed,Executed,Both,Native,Native,sum,Native Column,"SUM(x,y)"
+CEIL,Numeric & aggregate,Common,4,5,Native,,182,Delegated,No,UDF: ceil,ceil,Native Column,CEIL(x),,Executed,Executed,Both,Native,Native,ceil,Native Column,CEIL(x)
+COALESCEC,Numeric & aggregate,Common,4,5,Native,,183,Both,native,native,coalescec,Native Column,"COALESCEC(s,s)",,Executed,Executed,Both,Native,Native,coalescec,Native Column,"COALESCEC(s,s)"
+FLOOR,Numeric & aggregate,Common,4,5,Native,,184,Delegated,No,UDF: floor,floor,Native Column,FLOOR(x),,Executed,Executed,Both,Native,Native,floor,Native Column,FLOOR(x)
+IFN,Numeric & aggregate,Common,4,5,Native,,185,Runtime only,No,No,ifn,Native Column,,Direct runtime only. No integrated DATA-step function plan.,,Executed,Both,Native,Native,ifn,Native Column,"IFN(x,1,0)"
+INT,Numeric & aggregate,Common,4,5,Native,,186,Both,native,native,int,Native Column,INT(x),,Executed,Executed,Both,Native,Native,int,Native Column,INT(x)
+MEAN,Numeric & aggregate,Common,4,5,Native,,187,Both,native,native,mean,Native Column,"MEAN(x,y)",,Executed,Executed,Both,Native,Native,mean,Native Column,"MEAN(x,y)"
+IFC,Numeric & aggregate,Common,4,4,Native,,188,Delegated,No,UDF: ifc,ifc,Native Column,"IFC(x,s,s)",,Executed,Executed,Both,Native,Native,ifc,Native Column,"IFC(x,s,s)"
+MOD,Numeric & aggregate,Common,4,4,Python UDF,fuzzy MOD in a row UDF for a trivial operation; add native fast path,189,Delegated,No,UDF: mod,mod,Python UDF,"MOD(x,x)",,Executed,Executed,Delegated,No,UDF: mod,mod,Python UDF,"MOD(x,x)"
+LOG,Numeric & aggregate,Regular,3,5,Native,,190,Both,native,native,log,Native Column,LOG(x),,Executed,Executed,Both,Native,Native,log,Native Column,LOG(x)
+LOG10,Numeric & aggregate,Regular,3,5,Native,,191,Both,native,native,log10,Native Column,LOG10(x),,Executed,Executed,Both,Native,Native,log10,Native Column,LOG10(x)
+N,Numeric & aggregate,Regular,3,5,Native,,192,Both,native,native,n,Native Column,"N(x,y)",,Executed,Executed,Both,Native,Native,n,Native Column,"N(x,y)"
+NMISS,Numeric & aggregate,Regular,3,5,Native,,193,Both,native,native,nmiss,Native Column,"NMISS(x,y)",,Executed,Executed,Both,Native,Native,nmiss,Native Column,"NMISS(x,y)"
+SQRT,Numeric & aggregate,Regular,3,5,Native,,194,Both,native,native,sqrt,Native Column,SQRT(x),,Executed,Executed,Both,Native,Native,sqrt,Native Column,SQRT(x)
+CMISS,Numeric & aggregate,Regular,3,0,-,row-wise (across variables) versions absent,195,Compiler only,native,native,,No,"CMISS(s,x)",Mixed numeric and character arguments. Blanks and NULL count as missing.,Executed,,Both,Native,Native,cmiss,Native Column,"CMISS(s,x)"
+LARGEST,Numeric & aggregate,Regular,3,0,-,row-wise (across variables) versions absent,196,Neither,No,No,,No,,,,,Both,Native,Native,largest,Native Column,"LARGEST(1,x,y)"
+MEDIAN,Numeric & aggregate,Regular,3,0,-,row-wise (across variables) versions absent,197,Neither,No,No,,No,,PROC MEANS output supported. No row-wise implementation.,,,Both,Native,Native,median,Native Column,"MEDIAN(x,y)"
+RAND,Numeric & aggregate,Regular,3,0,-,SAS RNG streams cannot be reproduced; document as non-portable,198,Neither,No,No,,No,,,,,Neither,No,No,,No,
+SMALLEST,Numeric & aggregate,Regular,3,0,-,row-wise (across variables) versions absent,199,Neither,No,No,,No,,,,,Both,Native,Native,smallest,Native Column,"SMALLEST(1,x,y)"
+STD,Numeric & aggregate,Regular,3,0,-,row-wise (across variables) versions absent,200,Neither,No,No,,No,,Aggregate in PROC SQL and PROC MEANS. No row-wise implementation.,,,Both,Native,Native,std,Native Column,"STD(x,y)"
+EXP,Numeric & aggregate,Occasional,2,5,Native,,201,Both,native,native,exp,Native Column,EXP(x),,Executed,Executed,Both,Native,Native,exp,Native Column,EXP(x)
+RANGE,Numeric & aggregate,Occasional,2,5,Native,,202,Both,native,native,range,Native Column,"RANGE(x,y)",,Executed,Executed,Both,Native,Native,range,Native Column,"RANGE(x,y)"
+SIGN,Numeric & aggregate,Occasional,2,5,Native,,203,Both,native,native,sign,Native Column,SIGN(x),,Executed,Executed,Both,Native,Native,sign,Native Column,SIGN(x)
+CHOOSEN,Numeric & aggregate,Occasional,2,0,-,,204,Neither,No,No,,No,,,,,Neither,No,No,,No,
+NORMAL,Numeric & aggregate,Occasional,2,0,-,,205,Neither,No,No,,No,,,,,Neither,No,No,,No,
+ORDINAL,Numeric & aggregate,Occasional,2,0,-,,206,Neither,No,No,,No,,,,,Neither,No,No,,No,
+RANUNI,Numeric & aggregate,Occasional,2,0,-,,207,Neither,No,No,,No,,,,,Neither,No,No,,No,
+UNIFORM,Numeric & aggregate,Occasional,2,0,-,,208,Neither,No,No,,No,,,,,Neither,No,No,,No,
+VAR,Numeric & aggregate,Occasional,2,0,-,,209,Neither,No,No,,No,,Aggregate in PROC SQL and PROC MEANS. No row-wise implementation.,,,Both,Native,Native,var,Native Column,"VAR(x,y)"
+WHICHC,Numeric & aggregate,Occasional,2,0,-,,210,Neither,No,No,,No,,,,,Neither,No,No,,No,
+WHICHN,Numeric & aggregate,Occasional,2,0,-,,211,Neither,No,No,,No,,,,,Neither,No,No,,No,
+CEILZ,Numeric & aggregate,Rare,1,5,Native,,212,Delegated,No,UDF: ceilz,ceilz,Native Column,CEILZ(x),,Executed,Executed,Both,Native,Native,ceilz,Native Column,CEILZ(x)
+FLOORZ,Numeric & aggregate,Rare,1,5,Native,,213,Delegated,No,UDF: floorz,floorz,Native Column,FLOORZ(x),,Executed,Executed,Both,Native,Native,floorz,Native Column,FLOORZ(x)
+INTZ,Numeric & aggregate,Rare,1,5,Native,,214,Delegated,No,UDF: intz,intz,Native Column,INTZ(x),,Executed,Executed,Both,Native,Native,intz,Native Column,INTZ(x)
+LOG1PX,Numeric & aggregate,Rare,1,5,Native,,215,Both,native,native,log1px,Native Column,LOG1PX(x),,Executed,Executed,Both,Native,Native,log1px,Native Column,LOG1PX(x)
+LOG2,Numeric & aggregate,Rare,1,5,Native,,216,Both,native,native,log2,Native Column,LOG2(x),,Executed,Executed,Both,Native,Native,log2,Native Column,LOG2(x)
+ROUNDE,Numeric & aggregate,Rare,1,5,Native,,217,Delegated,No,UDF: rounde,rounde,Native Column,ROUNDE(x),,Executed,Executed,Both,Native,Native,rounde,Native Column,ROUNDE(x)
+ROUNDZ,Numeric & aggregate,Rare,1,5,Native,,218,Delegated,No,UDF: roundz,roundz,Native Column,ROUNDZ(x),,Executed,Executed,Both,Native,Native,roundz,Native Column,ROUNDZ(x)
+AIRY,Numeric & aggregate,Rare,1,4,Python UDF,special math; some need mpmath on executors,219,Delegated,No,UDF: airy,airy,Python UDF,AIRY(x),,Executed,Executed,Delegated,No,UDF: airy,airy,Python UDF,AIRY(x)
+BETA,Numeric & aggregate,Rare,1,4,Python UDF,special math; some need mpmath on executors,220,Delegated,No,UDF: beta,beta,Python UDF,"BETA(x,x)",,Executed,Executed,Delegated,No,UDF: beta,beta,Python UDF,"BETA(x,x)"
+COMPFUZZ,Numeric & aggregate,Rare,1,4,Python UDF,special math; some need mpmath on executors,221,Delegated,No,UDF: compfuzz,compfuzz,Python UDF,"COMPFUZZ(x,x)",,Executed,Executed,Delegated,No,UDF: compfuzz,compfuzz,Python UDF,"COMPFUZZ(x,x)"
+CONSTANT,Numeric & aggregate,Rare,1,4,Python UDF,special math; some need mpmath on executors,222,Delegated,No,UDF: constant,constant,Python UDF,CONSTANT('EXACTINT'),,Matched on retry,Matched on retry,Delegated,No,UDF: constant,constant,Python UDF,CONSTANT('EXACTINT')
+DAIRY,Numeric & aggregate,Rare,1,4,Python UDF,special math; some need mpmath on executors,223,Delegated,No,UDF: dairy,dairy,Python UDF,DAIRY(x),,Executed,Executed,Delegated,No,UDF: dairy,dairy,Python UDF,DAIRY(x)
+DIGAMMA,Numeric & aggregate,Rare,1,4,Python UDF,special math; some need mpmath on executors,224,Delegated,No,UDF: digamma,digamma,Python UDF,DIGAMMA(x),,Executed,Executed,Delegated,No,UDF: digamma,digamma,Python UDF,DIGAMMA(x)
+DIVIDE,Numeric & aggregate,Rare,1,4,Python UDF,special math; some need mpmath on executors,225,Delegated,No,UDF: divide,divide,Python UDF,"DIVIDE(x,x)",,Executed,Executed,Delegated,No,UDF: divide,divide,Python UDF,"DIVIDE(x,x)"
+ERF,Numeric & aggregate,Rare,1,4,Python UDF,special math; some need mpmath on executors,226,Delegated,No,UDF: erf,erf,Python UDF,ERF(x),,Executed,Executed,Delegated,No,UDF: erf,erf,Python UDF,ERF(x)
+ERFC,Numeric & aggregate,Rare,1,4,Python UDF,special math; some need mpmath on executors,227,Delegated,No,UDF: erfc,erfc,Python UDF,ERFC(x),,Executed,Executed,Delegated,No,UDF: erfc,erfc,Python UDF,ERFC(x)
+FACT,Numeric & aggregate,Rare,1,4,Python UDF,special math; some need mpmath on executors,228,Delegated,No,UDF: fact,fact,Python UDF,FACT(x),,Executed,Executed,Delegated,No,UDF: fact,fact,Python UDF,FACT(x)
+FUZZ,Numeric & aggregate,Rare,1,4,Python UDF,special math; some need mpmath on executors,229,Delegated,No,UDF: fuzz,fuzz,Python UDF,FUZZ(x),,Executed,Executed,Delegated,No,UDF: fuzz,fuzz,Python UDF,FUZZ(x)
+GAMMA,Numeric & aggregate,Rare,1,4,Python UDF,special math; some need mpmath on executors,230,Delegated,No,UDF: gamma,gamma,Python UDF,GAMMA(x),,Executed,Executed,Delegated,No,UDF: gamma,gamma,Python UDF,GAMMA(x)
+LBETA,Numeric & aggregate,Rare,1,4,Python UDF,special math; some need mpmath on executors,231,Delegated,No,UDF: lbeta,lbeta,Python UDF,"LBETA(x,x)",,Executed,Executed,Delegated,No,UDF: lbeta,lbeta,Python UDF,"LBETA(x,x)"
+LGAMMA,Numeric & aggregate,Rare,1,4,Python UDF,special math; some need mpmath on executors,232,Delegated,No,UDF: lgamma,lgamma,Python UDF,LGAMMA(x),,Executed,Executed,Delegated,No,UDF: lgamma,lgamma,Python UDF,LGAMMA(x)
+TRIGAMMA,Numeric & aggregate,Rare,1,4,Python UDF,special math; some need mpmath on executors,233,Delegated,No,UDF: trigamma,trigamma,Python UDF,TRIGAMMA(x),,Executed,Executed,Delegated,No,UDF: trigamma,trigamma,Python UDF,TRIGAMMA(x)
+TRUNC,Numeric & aggregate,Rare,1,4,Python UDF,special math; some need mpmath on executors,234,Delegated,No,UDF: trunc,trunc,Python UDF,"TRUNC(x,8)",,Matched on retry,Matched on retry,Delegated,No,UDF: trunc,trunc,Python UDF,"TRUNC(x,8)"
+ARCOS,Numeric & aggregate,Rare,1,0,-,,235,Neither,No,No,,No,,,,,Neither,No,No,,No,
+ARSIN,Numeric & aggregate,Rare,1,0,-,,236,Neither,No,No,,No,,,,,Neither,No,No,,No,
+ATAN,Numeric & aggregate,Rare,1,0,-,,237,Neither,No,No,,No,,,,,Neither,No,No,,No,
+ATAN2,Numeric & aggregate,Rare,1,0,-,,238,Neither,No,No,,No,,,,,Neither,No,No,,No,
+COMPOUND,Numeric & aggregate,Rare,1,0,-,,239,Neither,No,No,,No,,,,,Neither,No,No,,No,
+COS,Numeric & aggregate,Rare,1,0,-,,240,Neither,No,No,,No,,,,,Neither,No,No,,No,
+COSH,Numeric & aggregate,Rare,1,0,-,,241,Neither,No,No,,No,,,,,Neither,No,No,,No,
+CSS,Numeric & aggregate,Rare,1,0,-,,242,Neither,No,No,,No,,,,,Neither,No,No,,No,
+CV,Numeric & aggregate,Rare,1,0,-,,243,Neither,No,No,,No,,,,,Neither,No,No,,No,
+GEOMEAN,Numeric & aggregate,Rare,1,0,-,,244,Neither,No,No,,No,,,,,Neither,No,No,,No,
+HARMEAN,Numeric & aggregate,Rare,1,0,-,,245,Neither,No,No,,No,,,,,Neither,No,No,,No,
+IQR,Numeric & aggregate,Rare,1,0,-,,246,Neither,No,No,,No,,,,,Neither,No,No,,No,
+IRR,Numeric & aggregate,Rare,1,0,-,,247,Neither,No,No,,No,,,,,Neither,No,No,,No,
+MORT,Numeric & aggregate,Rare,1,0,-,,248,Neither,No,No,,No,,,,,Neither,No,No,,No,
+NPV,Numeric & aggregate,Rare,1,0,-,,249,Neither,No,No,,No,,,,,Neither,No,No,,No,
+PCTL,Numeric & aggregate,Rare,1,0,-,,250,Neither,No,No,,No,,,,,Neither,No,No,,No,
+RANBIN,Numeric & aggregate,Rare,1,0,-,,251,Neither,No,No,,No,,,,,Neither,No,No,,No,
+RANEXP,Numeric & aggregate,Rare,1,0,-,,252,Neither,No,No,,No,,,,,Neither,No,No,,No,
+RANNOR,Numeric & aggregate,Rare,1,0,-,,253,Neither,No,No,,No,,,,,Neither,No,No,,No,
+RANPOI,Numeric & aggregate,Rare,1,0,-,,254,Neither,No,No,,No,,,,,Neither,No,No,,No,
+SAVING,Numeric & aggregate,Rare,1,0,-,,255,Neither,No,No,,No,,,,,Neither,No,No,,No,
+SIN,Numeric & aggregate,Rare,1,0,-,,256,Neither,No,No,,No,,,,,Neither,No,No,,No,
+SINH,Numeric & aggregate,Rare,1,0,-,,257,Neither,No,No,,No,,,,,Neither,No,No,,No,
+TAN,Numeric & aggregate,Rare,1,0,-,,258,Neither,No,No,,No,,,,,Neither,No,No,,No,
+TANH,Numeric & aggregate,Rare,1,0,-,,259,Neither,No,No,,No,,,,,Neither,No,No,,No,
+USS,Numeric & aggregate,Rare,1,0,-,,260,Neither,No,No,,No,,,,,Neither,No,No,,No,

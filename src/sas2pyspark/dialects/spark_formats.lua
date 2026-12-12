@@ -135,7 +135,7 @@ function M.resolve(node,name,arguments,resolve,ctx,reject)
         reject(node,'FUNC-FORMAT','Invalid character format '..raw)
       end
       result={kind='character',length=width}
-    elseif (family=='' or family=='COMMA' or (family=='BEST' and name=='INPUT')) and
+    elseif (family=='' or family=='COMMA' or (family=='Z' and name=='PUT') or (family=='BEST' and name=='INPUT')) and
         width>=1 and width<=32 and decimals>=0 and decimals<width then
       if value.type.kind~=(name=='PUT' and 'numeric' or 'character') then reject(node,'FUNC-TYPE','Input type does not match '..raw) end
       result=name=='PUT' and {kind='character',length=width} or numeric
@@ -217,6 +217,8 @@ function M.functions.PUT(args,node,ctx)
   local output
   if spec.date_format then output=format_date(sql,spec.family)
   elseif spec.family=='COMMA' then output='FORMAT_NUMBER('..sql..', '..spec.decimals..')'
+  elseif spec.family=='Z' then
+    output="FORMAT_STRING('%0"..width.."."..spec.decimals.."f', CAST("..sql.." AS DOUBLE))"
   else output="FORMAT_STRING('%."..spec.decimals.."f', CAST("..sql.." AS DOUBLE))" end
   return "CASE WHEN "..sql.." IS NULL THEN LPAD('.', "..width..", ' ') WHEN LENGTH("..output..") <= "..
     width.." THEN LPAD("..output..", "..width..", ' ') ELSE REPEAT('*', "..width..") END"

@@ -1028,10 +1028,10 @@ end
 -- Build the per-observation PDV fold once for both Spark emitters.
 local function counted_loop_expression(p,n,base)
   local d,plan=p.dialect,n.plan
-  local runtime=require('sas2pyspark.dialects.spark_runtime').specs
+  local runtime=require('sas2pyspark.dialects.spark_runtime')
   local function native(expression)
     return walk_expression(expression,function(e)
-      if e.kind~='call' or not runtime[e.function_id] or
+      if e.kind~='call' or not runtime.specs[e.function_id] or runtime.native[e.function_id] or
           e.resolved_signature and e.resolved_signature.character_native then return true end
       p:err('SPARK-DO-UDF','Python SAS runtime calls inside a counted DO fold require a native Spark expression',e)
       return false

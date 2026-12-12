@@ -230,6 +230,12 @@ local function character_width(node,value,width,function_id)
     semantics={replay_safe=true}}
 end
 
+local function runtime_supported(ctx,name)
+  local dialect=ctx.options.dialect:lower()
+  return spark_runtime.specs[name] and (dialect=='pyspark' or
+    dialect=='spark' and spark_runtime.native[name] and name~='SUBSTR')
+end
+
 local function runtime_scalar_function(node,name,arguments,resolve,in_sql)
   local result=spark_runtime.resolve(node,name,arguments,resolve,reject)
   local args=result.args
@@ -247,14 +253,14 @@ local function runtime_scalar_function(node,name,arguments,resolve,in_sql)
   local function literal(arg)
     return not arg or arg.kind=='literal' and not arg.macro_parts
   end
-  if name=='SCAN' or name=='COMPRESS' then
+  if name=='SCAN' or name=='COMPRESS' or name=='COUNTW' then
     local position=name=='SCAN' and 3 or 2
     local chars,mods=args[position],args[position+1]
     local flags=literal(mods) and (mods and mods.value:lower() or '') or nil
     if flags and flags:find('o',1,true) and not literal(chars) then
       reject(node,'FUNC-CHAR-O','Dynamic character lists with the O modifier require ordered SAS state')
     end
-    local allowed=name=='SCAN' and '[^acdfhiklmnopsuwx]' or '[^acdfhiklnopsuwx]'
+    local allowed=name~='COMPRESS' and '[^acdfhiklmnopsuwx]' or '[^acdfhiklnopsuwx]'
     if flags and literal(chars) and not flags:find(allowed) and not flags:find(' ',1,true) and
         (not chars or not chars.value:find('[\128-\255]')) then
       local i=0
@@ -418,7 +424,7 @@ local function scalar(n, bindings, ctx)
       end
       return spark_runtime.resolve(n,'SAS_'..name..(last.start and '_NEXT' or ''),args,function(arg) return arg end,reject)
     end
-    if ctx.options.dialect:lower()=='pyspark' and spark_runtime.specs[name] then
+    if runtime_supported(ctx,name) then
       return runtime_scalar_function(n,name,n.arguments,function(arg) return scalar(arg,bindings,ctx) end)
     end
     if spark(ctx) and (spark_scalar_functions[name] or character.functions[name] and name~='SAS_RESIZE') then
@@ -2337,7 +2343,7 @@ local function spark_sql_statement(st,ctx,noprint)
           return spark_formats.resolve(n,name,n.args,function(arg) return expr(arg,allow_aggregate) end,ctx,reject)
         end
         local summary_call=aggregates[name] and #n.args==1
-        if ctx.options.dialect:lower()=='pyspark' and spark_runtime.specs[name] and not n.distinct and not summary_call then
+        if runtime_supported(ctx,name) and not n.distinct and not summary_call then
           return runtime_scalar_function(n,name,n.args,function(arg) return expr(arg,allow_aggregate) end,true)
         end
         if (spark_scalar_functions[name] or character.functions[name] and name~='SAS_RESIZE') and not n.distinct then

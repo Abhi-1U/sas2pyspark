@@ -5,13 +5,15 @@ to pass a column by name. Ordinary numeric missing values use Spark NULL.
 """
 
 import builtins
+import re
 
 from pyspark.sql import Column, functions as F
 
 from ._columns import column as _column, number as _number
-from .checksums import fixed_bytes, hex, hexw, md5, put, sha1, sha224, sha256, sha256_hex, sha384, sha512
+from .checksums import fixed_bytes, hex, hexw, md5, sha1, sha224, sha256, sha256_hex, sha384, sha512
+from .formats import input, put
 from .intervals import intck, intnx
-from ._scalar import PUBLIC as _PUBLIC, register_sql
+from ._scalar import PUBLIC as _PUBLIC, register_sql, strict_errors
 from . import calendar as _calendar, characters as _characters, numeric as _numeric, prx as _prx
 from .prx import prxparse
 from .dataframe import assert_unique, do_rows, finite, with_running_state
@@ -105,23 +107,36 @@ def coalescec(*values):
     return F.coalesce(*(F.when(F.rtrim(text) != "", text) for text in texts), F.lit(""))
 
 
-def _cat_columns(values):
-    return [
-        _characters.cat_column_value(value, F.call_function("typeof", value)) if isinstance(value, Column) else value
-        for value in values
-    ]
+def _cat(kind, option, values):
+    # One Python call handles all numeric conversions. Spark folds typeof at analysis.
+    args = []
+    for value in values:
+        args.append(value)
+        if isinstance(value, Column):
+            dtype = F.call_function("typeof", value)
+            numeric = dtype.isin("tinyint", "smallint", "int", "bigint", "float", "double") | dtype.startswith("decimal(")
+            args.append(numeric)
+        else:
+            args.append(False)
+    return _characters.cat_typed(kind, option, *args)
 
 
-def cat(*values):
-    return _characters.cat(*_cat_columns(values))
+def cat(*values, character_only=False):
+    if character_only:
+        return F.concat(*map(_text, values))
+    return _cat("cat", "", values)
 
 
-def cats(*values):
-    return _characters.cats(*_cat_columns(values))
+def cats(*values, character_only=False):
+    if character_only:
+        return F.concat(*map(strip, values))
+    return _cat("cats", "", values)
 
 
-def catt(*values):
-    return _characters.catt(*_cat_columns(values))
+def catt(*values, character_only=False):
+    if character_only:
+        return F.concat(*map(trimn, values))
+    return _cat("catt", "", values)
 
 
 def _checksum_message(delimiter, missing, values):
@@ -135,13 +150,16 @@ def _checksum_message(delimiter, missing, values):
     return _characters.catx_missing(delimiter, missing, *values)
 
 
-def catx(delimiter, *values, missing=None):
+def catx(delimiter, *values, missing=None, character_only=False):
     """Use SAS CATX by default, or preserve missing positions with a literal marker.
 
     With missing=, quote literal markers, separators, double quotes and line breaks.
     """
+    if missing is None and character_only:
+        fields = [F.when(v != "", v) for v in map(strip, values)]
+        return F.call_function("concat_ws", _text(delimiter), *fields)
     if missing is None:
-        return _characters.catx(delimiter, *_cat_columns(values))
+        return _cat("catx", delimiter, values)
     return _checksum_message(delimiter, missing, values)
 
 
@@ -151,7 +169,7 @@ def row_checksum(*values, delimiter="|", missing="<NULL>"):
 
 
 def catq(modifiers, *values):
-    return _characters.catq(modifiers, *_cat_columns(values))
+    return _cat("catq", modifiers, values)
 
 
 _OMITTED = object()
@@ -432,3 +450,167 @@ def rounde(value, unit=1):
 def pad_group(value, width):
     """Restore SAS character width after grouping without truncating long keys."""
     return F.when(F.length(value) < width, F.rpad(value, width, " ")).otherwise(value)
+
+
+def datetime():
+    """Local wall-clock seconds since 1960-01-01 in the Spark session zone."""
+    return F.expr("timestampdiff(MICROSECOND, TIMESTAMP_NTZ '1960-01-01 00:00:00', localtimestamp()) / 1000000D")
+
+
+def time():
+    return timepart(datetime())
+
+
+def cmiss(*values):
+    if not values:
+        raise ValueError("CMISS requires at least one argument")
+    return builtins.sum(missing(v).cast("int") for v in values)
+
+
+def var(*values):
+    """Sample variance across nonmissing arguments using Welford's recurrence."""
+    zero = F.struct(F.lit(0).alias("n"), F.lit(0.0).alias("avg"), F.lit(0.0).alias("m2"))
+
+    def update(state, x):
+        count = state.n + 1
+        delta = x - state.avg
+        avg = state.avg + delta / count
+        return F.struct(count.alias("n"), avg.alias("avg"), (state.m2 + delta * (x - avg)).alias("m2"))
+
+    return F.aggregate(F.array_compact(F.array(*_numbers(values))), zero, update,
+                       lambda s: F.when(s.n > 1, s.m2 / (s.n - 1)))
+
+
+def std(*values):
+    return F.sqrt(var(*values))
+
+
+def _sorted(values):
+    return F.array_sort(F.array_compact(F.array(*_numbers(values))))
+
+
+def median(*values):
+    items = _sorted(values)
+    length = F.size(items)
+    lower = F.get(items, F.floor((length - 1) / 2).cast("int"))
+    upper = F.get(items, F.floor(length / 2).cast("int"))
+    return F.when(lower == upper, lower).otherwise(lower / 2 + upper / 2)
+
+
+def _rank(rank, values, descending):
+    items = _sorted(values)
+    k = _number(rank)
+    valid = k.between(1, F.size(items)) & (k == F.floor(k))
+    index = F.size(items) - k if descending else k - 1
+    return F.get(items, F.when(valid, index.cast("int")))
+
+
+def largest(rank, *values):
+    return _rank(rank, values, True)
+
+
+def smallest(rank, *values):
+    return _rank(rank, values, False)
+
+
+def tranwrd(value, target, replacement):
+    source, needle, repl = map(_text, (value, target, replacement))
+    repl = F.when(repl == "", F.lit(" ")).otherwise(repl)
+    return F.when(needle == "", source).otherwise(F.replace(source, needle, repl))
+
+
+def transtrn(value, target, replacement):
+    return F.replace(_text(value), _text(target), _text(replacement))
+
+
+def find(value, target, third=None, fourth=None):
+    if third is None and fourth is None:
+        return F.when(_text(target) == "", F.lit(0)).otherwise(index(value, target))
+    return _characters.find(value, target, third, fourth)
+
+
+def _word_parts(value, delimiters, modifiers):
+    if not isinstance(delimiters, str) or not isinstance(modifiers, str):
+        return None
+    flags = _characters._flags(modifiers)
+    if set(flags) - set("mo") or not delimiters or not delimiters.isascii():
+        return None
+    pattern = "[" + "".join(f"\\x{ord(c):02x}" for c in delimiters) + "]"
+    parts = F.split(_text(value), pattern, -1)
+    return parts if "m" in flags else F.filter(parts, lambda w: w != "")
+
+
+def countw(value, delimiters=_characters._DELIMITERS, modifiers=""):
+    parts = _word_parts(value, delimiters, modifiers)
+    if parts is None:
+        return _characters.countw(value, delimiters, modifiers)
+    return F.size(parts)
+
+
+def scan(value, count, delimiters=_characters._DELIMITERS, modifiers=""):
+    parts = _word_parts(value, delimiters, modifiers)
+    if parts is None:
+        return _characters.scan(value, count, delimiters, modifiers)
+    n = _number(count)
+    pos = F.when(n.between(-2147483647, 2147483647), n.cast("int"))
+    return _text(F.try_element_at(parts, F.when(pos != 0, pos)))
+
+
+def compress(value, characters=" ", modifiers=""):
+    if isinstance(characters, str) and isinstance(modifiers, str) and characters.isascii():
+        flags = _characters._flags(modifiers)
+        if not set(flags) - _characters._MODIFIERS.keys() - set("ko"):
+            members = _characters._members(characters, flags, "")
+            if all(char.isascii() for char in members):
+                if not members:
+                    return F.lit("") if "k" in flags else _text(value)
+                pattern = "[" + ("^" if "k" in flags else "") + "".join(
+                    f"\\x{ord(c):02x}" for c in sorted(members)) + "]"
+                return F.regexp_replace(_text(value), pattern, "")
+    return _characters.compress(value, characters, modifiers)
+
+
+def _decode_slice(data):
+    # The input is a slice of valid UTF-8, so only its two ends can be partial.
+    edges = r"^([89AB].)+|([CD].|E.([89AB].)?|F.([89AB].){0,2})$"
+    return F.decode(F.unhex(F.regexp_replace(F.hex(data), edges, "")), "UTF-8")
+
+
+def substr(value, start, length=None):
+    source = _text(value)
+    raw = F.encode(source, "UTF-8")
+    pos = _number(start)
+    count = _number(length)
+    size = F.length(raw)
+    n = F.when(count.between(1, size), count.cast("int")).otherwise(size)
+    pos = F.when(pos.between(1, size), pos.cast("int"))
+    part = F.call_function("substring", raw, pos, n)
+    return _text(F.when(size == F.length(source), part.cast("string")).otherwise(_decode_slice(part)))
+
+
+def char_fit(value, width):
+    source = _text(value)
+    return F.when(F.octet_length(source) <= _number(width), source).otherwise(F.lit(""))
+
+
+def char_pad(value, width):
+    source = _text(value)
+    size = _number(width).cast("int")
+    clipped = F.when(F.octet_length(source) <= size, source).otherwise(substr(source, 1, size))
+    return F.concat(clipped, F.call_function("space", size - F.octet_length(clipped)))
+
+
+def prxmatch(expression, source):
+    if isinstance(expression, str):
+        literal = re.fullmatch(r"m?/([a-zA-Z0-9_ ]+)/", expression)
+        if literal:
+            return index(source, literal[1])
+    return _prx.prxmatch(expression, source)
+
+
+def prxchange(expression, times, source):
+    if isinstance(expression, str) and not isinstance(times, Column) and times == -1:
+        literal = re.fullmatch(r"s/([a-zA-Z0-9_ ]+)/([a-zA-Z0-9_ ]*)/", expression)
+        if literal:
+            return transtrn(source, literal[1], literal[2])
+    return _prx.prxchange(expression, times, source)

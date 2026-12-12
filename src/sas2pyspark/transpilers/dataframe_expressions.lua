@@ -8,8 +8,12 @@ local column_helpers={
   ROUND='round', INT='int', ABS='abs', SIGN='sign', SQRT='sqrt', EXP='exp',
   LOG='log', LOG2='log2', LOG10='log10', LOG1PX='log1px',
   SUM='sum', MEAN='mean', MIN='min', MAX='max', COALESCE='coalesce',
+  STD='std', VAR='var', MEDIAN='median', LARGEST='largest', SMALLEST='smallest', CMISS='cmiss',
   N='n', NMISS='nmiss', RANGE='range',
 }
+for id in pairs(require('sas2pyspark.dialects.spark_native')) do
+  if not id:match('^SAS_') then column_helpers[id]=id:lower() end
+end
 local aggregates={MIN='min',MAX='max',SUM='sum',AVG='avg',COUNT='count'}
 local comparison={['=']=true,['<>']=true,['^=']=true,['~=']=true,['!=']=true,
   ['<']=true,['<=']=true,['>']=true,['>=']=true}
@@ -176,6 +180,13 @@ emit=function(node,ctx,resolve)
     elseif ctx.options.native_columns and (id=='CATX' or id=='CATS' or id=='CATT' or id=='CAT'
         or id=='SAS_CHAR_FIT' or id=='SAS_CHAR_PAD') then
       local args=args_of(node.args,ctx,resolve)
+      if args and id:match('^CAT') then
+        local character_only=true
+        for _,arg in ipairs(node.args) do
+          if (arg.type or arg.value_type).kind~='character' then character_only=false end
+        end
+        if character_only then args[#args+1]='character_only=True' end
+      end
       if args then return python.call('SAS.'..id:lower():gsub('^sas_',''),args) end
     elseif ctx.options.native_columns and id=='SAS_RUNTIME_NUMBER' and node.args[1].kind=='literal' then
       return 'F.lit(macro_numbers['..node.args[1].value..']).cast("double")'
@@ -201,6 +212,9 @@ emit=function(node,ctx,resolve)
             end
           end
         end
+      end
+      if args and (id=='LENGTHC' or id=='LENGTHM') and spec and spec.length then
+        args[2]='width='..spec.length
       end
       if args then return python.call('SAS.'..column_helpers[id],args) end
     end

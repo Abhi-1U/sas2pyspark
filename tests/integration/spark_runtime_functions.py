@@ -18,7 +18,8 @@ def verify_registry():
     output = subprocess.check_output(
         ["lua", "-e", """
 package.path='./src/?.lua;./src/?/init.lua;'..package.path
-for _, spec in pairs(require('sas2pyspark.dialects.spark_runtime').specs) do print(spec.kernel) end
+local runtime=require('sas2pyspark.dialects.spark_runtime')
+for name, spec in pairs(runtime.specs) do if not runtime.native[name] then print(spec.kernel) end end
 """],
         cwd=ROOT, text=True,
     )
@@ -65,7 +66,7 @@ quit;
     rendered = job.read_text()
     assert "SAS.register_sql(" in rendered and "sasrt_prxchange_handle(" in rendered
     assert "sasrt_prxposn_handle(" in rendered
-    assert "sasrt_intnx_dynamic(" in rendered and "sasrt_lengthm(" in rendered
+    assert "sasrt_intnx_dynamic(" in rendered and "sasrt_lengthm(" not in rendered
     rejected = subprocess.run(args + ["--output-format", "sql", "-o", "-"], capture_output=True, text=True)
     assert rejected.returncode and "require PySpark Python output" in rejected.stderr, rejected.stderr
     return runpy.run_path(str(job))["run"]

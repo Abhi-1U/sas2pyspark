@@ -1,6 +1,6 @@
 rockspec_format = "3.0"
 package = "sas2pyspark"
-version = "1.1.7-1"
+version = "1.1.9-1"
 -- Local source distribution. Build it from the unpacked root with luarocks make.
 source = { url = "file://." }
 description = {

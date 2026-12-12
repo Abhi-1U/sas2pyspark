@@ -7,7 +7,7 @@ import re
 from zoneinfo import ZoneInfo
 
 from ._scalar import scalar
-from .intervals import _option, _parse
+from .intervals import _option, _parse, _SECONDS
 
 
 EPOCH = date(1960, 1, 1)
@@ -203,50 +203,21 @@ def holiday(name, year):
     return None
 
 
-def _month_start(index):
-    year, month = divmod(index, 12)
-    return date(1960 + year, month + 1, 1)
-
-
 def _interval_day(spec, value):
+    if spec.unit in _SECONDS:
+        return value
     return math.floor(value / 86400) if spec.datetime else _day(_date(value))
 
 
-def _index(spec, days):
-    if not spec.calendar:
-        return days
-    value = _date(days)
-    return (value.year - 1960) * 12 + value.month - 1
-
-
-def _bucket(spec, days):
-    return (_index(spec, days) - spec.anchor) // spec.width
-
-
-def _boundary(spec, bucket):
-    index = bucket * spec.width + spec.anchor
-    return _day(_month_start(index)) if spec.calendar else index
-
-
 def _same(spec, source, days, steps):
-    offset = 0
-    if spec.datetime:
-        offset = source % 86400
-    shift = steps * spec.width
-    if spec.calendar:
-        target = _month_start(_index(spec, days) + shift)
-        date_source = _date(days)
-        day = min(date_source.day, monthrange(target.year, target.month)[1])
-        days = _day(target) + day - 1
-    else:
-        days += shift
-    return days * (86400 if spec.datetime else 1) + offset
+    shifted = spec.same(days, steps)
+    return shifted * 86400 + source % 86400 if spec.datetime else shifted
 
 
 @scalar()
 def intnx_dynamic(interval, source, steps, alignment="BEGINNING"):
     spec = _parse(interval)
-    if int(steps) != steps:
+    if int(steps) != steps or abs(steps) > 1000000000:
         return None
     steps = int(steps)
     days = _interval_day(spec, source)
@@ -254,11 +225,11 @@ def intnx_dynamic(interval, source, steps, alignment="BEGINNING"):
     if align == "SAME":
         return _same(spec, source, days, steps)
     scale = 86400 if spec.datetime else 1
-    bucket = _bucket(spec, days) + steps
-    first = _boundary(spec, bucket) * scale
+    bucket = spec.ordinal(days) + steps
+    first = spec.boundary(bucket) * scale
     if align == "BEGINNING":
         return first
-    last = _boundary(spec, bucket + 1) * scale - 1
+    last = spec.boundary(bucket + 1) * scale - 1
     return last if align == "END" else (first + last) // 2
 
 
@@ -266,7 +237,7 @@ def intnx_dynamic(interval, source, steps, alignment="BEGINNING"):
 def intck_dynamic(interval, source, target, method="DISCRETE"):
     spec = _parse(interval)
     first, last = _interval_day(spec, source), _interval_day(spec, target)
-    count = _bucket(spec, last) - _bucket(spec, first)
+    count = spec.ordinal(last) - spec.ordinal(first)
     if _option(method, {"CONTINUOUS", "DISCRETE"}) == "CONTINUOUS":
         direction = (target > source) - (target < source)
         if direction * (_same(spec, source, first, count) - target) > 0:
@@ -283,26 +254,12 @@ def inttest(interval):
         return 1
     except ValueError:
         pass
-    # These literal families also exist in the Lua planner.
-    match = re.fullmatch(
-        r"(?:DT)?(WEEKDAY(?:[1-7]+W)?|TENDAY|SEMIMONTH|WEEKV|YEARV|"
-        r"R(?:445|454|544)(?:MON|QTR|YR)|HOUR|MINUTE|SECOND|OBS)([0-9]*)(?:\.([0-9]+))?",
-        interval.strip().upper(),
-    )
+    # Observation intervals are recognized for validation only.
+    match = re.fullmatch(r"(?:DT)?OBS([0-9]*)(?:[.]([0-9]+))?", interval.strip().upper())
     if match is None:
         return 0
-    name, multiple, shift = match.groups()
-    if name.startswith("WEEKDAY"):
-        weekend = name[7:].rstrip("W")
-        if len(set(weekend)) != len(weekend) or len(weekend) == 7:
-            return 0
-    widths = {"WEEKV": 7, "YEARV": 52}
-    if name.startswith("R"):
-        width = {"MON": 1, "QTR": 3, "YR": 12}[name[4:]]
-    else:
-        width = widths.get(name, 1)
-    multiple, shift = int(multiple or 1), int(shift or 1)
-    return 1 if 1 <= multiple <= 1_000_000 and 1 <= shift <= multiple * width else 0
+    multiple, shift = match.groups()
+    return int(1 <= int(shift or 1) <= int(multiple or 1) <= 1000000)
 
 
 _CYCLES = {"DAY": "WEEK", "WEEK": "YEAR", "MONTH": "YEAR", "QTR": "YEAR", "SEMIYEAR": "YEAR", "YEAR": "YEAR"}
@@ -347,7 +304,7 @@ def intindex(interval, value, cycle=None):
         return week.__wrapped__(days, "U")
     if cycle is None and spec.unit == "DAY" and spec.multiple == 1:
         return (_date(days).weekday() + 1) % 7 + 1
-    return _bucket(spec, days) % int(season) + 1
+    return spec.ordinal(days) % int(season) + 1
 
 
 _TIMEZONE = "spark.sql.session.timeZone"

@@ -75,6 +75,36 @@ function M.functions.RANGE(args)
   return '('..call('GREATEST',values)..' - '..call('LEAST',values)..')'
 end
 
+local function observed(args,first)
+  local values={}
+  for i=first or 1,#args do values[#values+1]='CAST('..args[i]..' AS DOUBLE)' end
+  return 'ARRAY_COMPACT(ARRAY('..table.concat(values,', ')..'))'
+end
+
+function M.functions.VAR(args)
+  -- Welford's sample variance avoids subtracting two large sums of squares.
+  return 'AGGREGATE('..observed(args)..", NAMED_STRUCT('n', 0, 'avg', 0D, 'm2', 0D), "..
+    "(s, x) -> NAMED_STRUCT('n', s.n + 1, 'avg', s.avg + (x - s.avg) / (s.n + 1), "..
+    "'m2', s.m2 + (x - s.avg) * (x - (s.avg + (x - s.avg) / (s.n + 1)))), "..
+    's -> CASE WHEN s.n > 1 THEN s.m2 / (s.n - 1) END)'
+end
+function M.functions.STD(args) return 'SQRT('..M.functions.VAR(args)..')' end
+
+function M.functions.MEDIAN(args)
+  local lo='GET(v, (SIZE(v) - 1) DIV 2)'
+  local hi='GET(v, SIZE(v) DIV 2)'
+  return 'ELEMENT_AT(TRANSFORM(ARRAY(ARRAY_SORT('..observed(args)..')), v -> CASE WHEN '..
+    lo..' = '..hi..' THEN '..lo..' ELSE '..lo..' / 2D + '..hi..' / 2D END), 1)'
+end
+
+for name,asc in pairs{LARGEST='FALSE',SMALLEST='TRUE'} do
+  M.functions[name]=function(args)
+    local k='CAST('..args[1]..' AS DOUBLE)'
+    return 'CASE WHEN '..k..' BETWEEN 1 AND '..(#args-1)..' AND '..k..' = FLOOR('..k..
+      ') THEN GET(SORT_ARRAY('..observed(args,2)..', '..asc..'), CAST('..k..' AS INT) - 1) END'
+  end
+end
+
 local function numeric_result(name,args)
   if name=='MIN' or name=='MAX' or name=='COALESCE' then
     local semantic_kind
@@ -91,6 +121,9 @@ local function numeric_result(name,args)
 end
 
 function M.resolve(node,name,arguments,resolve,reject,in_sql)
+  if (name=='SMALLEST' or name=='LARGEST') and #arguments<2 then
+    reject(node,'FUNC-ARITY',name..' requires a rank and at least one value')
+  end
   if #arguments==0 then
     local code=not in_sql and name=='NMISS' and 'FUNC-ROWWISE' or 'FUNC-ARITY'
     reject(node,code,name..' requires at least one argument')

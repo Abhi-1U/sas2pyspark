@@ -879,13 +879,21 @@ file writes and retains inline VALUES by default.
 ### Row-wise functions
 
 Both Spark targets support explicit argument lists for `MIN`, `MAX`,
-`COALESCE`, `COALESCEC`, `SUM`, `MEAN`, `N`, `NMISS`, `CMISS`, and
-`RANGE` in DATA steps and PROC SQL. For example, `min(rate, 0.15)` caps a
+`COALESCE`, `COALESCEC`, `SUM`, `MEAN`, `N`, `NMISS`, `CMISS`, `STD`, `VAR`,
+`MEDIAN`, `SMALLEST`, `LARGEST` and `RANGE` in DATA steps and PROC SQL. For example, `min(rate, 0.15)` caps a
 rate at 0.15 and returns 0.15 if the rate is missing. `coalesce(rate, 0)`
 supplies a default. Ordinary numeric missing values map to Spark NULL.
 `COALESCEC` skips blank strings and honors the declared DATA-step target
 length, with a default of 200. PROC SQL also accepts character arguments
 to `COALESCE` when all arguments have the same SAS type.
+
+The row statistics skip NULLs. Sample `STD` and `VAR` require at least two
+observed values. `MEDIAN` averages the middle pair for even counts.
+`largest(2, x, y, z)` selects the second largest observed value, including
+duplicates. Ranks are one-based. Invalid or unavailable ranks return NULL.
+In PROC SQL, single-argument `STD` and `VAR` still summarize groups.
+`IFN(test, yes, no, missing)` uses the optional fourth argument for a missing
+test and otherwise defaults to the false branch for missing tests.
 
 In PROC SQL, `min(rate)`, `max(rate)`, `sum(rate)`, `mean(rate)`,
 `n(rate)`, `nmiss(rate)`, and `range(rate)` summarize rows across the
@@ -912,7 +920,68 @@ overlapping ranges, or an unsupported format option receives a diagnostic.
 DATA-step FORMAT and INFORMAT declarations are available to downstream
 steps and are recorded in the output manifest alongside storage metadata.
 
-### Python-backed SAS functions
+### Direct runtime calls and native execution
+
+```python
+from pyspark.sql import functions as F
+from sas_runtime import functions as S
+
+x, y, text = F.col("x"), F.col("y"), F.col("text")
+result = df.select(
+    S.put(x, "z5.").alias("code"),
+    S.input(text, "comma12.2").alias("amount"),
+    S.put(x, "band.", rules={(None, 0): "low", (1, 5): "mid", ...: "other"}).alias("band"),
+    S.input(text, "flag.", rules={"yes": 1, "no": 0, ...: None}).alias("flag"),
+    S.cmiss(x, y, text).alias("missing_count"),
+    S.median(x, y).alias("midpoint"),
+    S.datetime().alias("run_seconds"), S.time().alias("clock_seconds"),
+)
+```
+
+Use Python literals for format names. `PUT` supports zero-filled `Zw.d`,
+ordinary numeric widths, COMMA, character widths, HEX and $HEX. `INPUT`
+accepts ordinary numeric, BEST, COMMA and character widths. Both support
+DATE9., MMDDYY10., DDMMYY10., YYMMDD10. and E8601DA10. For custom rules,
+a tuple represents an inclusive range with optional open endpoints.
+The key `...` represents OTHER. Use a leading `$` for a character VALUE
+source or character INVALUE result. Overlapping ranges raise ValueError.
+`datetime()` uses local wall-clock seconds from 1960 and `time()` returns
+seconds since midnight, both in the Spark session time zone.
+
+The compiler uses Spark expressions for common case, length, whitespace,
+integer, rounding and conditional functions. Literal word options,
+two-argument FIND, byte SUBSTR, TRANWRD and TRANSTRN have native paths.
+Simple literal PRX substitutions such as `s/foo/bar/` with count -1 use
+REPLACE. More complex patterns and dynamic options can require Python.
+For CAT, CATS, CATT and CATX the compiler knows which fields are character
+data. Direct callers can set `character_only=True` when every field is
+character data. Mixed direct calls combine type handling and concatenation
+in one UDF. Keep the default for numeric values to preserve missing markers.
+
+### Errors and random-number portability
+
+Python scalar kernels normally map arithmetic, lookup, attribute, type and
+value exceptions to NULL. To propagate those exceptions, construct the
+expressions or register the generated job's SQL functions within the scope.
+
+```python
+with S.strict_errors():
+    result = df.select(S.divide(x, y).alias("ratio"))
+result.show()  # Spark evaluates the captured policy when the job runs.
+```
+
+Manual SQL registration also accepts `S.register_sql(spark, ["divide"], strict=True)`.
+The policy applies to Python scalar exceptions, including unsupported
+dynamic PRX patterns. Explicit missing results and native Spark expressions
+retain their own behavior. Previously registered UDFs keep their policy until
+registered again.
+
+SAS random streams are **non-portable**. RAND, RANUNI and the other listed
+SAS random generators remain unsupported. A Spark seed cannot guarantee
+the same sequence or row assignment as SAS. For exact replay, persist SAS
+draws alongside stable row identifiers and join them into the migrated job.
+
+### Spark function coverage
 
 The PySpark Python target registers the required `sas_runtime` functions
 at the start of each generated job. The same scalar calls work in DATA-step
@@ -926,7 +995,7 @@ that use these Python-backed functions.
 | --- | --- |
 | Numeric and rounding | `MOD`, `MODZ`, `DIVIDE`, `FUZZ`, `TRUNC`, `COMPFUZZ`, `CONSTANT`, `ROUNDE`, `ROUNDZ`, `INTZ`, `CEIL`, `CEILZ`, `FLOOR`, `FLOORZ`, `FACT`, `GAMMA`, `LGAMMA`, `DIGAMMA`, `TRIGAMMA`, `BETA`, `LBETA`, `ERF`, `ERFC`, `AIRY`, `DAIRY` |
 | Calendar | `YYQ`, `DATEJUL`, `JULDATE`, `JULDATE7`, `QTR`, `WEEK`, `DATDIF`, `YRDIF`, `NWKDOM`, `HOLIDAY`, IANA-based `TZONEID`, `TZONENAME`, `TZONEOFF`, `TZONES2U`, `TZONEU2S` |
-| Intervals | Column-valued `INTNX`/`INTCK` interval names or options for DAY, WEEK, MONTH, QTR, SEMIYEAR, YEAR and their DT forms. The same families underpin `INTTEST`, `INTCYCLE`, `INTSHIFT`, `INTSEAS`, `INTINDEX`, `INTCINDEX`, `INTFMT`, `INTFIT`, and `INTGET`. Existing literal intervals retain the broader native Lua coverage. |
+| Intervals | `INTNX` and `INTCK` support DAY, WEEK, MONTH, QTR, SEMIYEAR, YEAR, HOUR, MINUTE, SECOND, WEEKDAY with custom weekends, SEMIMONTH, TENDAY, WEEKV, YEARV and retail 445/454/544 calendars, including applicable aliases, shifts, multiples and DT forms. Literal arguments use Spark expressions. Column-valued names or options use Python kernels and Python date limits. Interval inference and metadata helpers have a narrower scope. |
 | Character | `LEFT`, `RIGHT`, `TRIM`, `TRIMN`, `STRIP`, `UPCASE`, `LOWCASE`, `PROPCASE`, `CAT`, `CATS`, `CATT`, `CATX`, `CATQ`, `LENGTH`, `LENGTHN`, `LENGTHC`, `LENGTHM`, `SCAN`, `COMPRESS`, `SUBSTR`, `SUBSTRN`, `SUBPAD`, `CHAR`, `FIRST`, `REPEAT`, `REVERSE`, `TRANWRD`, `TRANSTRN`, `TRANSLATE`, `COMPBL`, `IFC`, `CHOOSEC`. `COALESCEC` and `MISSING` use native Spark expressions. |
 | Search, comparison and encoding | `INDEX`, `INDEXC`, `INDEXW`, `FIND`, `FINDC`, `FINDW`, `COUNT`, `COUNTC`, `COUNTW`, `VERIFY`, `COMPARE`, `COMPLEV`, `COMPGED`, `SPEDIS`, `SOUNDEX`, `QUOTE`, `DEQUOTE`, `BYTE`, `RANK`, `COLLATE`, URL and HTML encode/decode. `INDEX` uses a native Spark expression. |
 | Character classes and Unicode | ASCII `ANY*` and `NOT*` position functions. Unicode `KLENGTH`, `KLENGTHB`, `KSUBSTR`, `KSUBSTRB`, `KUPCASE`, `KLOWCASE`, `KPROPCASE`, `KINDEX`, `KINDEXC`, `KVERIFY`, `KSCAN`, `KCOUNTW`, `KCOMPRESS`, `KTRANSLATE`, `KTRANWRD`, `KTRIM`, `KTRIMN`, `KSTRIP`, `KLEFT`, `KRIGHT`, `KBYTE`, `KRANK`, `KCVT` |
@@ -953,7 +1022,10 @@ For in-place string replacement, use SAS's `substr(variable, position[, length])
 syntax or the Python equivalent `S.substr_assign(value, position, replacement, length=None, width=None)`.
 [SAS left-hand SUBSTR reference](https://support.sas.com/documentation/cdl/en/lefunctionsref/63354/HTML/default/p0uev77ebdwy90n1rsd7hwjd2qc3.htm)
 
-The integration test is `tests/integration/spark_runtime_functions.py`.
+Run `PYTHONPATH=. python3 tests/integration/spark_native_functions.py` for
+compiled SQL and Column parity, execution plans, interval cases and strict
+errors. The test intentionally triggers caught Spark worker failures.
+The broader runtime test is `tests/integration/spark_runtime_functions.py`.
 It checks the compiler/runtime registry, executes generated DATA-step and
 PROC SQL calls, and exercises the standalone Column API with Spark 3.5.1
 and Delta 3.2.0.

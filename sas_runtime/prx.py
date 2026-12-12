@@ -33,7 +33,7 @@ def _compiled(expression, substitution):
 def prxmatch(expression, source):
     compiled, _ = _compiled(expression, False)
     if compiled is None:
-        return None
+        raise ValueError("Unsupported PRX pattern")
     source = source or ""
     match = compiled.search(source)
     return len(source[:match.start()].encode("utf-8")) + 1 if match else 0
@@ -44,9 +44,9 @@ def prxchange(expression, times, source):
     compiled, replacement = _compiled(expression, True)
     times = int(times)
     if compiled is None or times < -1:
-        return None
+        raise ValueError("Unsupported PRX substitution or count")
     if re.search(r"\\[lLuUEQ]|\$\{", replacement):
-        return None
+        raise ValueError("Unsupported PRX replacement escape")
     source = source or ""
     if times == 0:
         return source
@@ -81,7 +81,9 @@ def prxparse(expression):
 @scalar()
 def prxparse_compiled(number, expression):
     compiled, _ = _compiled(expression, expression.startswith("s/"))
-    return number if compiled is not None else None
+    if compiled is None:
+        raise ValueError("Unsupported PRX pattern")
+    return number
 
 
 def _lookup(handle, patterns):

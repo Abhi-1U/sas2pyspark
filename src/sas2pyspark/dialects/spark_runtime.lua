@@ -1,5 +1,5 @@
 --- Signatures for functions evaluated by sas_runtime in generated Python jobs.
-local M={specs={},cat={CAT=true,CATS=true,CATT=true,CATX=true,CATQ=true}}
+local M={native=require('sas2pyspark.dialects.spark_native'),specs={},cat={CAT=true,CATS=true,CATT=true,CATX=true,CATQ=true}}
 
 -- n = numeric, c = character, a = either. A final * repeats the last type.
 local function add(names, min, shape, result, kernel, metadata)
@@ -42,6 +42,7 @@ add('LEFT RIGHT REVERSE KLEFT KRIGHT',1,'c','source',nil,'length')
 add('PROPCASE KPROPCASE',1,'cc','source')
 add('CAT CATS CATT',1,'a*',200)
 add('CATX',2,'ca*',200)
+add('IFN',3,'nnnn')
 add('IFC',3,'nccc',200)
 add('CHOOSEC',2,'nc*',200)
 add('SCAN',2,'cncc',200)
@@ -144,13 +145,27 @@ end
 
 function M.bind(functions,used,patterns)
   local native={}
-  for _,name in ipairs({'PRXMATCH','SCAN','COMPRESS'}) do native[name]=functions[name] end
+  for _,name in ipairs({'PRXMATCH','SCAN','COMPRESS','COUNTW'}) do native[name]=functions[name] end
   for name,spec in pairs(M.specs) do
     functions[name]=function(args,node,ctx)
       local signature=node.resolved_signature
       if native[name] and signature and
           (signature.character_native or name=='PRXMATCH' and signature.pattern) then
         return native[name](args,node,ctx)
+      end
+      if name=='PRXCHANGE' then
+        local pattern,times=node.args[1],node.args[2]
+        if pattern.kind=='literal' and type(pattern.value)=='string' and not pattern.macro_parts and
+            require('sas2pyspark.functions.numeric').constant_numeric(times)==-1 and not times.macro_parts and
+            not (times.operand and times.operand.macro_parts) then
+          local target,replacement=pattern.value:match('^s/([%w_ ]+)/([%w_ ]*)/$')
+          if target then
+            return "REPLACE(COALESCE("..args[3]..", ''), '"..target.."', '"..replacement.."')"
+          end
+        end
+      end
+      if name=='FIND' and #args==2 then
+        return "CASE WHEN COALESCE("..args[2]..", '') = '' THEN 0 ELSE "..functions.INDEX(args)..' END'
       end
       local kernel=spec.kernel
       if name=='PRXPARSE' then
@@ -171,6 +186,17 @@ function M.bind(functions,used,patterns)
             used.cat_number=true
             args[i]='sasrt_cat_number('..args[i]..')'
           end
+        end
+        if name~='CATQ' then
+          local fields={}
+          for i=1,#args do
+            local v="COALESCE("..args[i]..", '')"
+            if name=='CATS' then v='TRIM('..v..')'
+            elseif name=='CATT' then v='RTRIM('..v..')'
+            elseif name=='CATX' and i>1 then v="NULLIF(TRIM("..v.."), '')" end
+            fields[i]=v
+          end
+          return (name=='CATX' and 'CONCAT_WS(' or 'CONCAT(')..table.concat(fields,', ')..')'
         end
       end
       used[kernel]=true
