@@ -89,3 +89,11 @@ def with_running_state(frame, target, value, order, initial, *, reset=None,
                         initial + F.sum(value).over(prefix))
     frame = frame.withColumn(target, result)
     return frame.drop(seed_name, segment_name) if reset is not None else frame
+
+
+def assert_unique(frame, keys, dataset):
+    """Check an undeclared lookup key before writing any MERGE output."""
+    grouped = frame.groupBy(*[key.alias(f"key_{i}") for i, key in enumerate(keys)])
+    duplicates = grouped.agg(F.count(F.lit(1)).alias("__n"))
+    if duplicates.filter(F.col("__n") > 1).take(1):
+        raise ValueError(f"Duplicate SAS MERGE BY key in {dataset}")

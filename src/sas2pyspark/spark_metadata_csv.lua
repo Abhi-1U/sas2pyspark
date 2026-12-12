@@ -35,6 +35,7 @@ function M.order(source,path)
     if synthetic~='' and synthetic~='true' and synthetic~='false' then fail('SYNTHETIC must be true or false') end
     if key=='' and synthetic=='true' then fail('SYNTHETIC requires a SEQUENCE column') end
     result[dataset]={key=key~='' and key or nil,stable=key~='',unique=key~='',source='metadata',
+      nonnull=names(row.nonnull,false,fail),
       sorted_by=names(row.sorted_by,true,fail),unique_by=names(row.unique_by,false,fail),synthetic=synthetic=='true'}
   end
   return result

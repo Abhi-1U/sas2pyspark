@@ -4,6 +4,8 @@ Python literals and Column objects are accepted. Use pyspark.sql.functions.col
 to pass a column by name. Ordinary numeric missing values use Spark NULL.
 """
 
+import builtins
+
 from pyspark.sql import Column, functions as F
 
 from ._columns import column as _column, number as _number
@@ -11,7 +13,7 @@ from .intervals import intck, intnx
 from ._scalar import PUBLIC as _PUBLIC, register_sql
 from . import calendar as _calendar, characters as _characters, numeric as _numeric, prx as _prx
 from .prx import prxparse
-from .dataframe import do_rows, finite, with_running_state
+from .dataframe import assert_unique, do_rows, finite, with_running_state
 
 
 _ALIASES = {"tzonoff": "tzoneoff", "tzonue2s": "tzoneu2s"}
@@ -36,6 +38,11 @@ def _numbers(values):
     if not values:
         raise ValueError("At least one numeric argument is required")
     return [_number(item) for item in values]
+
+
+def text_eq(left, right):
+    """Compare SAS character values ignoring trailing blanks."""
+    return F.rtrim(_text(left)) == F.rtrim(_text(right))
 
 
 def missing(value, *, character=None):
@@ -176,6 +183,17 @@ def log1px(value):
 def exp(value):
     result = F.exp(_number(value))
     return F.when(result < float("inf"), result)
+
+
+def round_native(value, unit):
+    """Choose a Spark scale once for driver parameters, preserving arbitrary units."""
+    if isinstance(unit, (float, builtins.int)):
+        if unit <= 0:
+            return F.lit(None).cast("double")
+        for scale in builtins.range(-15, 16):
+            if unit == 10.0 ** -scale:
+                return F.round(_number(value), scale)
+    return round(value, unit)
 
 
 def round(value, unit=1):

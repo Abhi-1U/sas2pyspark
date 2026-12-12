@@ -40,6 +40,14 @@ end
 
 local emit
 local function predicate(node,ctx,resolve)
+  if ctx.predicates and node.kind=='variable' and ctx.predicates[node.version_id] then
+    return ctx.predicates[node.version_id]
+  end
+  if ctx.options.native_columns and node.kind=='conditional' and
+      node.if_true.kind=='literal' and node.if_true.value==1 and not node.if_true.macro_parts and
+      node.if_false.kind=='literal' and node.if_false.value==0 and not node.if_false.macro_parts then
+    return predicate(node.test,ctx,resolve)
+  end
   local value=emit(node,ctx,resolve)
   if not value then return end
   if node.type and node.type.kind=='boolean' then return value end
@@ -68,12 +76,28 @@ emit=function(node,ctx,resolve)
     if type(node.value)=='number' then return 'F.lit('..numeric_literal(node.value)..')' end
     if type(node.value)=='string' then return 'F.lit('..literal(node.value,true)..')' end
   elseif kind=='missing' and node.type then
+    if ctx.options.native_columns and node.type.kind=='character' and node.type.length then
+      return 'F.lit('..literal(string.rep(' ',node.type.length))..')'
+    end
     return node.type.kind=='numeric' and 'F.lit(None).cast("double")' or nil
   elseif kind=='variable' or kind=='identifier' or kind=='calculated' then
     return resolve(node)
   elseif kind=='cast' and node.type and node.type.kind=='numeric' then
     local value=emit(node.operand,ctx,resolve)
     if value then return '('..value..').cast("double")' end
+  elseif kind=='case' then
+    local lines={}
+    for i,branch in ipairs(node.branches) do
+      local test=predicate(branch.test,ctx,resolve)
+      local value=emit(branch.value,ctx,resolve)
+      if not test or not value then return end
+      lines[i]=python.call(i==1 and 'F.when' or '.when',{test,value})
+    end
+    local other=emit(node.otherwise,ctx,resolve)
+    if other then
+      lines[#lines+1]='.otherwise('..other..')'
+      return '(\n    '..table.concat(lines,'\n'):gsub('\n','\n    ')..'\n)'
+    end
   elseif kind=='conditional' then
     local test=predicate(node.test,ctx,resolve)
     local yes,no=emit(node.if_true,ctx,resolve),emit(node.if_false,ctx,resolve)
@@ -91,9 +115,30 @@ emit=function(node,ctx,resolve)
       local lhs=node.left.type and node.left.type.kind
       local rhs=node.right.type and node.right.type.kind
       if lhs~=rhs or lhs~='numeric' and lhs~='character' then return end
+      if ctx.options.native_columns and lhs=='character' and op=='=' then
+        return python.call('SAS.text_eq',{left,right})
+      end
+      if ctx.options.native_columns and lhs=='numeric' then
+        if node.right.kind=='missing' and op=='=' then return left..'.isNull()' end
+        local function known(n)
+          return n.kind=='literal' or (ctx.nonnull and ctx.nonnull[n.version_id])
+        end
+        if known(node.left) and known(node.right) then
+          local symbol=({['=']='==',['<>']='!=',['^=']='!=',['~=']='!='})[op] or op
+          return '('..left..' '..symbol..' '..right..')'
+        end
+        if known(node.right) and (op=='>' or op=='>=' or op=='<' or op=='<=') then
+          local missing=op:sub(1,1)=='<' and 'True' or 'False'
+          return 'F.coalesce('..left..' '..op..' '..right..', F.lit('..missing..'))'
+        end
+      end
       return compare(op,'('..left..')','('..right..')',lhs=='character')
     end
     if node.type and node.type.kind=='numeric' then
+      if ctx.options.spark_arithmetic=='idiomatic' then
+        if op=='/' then return python.call('F.try_divide',{left,right}) end
+        if op=='+' or op=='-' or op=='*' then return '('..left..' '..op..' '..right..')' end
+      end
       if op=='/' then return 'SAS.finite(F.try_divide('..left..', '..right..'))' end
       if op=='+' or op=='-' or op=='*' then
         return 'SAS.finite('..left..' '..op..' '..right..')'
@@ -109,7 +154,9 @@ emit=function(node,ctx,resolve)
     end
   elseif kind=='call' then
     local id=node.function_id
-    if id=='INTNX' then
+    if ctx.options.native_columns and id=='SAS_RUNTIME_NUMBER' and node.args[1].kind=='literal' then
+      return 'F.lit(macro_numbers['..node.args[1].value..']).cast("double")'
+    elseif id=='INTNX' then
       local interval,date,step,alignment=table.unpack(node.args)
       if interval.kind~='literal' or interval.macro_parts or interval.value:lower()~='month' or
           not alignment or alignment.kind~='literal' or alignment.macro_parts or alignment.value:lower()~='same' then return end
@@ -118,6 +165,21 @@ emit=function(node,ctx,resolve)
     elseif column_helpers[id] then
       if id=='COALESCE' and node.type.kind~='numeric' then return end
       local args=args_of(node.args,ctx,resolve)
+      if args and id=='ROUND' and ctx.options.spark_rounding=='idiomatic' then
+        local unit=node.args[2]
+        if not unit then return python.call('F.round',{args[1]}) end
+        if unit.kind=='literal' then
+          if unit.macro_parts and ctx.macro_parameters then
+            local key=macro_parameters.register(ctx.macro_parameters,unit,ctx.dialect)
+            return python.call('SAS.round_native',{args[1],'sql_parameters['..literal(key)..']'})
+          end
+          for scale=-15,15 do
+            if unit.value==tonumber('1e'..(-scale)) then
+              return python.call('F.round',{args[1],tostring(scale)})
+            end
+          end
+        end
+      end
       if args then return python.call('SAS.'..column_helpers[id],args) end
     end
   elseif kind=='aggregate' and aggregates[node.function_id] and not node.partition_by and

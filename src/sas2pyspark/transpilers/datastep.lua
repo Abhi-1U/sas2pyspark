@@ -139,6 +139,10 @@ local function planner(ctx, ir, ds)
     repeat
       self.serial=self.serial+1
       local s='__sas_'..prefix..'_'..self.serial
+      if self.native_names then
+        s=prefix
+        if self.reserved[lower(s)] then s=prefix..'_'..self.serial end
+      end
       if not self.reserved[lower(s)] then
         self.reserved[lower(s)]=true
         return s
@@ -1941,7 +1945,9 @@ function M.dataframe(graph, ctx, tables)
   local d=ctx.dialect
   local clean=ctx.options.spark_code_style=='clean'
   local delta=ctx.options.spark_profile=='minio-delta'
-  local column_builder=delta and clean and require('sas2pyspark.transpilers.dataframe_expressions')
+  p.native_names=ctx.options.spark_fidelity=='idiomatic'
+  local required=p.native_names and require('sas2pyspark.ir.idiomatic').required(project)
+  local column_builder=(delta or ctx.options.native_columns) and clean and require('sas2pyspark.transpilers.dataframe_expressions')
   local unsupported=false
   local lines={}
   local function add(line) lines[#lines+1]=line end
@@ -1959,7 +1965,9 @@ function M.dataframe(graph, ctx, tables)
   local sequence=0
   local function transform(label,rhs)
     sequence=sequence+1
-    if deployment then
+    if ctx.options.spark_fidelity=='idiomatic' then
+      current='df'
+    elseif deployment then
       current=('df_%s_%s_%d'):format(root.target.name:lower():gsub('[^%w_]', '_'),label,sequence)
     end
     add(current..' = '..rhs)
@@ -2206,18 +2214,24 @@ function M.dataframe(graph, ctx, tables)
       return {bindings=bindings}
     elseif n.kind=='Values' and deployment then
       local fields,bindings,rows={},{},{}
-      for i,c in ipairs(n.columns) do
-        fields[i]=quote(d,c.name)..(c.type.kind=='character' and ' STRING' or ' DOUBLE')
-        bindings[c.version_id]=c.name
+      for _,c in ipairs(n.columns) do
+        if not required or required[c.version_id] then
+          fields[#fields+1]=quote(d,c.name)..(c.type.kind=='character' and ' STRING' or ' DOUBLE')
+          bindings[c.version_id]=c.name
+        end
       end
       for i,row in ipairs(n.rows) do
         local cells={}
         for j,cell in ipairs(row) do
-          local value=cell.value
-          if type(value)=='number' then
-            cells[j]=('%.17g'):format(value)
-            if not cells[j]:find('[.eE]') then cells[j]=cells[j]..'.0' end
-          else cells[j]=value==nil and 'None' or py_literal(value) end
+          if bindings[n.columns[j].version_id] then
+            local value=cell.value
+            if type(value)=='number' then
+              local number=('%.17g'):format(value)
+              cells[#cells+1]=number:find('[.eE]') and number or number..'.0'
+            else
+              cells[#cells+1]=value==nil and 'None' or py_literal(value)
+            end
+          end
         end
         rows[i]='    ('..table.concat(cells,', ')..(#cells==1 and ',' or '')..')'
       end
@@ -2294,6 +2308,7 @@ function M.dataframe(graph, ctx, tables)
       transform('filtered',call(current..'.filter',{call('F.expr',{expression(predicate)})}))
     elseif n.kind=='Compute' then
       for _,a in ipairs(n.assignments) do
+        if required and not required[a.version_id] then goto continue end
         local e=a.expression
         local batch=(e.kind=='literal' and not e.macro_parts) or e.kind=='variable' or e.kind=='missing'
         if state.pending and (not batch or state.pending_versions[e.version_id]) then flush(state) end
@@ -2307,6 +2322,7 @@ function M.dataframe(graph, ctx, tables)
           if not expr then return end
           bind_column(state,a,expr,batch)
         end
+        ::continue::
       end
     else
       flush(state)

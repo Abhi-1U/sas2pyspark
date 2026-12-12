@@ -127,7 +127,7 @@ local function emit_python(steps,bundle,clean,profile)
     else
       local lines=step.native or {}
       if not step.native then
-        if clean and profile=='minio-delta' then lines[#lines+1]='# Spark SQL fallback for this SAS plan.' end
+        if clean and (profile=='minio-delta' or bundle.native_columns) then lines[#lines+1]='# Spark SQL fallback for this SAS plan.' end
         for index=step.first,step.last do
           local statement=bundle.statements[index]
           local source=statement.parameter_sql or statement.sql
@@ -153,10 +153,12 @@ local function emit_python(steps,bundle,clean,profile)
             lines[#lines+1]=frame..' = '..call
             call=python.output_call(profile,frame,name)
           elseif root and root.macro_capture then
-            if clean and root.macro_capture_name then
-              local capture='macro_'..root.macro_capture_name:gsub('[^%w_]','_')..'_'..root.macro_capture
-              lines[#lines+1]='# SELECT INTO :'..root.macro_capture_name
+            if clean and (root.macro_capture_name or bundle.native_columns) then
+              local macro=root.macro_capture_name or 'value'
+              local capture='macro_'..macro:gsub('[^%w_]','_')..'_'..root.macro_capture
+              lines[#lines+1]='# SELECT INTO :'..macro
               lines[#lines+1]=capture..' = '..call..'.first()[0]'
+              if bundle.native_columns then lines[#lines+1]='macro_numbers['..root.macro_capture..'] = '..capture end
               call='macro_values['..root.macro_capture..'] = numeric_sql('..capture..')'
             else
               call='macro_values['..root.macro_capture..'] = numeric_sql('..call..'.first()[0])'
@@ -173,7 +175,7 @@ local function emit_python(steps,bundle,clean,profile)
     end
   end
   return python.emit(rendered,clean,bundle.requires_python,profile,bundle.macro_parameters,bundle.macro_helpers,
-    bundle.runtime_functions,bundle.runtime_patterns,bundle.temporary_views)
+    bundle.runtime_functions,bundle.runtime_patterns,bundle.temporary_views,bundle.native_columns)
 end
 
 function M.emit(ir, ctx)
@@ -200,6 +202,7 @@ function M.emit(ir, ctx)
     end
   end
   local profile=ctx.options.spark_profile
+  bundle.native_columns=ctx.options.native_columns
   if profile=='minio-hive' or profile=='minio-delta' then
     bundle.macro_parameters=macro_parameters.new()
   end
@@ -282,7 +285,7 @@ function M.emit(ir, ctx)
           if from and not query:find(predicate,to+1,true) then
             group={target=target,key=eligible.key,parameter=eligible.parameter,predicate=eligible.predicate,
               before=query:sub(1,from)..'WHERE ',after='\nGROUP BY '..query:sub(to+1)}
-            if profile=='minio-delta' then
+            if profile=='minio-delta' or bundle.native_columns then
               local plan={}
               for key,value in pairs(root.input.plan) do plan[key]=value end
               local col=plan.where.left.output_name
@@ -336,24 +339,37 @@ function M.emit(ir, ctx)
       end
       local native,frame,target
       local delta_builder=clean and profile=='minio-delta'
-      if graph.source_kind=='data_step' and tables and (not bound or delta_builder) then
-        native,frame=data.dataframe(graph,delta_builder and emission_context or ctx,tables)
-        if delta_builder and native then
-          native[#native]=nil
-          target=root.target.name
-        else frame=nil end
-      elseif delta_builder and root then
+      local columns=delta_builder or bundle.native_columns
+      if graph.source_kind=='data_step' and tables and (not bound or columns) then
+        if ctx.options.spark_fidelity=='idiomatic' and not ctx.options.spark_stage_run_id and
+            ctx.options.spark_output_policy~='replace' then
+          native=require('sas2pyspark.transpilers.idiomatic').emit(graph,emission_context,tables)
+        end
+        if not native then
+          native,frame=data.dataframe(graph,columns and emission_context or ctx,tables)
+          if delta_builder and native then
+            native[#native]=nil
+            target=root.target.name
+          else frame=nil end
+        end
+      elseif columns and root and ctx.options.spark_output_policy~='replace' then
         local query=root.kind=='RelationalQuery' and root or root.input
         if query and query.kind=='RelationalQuery' then
           native,frame=dataframe_query.emit(query.plan,emission_context,tables and tables[1])
           if native then
             if root.kind=='Emit' then
               target=table.concat(tables[1].name_parts,'.')
+              if not delta_builder then
+                local parts={}
+                for i,part in ipairs(tables[1].name_parts) do parts[i]=ctx.dialect.quote_identifier(part) end
+                native[#native+1]=python.write(ctx,frame,target,table.concat(parts,'.'))
+              end
             elseif root.macro_capture then
               local macro=root.macro_capture_name or 'value'
               local name='macro_'..macro:gsub('[^%w_]','_')..'_'..root.macro_capture
               native[#native+1]='# SELECT INTO :'..macro
               native[#native+1]=name..' = '..frame..'.first()[0]'
+              if bundle.native_columns then native[#native+1]='macro_numbers['..root.macro_capture..'] = '..name end
               native[#native+1]='macro_values['..root.macro_capture..'] = numeric_sql('..name..')'
             elseif not root.noprint then
               native[#native+1]='queries.append('..frame..')'
@@ -361,7 +377,7 @@ function M.emit(ir, ctx)
           end
         end
       end
-      if clean and (profile=='minio-hive' or profile=='minio-delta') and graph.source_kind=='data_step' and #graph.roots>1 and
+      if not native and clean and (profile=='minio-hive' or profile=='minio-delta') and graph.source_kind=='data_step' and #graph.roots>1 and
           bundle.macro_parameters and not ctx.options.spark_stage_run_id then
         local staged={}
         for key,value in pairs(emission_context) do staged[key]=value end
@@ -369,7 +385,7 @@ function M.emit(ir, ctx)
         local alternative=data.emit(graph,staged)
         if alternative then native=shared_step(alternative,bundle,profile,write_query) or native end
       end
-      if bundle.macro_parameters and is_sort and (graph.origin.span.macro_call or delta_builder) and tables then
+      if (bundle.macro_parameters or bundle.native_columns and ctx.options.spark_output_policy~='replace') and is_sort and (graph.origin.span.macro_call or columns) and tables then
         local helper,name
         native,helper,name=sort.macro_dataframe(root.input.plan,
           graph.origin.span.macro_call or 'sort_'..index,tables[1],ctx)

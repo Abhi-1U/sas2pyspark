@@ -92,7 +92,10 @@ local function parse(source, path)
     if group.names[key] then fail('Duplicate column '..name..' for '..dataset) end
     if group.positions[varnum] then fail('Duplicate VARNUM '..varnum..' for '..dataset) end
     group.names[key],group.positions[varnum]=true,true
+    local nullable
+    if trim(row.nullable or ''):lower()=='false' then nullable=false end
     group.columns[#group.columns+1]={
+      nullable=nullable,
       name=name,type=storage,length=length,varnum=varnum,
       semantic_kind=({date='date',datetime='datetime',time='time'})[declared_type],
       format=optional(row.format),informat=optional(row.informat),

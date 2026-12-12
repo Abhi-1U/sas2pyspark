@@ -265,6 +265,71 @@ To run the same test on MinIO, add the matching S3A JARs and set
 and removes its own unique subdirectory. Use an isolated Spark catalog for this
 test.
 
+### Choosing PySpark fidelity
+
+`--spark-fidelity strict` is the default. It preserves the existing code
+generator and profile defaults. Select `idiomatic` to generate native Spark
+Columns for supported DATA steps, PROC SQL and PROC SORT. Install the current
+runtime with `python3 -m pip install .` on the Spark environment. The idiomatic
+Hive and Delta jobs import their session and writer helpers from this package.
+
+```sh
+lua cli/sas2pyspark --input program.sas --schema inputs.csv --target pyspark \
+  --spark-profile minio-delta --spark-fidelity idiomatic --output generated.py
+```
+
+The Lua equivalent is `{dialect='pyspark', spark_profile='minio-delta',
+spark_fidelity='idiomatic'}`. Use the option names below with underscores
+instead of hyphens for Lua. The existing Lua `strict` boolean controls SAS
+diagnostics independently. Fidelity options apply to PySpark Python jobs.
+Idiomatic emission uses clean formatting and rejects explicit `raw` style.
+
+| Option | Strict default | Idiomatic default | Effect |
+| --- | --- | --- | --- |
+| `--spark-rounding` | `strict` | `idiomatic` | Use SAS fuzzing or Spark half-up rounding for powers of ten from 1e-15 to 1e15. |
+| `--spark-arithmetic` | `strict` | `idiomatic` | Keep finite-result guards or use native Column arithmetic and `F.try_divide`. |
+| `--spark-write-order` | `preserve` | `skip` | Omit eligible final PROC SORT and PROC SQL write sorts. Keep survivor selection, window ordering and ordered result queries. |
+
+For example, `--spark-fidelity idiomatic --spark-rounding strict` keeps SAS
+ROUND for monetary calculations. These overrides are per construct across
+the job. Decimal ties near a rounding boundary and overflow can differ.
+Native arithmetic can yield infinity or NaN. Driver parameters are checked
+at runtime so overrides such as `--sas-unit 0.03` use SAS rounding for an
+arbitrary multiple. Column-valued units and retained rounded folds keep
+their SAS helpers.
+
+The compiler walks typed variable versions before generating Python. It
+removes unused assignments, propagates copies, shares repeated expressions,
+and folds recognized IF/ELSE chains into `F.when` ladders. Compatible outputs
+share a persisted projection with cleanup in `finally`. Left MERGE on numeric
+keys uses a null-safe join and checks undeclared lookup uniqueness. Other
+shapes can use the existing DataFrame and Spark SQL paths. SQL fallbacks
+retain their stricter expression semantics. See the [SHOP examples](examples/shop_idiomatic/README.md).
+
+For direct SET inputs the schema CSV can include `nullable=false` on known
+non-null columns. Alternatively supply `--observation-order order.csv` with
+pipe-separated column names. For example, the following declares a unique
+order ID and two non-null columns.
+
+```csv
+dataset,nonnull,unique_by
+work.orders,order_id|quantity,order_id
+```
+
+These are trusted facts. A unique key alone does not define observation
+order. Keep the existing `sequence` and `sorted_by` metadata where positional
+logic requires it. Never infer non-nullness from a sample.
+
+Run `PYTHONPATH=. python3 tests/integration/spark_idiomatic.py` on a machine
+with Lua and PySpark to compare the two modes on seed rows, duplicates,
+NULLs, ties, large numbers and empty input. To split compilation and
+execution, use `--generate DIR` and then `--jobs DIR` on Spark. The fixture
+checks money within half a cent, permits NULL in place of nonfinite values
+and otherwise compares exactly. Add `--candidate reviewed.py` to check a
+trusted hand-written or model-proposed `run(spark)` for the same fixture.
+Compilation is deterministic and makes no model calls. Tests execute candidate
+code locally and fail on mismatches. They do not install a candidate.
+
 ### Clean Spark output
 
 Set `--spark-code-style clean` or pass `spark_code_style = 'clean'` to Lua.

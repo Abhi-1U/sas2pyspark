@@ -335,7 +335,9 @@ function M.emit(ir, ctx)
         project=function(i,name,value) return d.project_output_field(target,i,name,value) end
       end
     end
-    local query = parenthesized_select(ir, ctx, not is_sqlserver or type(d.create_table_as)=="function",project)
+    local ordered=not is_sqlserver or type(d.create_table_as)=="function"
+    if ctx.options and ctx.options.spark_write_order=='skip' and not ir.output_order_contract then ordered=false end
+    local query = parenthesized_select(ir, ctx, ordered,project)
     local statement
     if project then
       statement=create(target,query)
@@ -391,7 +393,7 @@ function M.macro_dataframe(plan,macro,schema,ctx)
   local name='macro_'..macro
   local sequence={}
   if plan.nodupkey then
-    if ctx.options.spark_profile~='minio-delta' or ctx.options.spark_code_style~='clean' or
+    if (ctx.options.spark_profile~='minio-delta' and not ctx.options.native_columns) or ctx.options.spark_code_style~='clean' or
         not plan.nodupkey_partition_validated or not plan.dedup_first_in_input_order then return end
     local stable=plan.stable_sequence
     if not stable or not stable.unique or not stable.nonnull or not stable.represents_input_order then return end
@@ -401,6 +403,32 @@ function M.macro_dataframe(plan,macro,schema,ctx)
     end
     if #sequence==0 then return end
     name=name..'_first'
+  end
+  if ctx.options.native_columns then
+    local source=quote_name(plan.source.name,ctx.dialect)
+    local lines={'rows = spark.table('..py.literal(source)..')'}
+    local function cols(keys)
+      local result={}
+      for i,key in ipairs(keys) do result[i]='F.col('..key..')' end
+      return table.concat(result,', ')
+    end
+    if plan.nodupkey then
+      local rank=py.literal(plan.window_column)
+      lines[#lines+1]='survivors = Window.partitionBy('..cols(keys)..').orderBy('..cols(sequence)..')'
+      lines[#lines+1]='rows = rows.withColumn('..rank..', F.row_number().over(survivors))'
+      lines[#lines+1]='rows = rows.filter(F.col('..rank..') == 1)'
+    end
+    if ctx.options.spark_write_order~='skip' or plan.output_order_contract then
+      lines[#lines+1]='rows = rows.orderBy('..cols(keys)..')'
+    end
+    local fields={}
+    for i,c in ipairs(schema.columns) do
+      fields[i]='F.col('..py.literal(ctx.dialect.quote_identifier(c.name))..').cast('..
+        py.literal(c.spark_type:lower())..').alias('..py.literal(c.name)..')'
+    end
+    lines[#lines+1]='rows = '..py.call('rows.select',fields)
+    lines[#lines+1]=py.write(ctx,'rows',name_of(plan.target.name),quote_name(plan.target.name,ctx.dialect))
+    return lines
   end
   local preamble='def '..name..[=[(frame: DataFrame, by: List[str], columns: Dict[str, str]) -> DataFrame:
     """Sort by ascending SAS keys and project the declared output types."""
@@ -412,9 +440,10 @@ function M.macro_dataframe(plan,macro,schema,ctx)
     frame = frame.withColumn(rank, F.row_number().over(window)).filter(F.col(rank) == 1).drop(rank)
 ]=]
   end
-  local helper=preamble..[=[
+  local skip=ctx.options.spark_write_order=='skip' and not plan.output_order_contract
+  local helper=preamble..(skip and '    return frame' or [=[
     ordered = frame.orderBy(*(F.col(key).asc_nulls_first() for key in by))
-    return ordered.select(*(
+    return ordered]=])..[=[.select(*(
         F.col("`" + col.replace("`", "``") + "`").cast(dtype).alias(col)
         for col, dtype in columns.items()
     ))

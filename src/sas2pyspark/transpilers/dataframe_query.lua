@@ -18,6 +18,10 @@ function M.emit(query,ctx,table_schema,options)
     return dialect.quote_identifier(name)
   end
   local function column(name,alias)
+    if ctx.options.native_columns and name:match('^[%a_][%w_]*$') and
+        (not alias or alias:match('^[%a_][%w_]*$')) then
+      return 'F.col('..py.literal((alias and alias..'.' or '')..name)..')'
+    end
     return 'F.col('..py.literal((alias and quote(alias)..'.' or '')..quote(name))..')'
   end
   local function frame(label,value)
@@ -27,6 +31,8 @@ function M.emit(query,ctx,table_schema,options)
     return name
   end
   local function call(name,args) return py.call(name,args) end
+  local fuse=ctx.options.native_columns and table_schema and not query.distinct and
+    (#(query.order_by or {})==0 or ctx.options.spark_write_order=='skip')
   local emit
   local function source(from)
     if not from then return frame('source','spark.range(1).drop("id")') end
@@ -119,6 +125,7 @@ function M.emit(query,ctx,table_schema,options)
       if not value then return end
       if dependencies[i] then
         local name='calculated_'..names[i]:lower():gsub('[^%w_]','_')
+        if ctx.options.native_columns then name='derived_'..names[i]:lower():gsub('^calculated_',''):gsub('[^%w_]','_') end
         while reserved[name] do name=name..'_' end
         reserved[name]=true
         current=frame('calculated',call(current..'.withColumn',{py.literal(name),value}))
@@ -130,7 +137,15 @@ function M.emit(query,ctx,table_schema,options)
         if not key_name then stats[#stats+1]='('..value..').alias('..py.literal(names[i])..')' end
         value=column(key_name or names[i])
       end
-      fields[i]='('..value..').alias('..py.literal(names[i])..')'
+      if q==query and fuse then
+        local output=table_schema.columns[i]
+        if not output then return end
+        fields[i]=value..'.cast('..py.literal(output.spark_type:lower())..').alias('..py.literal(output.name)..')'
+      elseif ctx.options.native_columns and node.kind=='identifier' and identifier(node)==names[i] then
+        fields[i]=value
+      else
+        fields[i]='('..value..').alias('..py.literal(names[i])..')'
+      end
     end
     if #groups>0 then
       if #stats==0 then return end
@@ -138,7 +153,8 @@ function M.emit(query,ctx,table_schema,options)
     end
     current=frame('selected',call(current..'.select',fields))
     if q.distinct then current=frame('distinct_rows',current..'.distinct()') end
-    if #(q.order_by or {})>0 then
+    local skip_sort=q==query and table_schema and ctx.options.spark_write_order=='skip'
+    if not skip_sort and #(q.order_by or {})>0 then
       local order={}
       for i,key in ipairs(q.order_by) do
         local name,qualifier=identifier(key.expr)
@@ -160,7 +176,7 @@ function M.emit(query,ctx,table_schema,options)
 
   local current,names=emit(query)
   if not current then return end
-  if table_schema then
+  if table_schema and not fuse then
     local fields={}
     for i,output in ipairs(table_schema.columns) do
       if not names[i] then return end

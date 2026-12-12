@@ -63,7 +63,14 @@ function M.output_call(profile,frame,name)
   return M.call('write_output',args)
 end
 
-function M.emit(steps,clean,runtime,profile,macros,helpers,functions,patterns,temporary_views)
+function M.write(ctx,frame,name,quoted)
+  local profile=ctx.options.spark_profile
+  if profile=='minio-delta' or profile=='minio-hive' then return M.output_call(profile,frame,name) end
+  return frame..'.write.format('..M.literal(ctx.options.spark_table_provider or 'parquet')..
+    ').mode("error").saveAsTable('..M.literal(quoted)..')'
+end
+
+function M.emit(steps,clean,runtime,profile,macros,helpers,functions,patterns,temporary_views,native_columns)
   local deployment=profile=='minio-hive' or profile=='minio-delta'
   local delta=profile=='minio-delta'
   local lines={'from pyspark.sql import functions as F', '', '',
@@ -88,9 +95,18 @@ from sas_runtime import SasSession%s
 from sas_runtime import functions as SAS
 
 
-]=]):format(clean and ', Window' or '',clean and '' or ', create_delta_session as create_session')..block or
-      require('sas2pyspark.transpilers.minio_hive')(block,clean)
-    if delta and clean then
+]=]):format(clean and ', Window' or '',clean and not native_columns and '' or ', create_delta_session as create_session')..block or
+      native_columns and [=[
+import json
+import os
+from typing import Dict, List, Optional
+
+from pyspark.sql import DataFrame, SparkSession, functions as F
+from sas_runtime.hive import create_session, write_output
+
+
+]=]..block or require('sas2pyspark.transpilers.minio_hive')(block,clean)
+    if delta and clean and not native_columns then
       preamble=preamble..[=[# %% Spark and MinIO connection
 def create_session() -> SparkSession:
     """Connect to Delta Lake using the settings for this job."""
@@ -167,6 +183,7 @@ def create_session() -> SparkSession:
   end
   if runtime then
     table.insert(lines,1,'import math')
+    if native_columns then lines[#lines+1]='    macro_numbers = {}' end
     lines[#lines+1]='    macro_values = {}'
     lines[#lines+1]=''
     lines[#lines+1]=deployment and '    def numeric_sql(value: Optional[float]) -> str:' or '    def numeric_sql(value):'
@@ -178,6 +195,10 @@ def create_session() -> SparkSession:
     lines[#lines+1]='            raise ValueError("SELECT INTO requires a finite SAS number")'
     lines[#lines+1]='        return "CAST(" + repr(number) + " AS DOUBLE)"'
     lines[#lines+1]=''
+  end
+  if native_columns and not delta then
+    table.insert(lines,1,'from pyspark.sql import Window')
+    if not functions then table.insert(lines,1,'from sas_runtime import functions as SAS') end
   end
   if functions then
     if not delta then table.insert(lines,1,'from sas_runtime import functions as SAS') end

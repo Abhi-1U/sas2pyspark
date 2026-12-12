@@ -114,6 +114,7 @@ local function columns_for(name, node, ctx)
     columns[i]={name=ctx.options.preserve_source_names and field.name or key, source_name=field.name,
       type={kind=kind,length=length,semantic_kind=semantic_kind,representation=semantic_kind and 'sas' or nil},
       attributes={format=field.format,informat=field.informat,length=length}}
+    if ctx.options.native_columns and field.nullable==false then columns[i].attributes.nonnull=true end
   end
   return columns
 end

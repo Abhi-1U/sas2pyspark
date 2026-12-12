@@ -23,6 +23,10 @@ Usage: sas2pyspark --input program.sas --schema schema.csv --target pyspark --ou
       --spark-profile PROFILE    minio-delta, minio-hive (default), or generic (embedded)
       --spark-table-provider NAME parquet (default) or iceberg
       --spark-loop-strategy MODE  fold (default) or auto (expand independent loops)
+      --spark-fidelity MODE      strict (default) or idiomatic PySpark
+      --spark-rounding MODE      strict or idiomatic for ROUND
+      --spark-arithmetic MODE    strict or idiomatic for arithmetic
+      --spark-write-order MODE   preserve or skip terminal sorts
       --spark-code-style MODE    raw (default) or clean (compact Spark code and formatted SQL)
       --spark-stage-run-id ID    Opt in to sharing eligible MERGE outputs
       --spark-output-policy MODE create (default) or replace (Iceberg catalog)
@@ -42,6 +46,10 @@ local flags = {
   ['--output-format']='output_format',
   ['--compiler-root']='compiler_root', ['--spark-table-provider']='spark_table_provider',
   ['--spark-profile']='spark_profile', ['--spark-loop-strategy']='spark_loop_strategy',
+  ['--spark-fidelity']='spark_fidelity',
+  ['--spark-rounding']='spark_rounding',
+  ['--spark-arithmetic']='spark_arithmetic',
+  ['--spark-write-order']='spark_write_order',
   ['--spark-code-style']='spark_code_style',
   ['--spark-stage-run-id']='spark_stage_run_id', ['--spark-output-policy']='spark_output_policy',
 }
@@ -83,6 +91,7 @@ local function parse_args()
     if not options.verify_schema then fail('--actual-schema requires --verify-schema') end
     for _, key in ipairs({'input', 'schema', 'observation_order', 'transpose_domains', 'target', 'output', 'output_format',
       'datalines_dir', 'datalines_uri',
+      'spark_fidelity', 'spark_rounding', 'spark_arithmetic', 'spark_write_order',
       'spark_profile', 'spark_table_provider', 'spark_loop_strategy', 'spark_code_style', 'spark_stage_run_id', 'spark_output_policy',
       'collapse'}) do
       if options[key] then fail('--actual-schema cannot be combined with compilation options') end
@@ -106,6 +115,8 @@ local function parse_args()
     end
   end
   local python_job=options.target=='pyspark' and (not options.output_format or options.output_format=='python')
+  if (options.spark_fidelity or options.spark_rounding or options.spark_arithmetic or options.spark_write_order)
+      and not python_job then fail('Spark fidelity options require PySpark Python output') end
   if options.spark_profile and not python_job then fail('--spark-profile requires PySpark Python output') end
   if python_job and not options.spark_profile and options.spark_table_provider~='iceberg'
       and not options.spark_stage_run_id and not options.spark_output_policy then
@@ -335,6 +346,10 @@ local function run(options)
     transpose_domains = options.transpose_domains and metadata.transpose(read_file(options.transpose_domains),options.transpose_domains),
     expected_schema = expected,
     check_merge_uniqueness = options.target == 'spark' or options.target == 'pyspark',
+    spark_fidelity = options.spark_fidelity,
+    spark_rounding = options.spark_rounding,
+    spark_arithmetic = options.spark_arithmetic,
+    spark_write_order = options.spark_write_order,
     spark_profile = options.spark_profile,
     spark_table_provider = options.spark_table_provider,
     spark_loop_strategy = options.spark_loop_strategy,

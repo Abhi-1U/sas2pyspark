@@ -1,0 +1,175 @@
+--- Bind immutable SSA versions to Python Column expressions. All references
+--- resolve against the same input, even when SAS overwrites a source column.
+local ir=require('sas2pyspark.ir.idiomatic')
+local py=require('sas2pyspark.transpilers.python')
+local expr=require('sas2pyspark.transpilers.dataframe_expressions')
+local symbols=require('sas2pyspark.semantic.symbols')
+local M={}
+local lit=py.literal
+
+local function column(name)
+  if not name:match('^[%a_][%w_]*$') then name='`'..name:gsub('`','``')..'`' end
+  return 'F.col('..lit(name)..')'
+end
+
+local function table_name(ctx,name)
+  local parts={}
+  for part in name:gmatch('[^.]+') do parts[#parts+1]=ctx.dialect.quote_identifier(part) end
+  return table.concat(parts,'.')
+end
+
+-- Only a proven left match on numeric keys can use the direct join template.
+-- The marker distinguishes a matched NULL key from an absent lookup row.
+local function merge(node,ctx,lines,refs,live)
+  local plan=node.plan
+  if not plan.left_only or plan.left_marker or #node.inputs~=2 then return end
+  local keys,fields={},{}
+  for i,scan in ipairs(node.inputs) do
+    if scan.kind~='Scan' then return end
+    local side=i==1 and 'master' or 'lookup'
+    local projection={}
+    for _,c in ipairs(scan.columns) do
+      local name=c.source_name or c.name
+      if name:lower()=='__matched' then return end
+      projection[#projection+1]=column(name)
+      fields[c.version_id]=side..'['..lit(name)..']'
+    end
+    lines[#lines+1]=side..' = '..py.call('spark.table('..lit(table_name(ctx,scan.dataset))..').select',projection)
+  end
+  local tests={}
+  for i,key in ipairs(plan.keys) do
+    if key.type.kind~='numeric' then return end
+    keys[i]=fields[key.right]
+    tests[i]=fields[key.left]..'.eqNullSafe('..keys[i]..')'
+  end
+  if plan.check_right_unique then
+    lines[#lines+1]='SAS.assert_unique(lookup, ['..table.concat(keys,', ')..'], '..lit(plan.check_right_unique)..')'
+  end
+  lines[#lines+1]='lookup = lookup.withColumn("__matched", F.lit(1.0))'
+  lines[#lines+1]='rows = '..py.call('master.join',{'lookup',table.concat(tests,' & '),'"left"'})
+  for _,f in ipairs(plan.fields) do
+    local value=fields[f.left or f.right]
+    if not f.left and f.target.type.kind=='character' then
+      value='F.when(lookup["__matched"].isNull(), '..lit(string.rep(' ',f.target.type.length))..').otherwise('..value..')'
+    end
+    refs[f.target.version_id]=value
+  end
+  for i,flag in pairs(plan.markers or {}) do
+    if live[flag.version_id] then
+      if i==2 then ctx.predicates[flag.version_id]='lookup["__matched"].isNotNull()' end
+      refs[flag.version_id]=i==1 and 'F.lit(1.0)' or 'F.coalesce(lookup["__matched"], F.lit(0.0))'
+    end
+  end
+  return true
+end
+
+function M.emit(graph,context,tables)
+  local plan=ir.plan(graph,tables)
+  if not plan then return end
+  local ctx=setmetatable({nonnull={},predicates={}},{__index=context})
+  local lines,refs,seen,names={},{},{},{}
+  local source=plan.source
+  if source.kind=='Scan' then
+    local metadata=ctx.options.observation_order
+    local facts=type(metadata)=='table' and (metadata[symbols.dataset_key(source.dataset)]
+      or metadata[source.dataset:lower()] or metadata) or {}
+    local known={}
+    if type(facts.nonnull)=='table' then
+      for _,name in ipairs(facts.nonnull) do known[name:lower()]=true end
+    end
+    if facts.key and facts.stable and facts.unique and facts.source=='metadata' then
+      known[facts.key:lower()]=true
+    end
+    lines[1]='rows = spark.table('..lit(table_name(ctx,source.dataset))..')'
+    for _,c in ipairs(source.columns) do
+      local name=c.source_name or c.name
+      refs[c.version_id]=column(name)
+      ctx.nonnull[c.version_id]=known[name:lower()] or (c.attributes and c.attributes.nonnull)
+    end
+  elseif source.kind=='OneRow' then
+    lines[1]='rows = spark.range(1)'
+  elseif source.kind~='MatchMerge' or not merge(source,ctx,lines,refs,plan.live) then return end
+  local function resolve(node) return refs[node.version_id] end
+  local function bind(step)
+    local flag=step.name=='IF condition' and step.expr.kind=='conditional'
+    local value=(flag and expr.predicate or expr.emit)(step.expr,ctx,resolve)
+    if not value then return end
+    local ref=seen[value]
+    if not ref and (step.expr.kind=='variable' or step.expr.kind=='missing') then ref=value end
+    if not ref then
+      local stem='col_'..step.name:lower():gsub('[^%w_]','_')
+      local i=1
+      ref=stem
+      while names[ref] do i=i+1;ref=stem..'_'..i end
+      names[ref]=true
+      lines[#lines+1]=ref..' = '..value
+      seen[value]=ref
+    end
+    if flag then
+      ctx.predicates[step.id]=ref
+      refs[step.id]='F.when('..ref..', 1.0).otherwise(0.0)'
+    else
+      refs[step.id]=ref
+    end
+    return true
+  end
+  for _,step in ipairs(plan.steps) do
+    if step.filter then
+      local test=expr.predicate(step.filter,ctx,resolve)
+      if not test then return end
+      lines[#lines+1]='rows = '..py.call('rows.filter',{test})
+    elseif step.used and not bind(step) then return end
+  end
+  local shared=#graph.roots>1
+  local projections,guards,outputs,aliases,reserved={},{},{},{},{}
+  for i in ipairs(graph.roots) do reserved['emit_'..i]=true end
+  for i,root in ipairs(graph.roots) do
+    local fields={}
+    for j,c in ipairs(root.input.columns) do
+      local value=resolve(c)
+      if not value then return end
+      local output=tables[i].columns[j]
+      local key=c.version_id
+      if shared then
+        if not aliases[key] then
+          local alias=c.source_name or c.name
+          while reserved[alias:lower()] do alias=alias..'_' end
+          reserved[alias:lower()]=true
+          outputs[#outputs+1]=value..'.alias('..lit(alias)..')'
+          aliases[key]=column(alias)
+        end
+        value=aliases[key]
+      end
+      fields[j]=value..'.cast('..lit(output.spark_type:lower())..').alias('..lit(output.name)..')'
+    end
+    if root.guard then
+      local test=expr.predicate(root.guard,ctx,resolve)
+      if not test then return end
+      if shared then
+        local alias='emit_'..i
+        outputs[#outputs+1]=test..'.alias('..lit(alias)..')'
+        test=column(alias)
+      end
+      guards[i]=test
+    end
+    projections[i]=fields
+  end
+  if shared then
+    lines[#lines+1]='shared = '..py.call('rows.select',outputs)..'.persist()'
+    lines[#lines+1]='try:'
+  end
+  local function add(line)
+    lines[#lines+1]=shared and ('    '..line:gsub('\n','\n    ')) or line
+  end
+  for i,root in ipairs(graph.roots) do
+    local name=root.target.name
+    local frame=shared and 'shared' or 'rows'
+    if guards[i] then frame=py.call(frame..'.filter',{guards[i]}) end
+    local result='df_'..name:lower():gsub('[^%w_]','_')
+    add(result..' = '..py.call(frame..'.select',projections[i]))
+    add(py.write(ctx,result,name,table_name(ctx,name)))
+  end
+  if shared then lines[#lines+1]='finally:\n    shared.unpersist()' end
+  return lines
+end
+return M

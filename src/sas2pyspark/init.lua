@@ -34,6 +34,10 @@
 ---@field spark_profile? 'minio-delta'|'minio-hive'|'generic' @PySpark deployment profile.
 ---@field spark_table_provider? 'parquet'|'iceberg' @Data source for Spark CTAS.
 ---@field spark_loop_strategy? 'fold'|'auto' @Enable independent loop expansion with auto.
+---@field spark_fidelity? 'strict'|'idiomatic'
+---@field spark_rounding? 'strict'|'idiomatic'
+---@field spark_arithmetic? 'strict'|'idiomatic'
+---@field spark_write_order? 'preserve'|'skip'
 ---@field spark_code_style? 'raw'|'clean' @Select compact Spark emission and readable layout.
 ---@field spark_datalines_uri? string @Runtime directory for emitted DATALINES CSV artifacts.
 ---@field spark_stage_run_id? string @Unique run ID for shared Spark MERGE staging.
@@ -91,6 +95,7 @@ local OPTION_KEYS = {
   observation_order=true, transpose_domains=true, check_merge_uniqueness=true, support_level_max=true, preserve_source_names=true,
   best_effort=true, stop_after=true, on_phase=true, clock=true, modules=true,
   spark_profile=true, spark_table_provider=true, spark_loop_strategy=true, spark_code_style=true,
+  spark_fidelity=true, spark_rounding=true, spark_arithmetic=true, spark_write_order=true,
   spark_datalines_uri=true,
   spark_stage_run_id=true, spark_output_policy=true,
 }
@@ -117,6 +122,24 @@ local function normalize(base, overrides)
     end
   end
   assert(type(options.dialect) == 'string' and options.dialect ~= '', 'dialect must be a nonempty string')
+  if options.spark_fidelity or options.spark_rounding or options.spark_arithmetic or options.spark_write_order then
+    assert(options.dialect=='pyspark','Spark fidelity options require PySpark')
+    for _,key in ipairs({'spark_fidelity','spark_rounding','spark_arithmetic'}) do
+      local mode=options[key]
+      assert(mode==nil or mode=='strict' or mode=='idiomatic','invalid '..key)
+    end
+    local order=options.spark_write_order
+    assert(order==nil or order=='preserve' or order=='skip','invalid spark_write_order')
+    local mode=options.spark_fidelity or 'strict'
+    options.spark_rounding=options.spark_rounding or mode
+    options.spark_arithmetic=options.spark_arithmetic or mode
+    options.spark_write_order=order or (mode=='idiomatic' and 'skip' or 'preserve')
+    if mode=='idiomatic' or options.spark_rounding=='idiomatic' or options.spark_arithmetic=='idiomatic' then
+      assert(options.spark_code_style~='raw','idiomatic PySpark requires clean code style')
+      options.spark_code_style='clean'
+      options.native_columns=true
+    end
+  end
   assert(options.spark_profile==nil or options.spark_profile=='generic' or
     options.spark_profile=='minio-hive' or options.spark_profile=='minio-delta',
     'invalid spark_profile')
@@ -316,7 +339,8 @@ end
 ---@param options? Sas2PySparkOptions
 ---@return table
 function M.new(options)
-  return setmetatable({ _options = normalize(nil, options) }, Compiler)
+  normalize(nil, options)
+  return setmetatable({ _options = copy(options) }, Compiler)
 end
 
 return M
