@@ -392,7 +392,11 @@ function M.emit(ir, ctx)
         local alternative=data.emit(graph,staged)
         if alternative then native=shared_step(alternative,bundle,profile,write_query) or native end
       end
-      if (bundle.macro_parameters or bundle.native_columns and ctx.options.spark_output_policy~='replace') and is_sort and (graph.origin.span.macro_call or columns) and tables then
+      if is_sort and root.input.plan.dupout then
+        if profile=='minio-delta' or profile=='minio-hive' or ctx.options.spark_output_policy~='replace' then
+          native=sort.split_dataframe(root.input.plan,result.ranked,tables,emission_context)
+        end
+      elseif (bundle.macro_parameters or bundle.native_columns and ctx.options.spark_output_policy~='replace') and is_sort and (graph.origin.span.macro_call or columns) and tables then
         local helper,name
         native,helper,name=sort.macro_dataframe(root.input.plan,
           graph.origin.span.macro_call or 'sort_'..index,tables[1],ctx)

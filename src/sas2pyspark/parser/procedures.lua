@@ -145,7 +145,7 @@ local function parse_options(s, toks, from, to, spec, diagnostics, context)
       if eq then
         j=i+2
         -- One option value may be parenthesized, or consist of dot-qualified names.
-        if toks[j] and (k=='DATA' or k=='OUT' or k=='BASE') then
+        if toks[j] and (k=='DATA' or k=='OUT' or k=='BASE' or k=='DUPOUT') then
           local ref,after,issues=datastep.parse_dataset_ref(s,toks[j].start)
           for _,issue in ipairs(issues) do diagnostics[#diagnostics+1]=issue end
           if ref then

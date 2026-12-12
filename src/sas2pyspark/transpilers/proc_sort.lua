@@ -241,10 +241,10 @@ local function parenthesized_select(ir, ctx, include_order, project)
         table.concat(comparisons,' AND ')..') THEN 1 ELSE 0 END'
     end
     local inner='SELECT *, '..window..' AS '..alias..' FROM '..input..qualifier
+    local ordering=include_order and (" ORDER BY " .. window_order) or ""
     return "SELECT " .. projection .. " FROM (" .. inner .. ") AS " ..
       (ir.source.alias and column_sql({raw=ir.source.alias},ctx) or column_sql("_sas_sort_ranked", ctx))..
-      " WHERE " .. alias .. " = 1" ..
-      (include_order and (" ORDER BY " .. window_order) or "")
+      " WHERE " .. alias .. (ir.duplicates and " <> 1" or " = 1") .. ordering, inner .. ordering
   end
   if #order>0 then
     local alias=ir.source.alias
@@ -257,7 +257,7 @@ local function parenthesized_select(ir, ctx, include_order, project)
 end
 
 --- Emit an authoritative statement bundle, or nil plus diagnostics.
-function M.emit(ir, ctx)
+local function emit_one(ir, ctx)
   if type(ir)~="table" or type(ctx)~="table" or type(ctx.dialect)~="table" then
     return fail(ir, "SQL-SORT-001", "PROC SORT requires validated IR and dialect context")
   end
@@ -312,6 +312,7 @@ function M.emit(ir, ctx)
   end
   -- Internal invariants are tested explicitly; caller must not emit debug SQL
   -- if one is violated. Catch only invariant failures and convert to diagnostics.
+  local ranked
   local ok, result = pcall(function()
     local is_sqlserver = ({sqlserver=true, sql_server=true, mssql=true})[
       type(d.name)=="string" and d.name:lower() or ""]
@@ -337,7 +338,8 @@ function M.emit(ir, ctx)
     end
     local ordered=not is_sqlserver or type(d.create_table_as)=="function"
     if ctx.options and ctx.options.spark_write_order=='skip' and not ir.output_order_contract then ordered=false end
-    local query = parenthesized_select(ir, ctx, ordered,project)
+    local query
+    query,ranked = parenthesized_select(ir, ctx, ordered,project)
     local statement
     if project then
       statement=create(target,query)
@@ -369,8 +371,47 @@ function M.emit(ir, ctx)
     sequence_available = ir.preserve_sequence==true,
   }
   return {statements=statements, sql=table.concat(statements, ";\n"),
-          output=ir.target.name, order_metadata=metadata,
+          output=ir.target.name, order_metadata=metadata,ranked=ranked,
           authoritative=true, warnings={}}, {}
+end
+
+function M.emit(ir,ctx)
+  local result,issues=emit_one(ir,ctx)
+  if not result or not ir.dupout then return result,issues end
+  local duplicate={}
+  for key,value in pairs(ir) do duplicate[key]=value end
+  for key,value in pairs(ir.dupout) do duplicate[key]=value end
+  local other,errors=emit_one(duplicate,ctx)
+  if not other then return nil,errors end
+  for _,statement in ipairs(other.statements) do
+    result.statements[#result.statements+1]=statement
+  end
+  result.sql=table.concat(result.statements,";\n")
+  return result,issues
+end
+
+-- Materialize the shared window once. Only the output projections can drop
+-- the sequence or rename a BY key. Never leak the helper into either dataset.
+function M.split_dataframe(plan,ranked,tables,ctx)
+  local py=require('sas2pyspark.transpilers.python')
+  local output=require('sas2pyspark.dialects.spark_output')
+  local d=ctx.dialect
+  local lines={'ranked_rows = '..py.call('spark.sql',{py.sql_string(ranked,false)})..'.persist()', 'try:'}
+  for i,branch in ipairs{plan,plan.dupout} do
+    local fields={}
+    for j,col in ipairs(branch.columns) do
+      fields[j]=py.literal(output.field(d,d.quote_identifier(col.raw),tables[i].columns[j]))
+    end
+    local predicate=d.quote_identifier(plan.window_column)..(branch.duplicates and ' <> 1' or ' = 1')
+    local frame=branch.duplicates and 'duplicate_rows' or 'kept_rows'
+    local selection=py.call('ranked_rows.filter('..py.literal(predicate)..').selectExpr',fields)
+    lines[#lines+1]='    '..frame..' = '..selection:gsub('\n','\n    ')
+    local name=branch.target.name
+    lines[#lines+1]='    '..py.write(ctx,frame,name,quote_name(name,d)):gsub('\n','\n    ')
+  end
+  lines[#lines+1]='finally:'
+  lines[#lines+1]='    ranked_rows.unpersist()'
+  return lines
 end
 
 -- A complete macro invocation that lowers to a simple ascending PROC SORT can

@@ -664,22 +664,29 @@ local function order_metadata(name,node,ctx)
 end
 
 local function sort_statement(ast,ctx)
-  local refs,mode,equals={}
+  local refs,mode,equals,tagsort={}
   for _,option in ipairs(ast.options) do
     local name=option.name.key
-    if (name=='DATA' or name=='OUT') and not refs[name] and option.dataset then
+    if (name=='DATA' or name=='OUT' or spark(ctx) and name=='DUPOUT') and not refs[name] and option.dataset then
       refs[name]=option.dataset
     elseif spark(ctx) and option.kind=='ProcOption' and not mode and
         (name=='NODUPKEY' or name=='NODUP' or name=='NODUPRECS') then
       mode=name=='NODUPKEY' and 'key' or 'record'
+    elseif spark(ctx) and name=='TAGSORT' and not tagsort and option.kind=='ProcOption' then
+      tagsort=true
+      ctx.report({code='SEM-SORT-TAGSORT',severity='warning',span=option.span,
+        message='TAGSORT is ignored on Spark. Spark manages sort memory and spill files.'})
     elseif spark(ctx) and name=='EQUALS' and not equals and option.kind=='ProcOption' then
       equals=true
     else
-      reject(option,'SEM-SORT-OPTION','PROC SORT expects one DATA= and one OUT= dataset')
+      reject(option,'SEM-SORT-OPTION','Unsupported or repeated PROC SORT option '..name)
     end
   end
   if not refs.DATA or not refs.OUT then
     reject(ast,'SEM-SORT-OPTION','PROC SORT requires explicit DATA= and OUT= datasets')
+  end
+  if refs.DUPOUT and not mode then
+    reject(refs.DUPOUT,'SEM-SORT-DUPOUT','DUPOUT= requires NODUPKEY, NODUP or NODUPRECS')
   end
   local by=ast.statements[1]
   if #ast.statements~=1 or not by.variables or by.notsorted or #by.variables==0 then
@@ -688,6 +695,13 @@ local function sort_statement(ast,ctx)
   local source,target=dataset(refs.DATA,ctx,true),dataset(refs.OUT,ctx,true)
   if symbols.dataset_key(source)==symbols.dataset_key(target) then
     reject(refs.OUT,'SEM-OVERWRITE','In-place PROC SORT requires a replacement strategy')
+  end
+  local duplicates=refs.DUPOUT and dataset(refs.DUPOUT,ctx,true)
+  if duplicates then
+    local key=symbols.dataset_key(duplicates)
+    if key==symbols.dataset_key(source) or key==symbols.dataset_key(target) then
+      reject(refs.DUPOUT,'SEM-OVERWRITE','DUPOUT= must differ from DATA= and OUT=')
+    end
   end
   local input_options=dataset_options(refs.DATA,ctx,false)
   if input_options.where then reject(refs.DATA,'SEM-SORT-OPTION','PROC SORT input WHERE is unsupported') end
@@ -767,54 +781,62 @@ local function sort_statement(ast,ctx)
       partition_type=col.type,
       character_length=col.type.kind=='character' and col.type.length or nil}
   end
-  local columns=projection(input,dataset_options(refs.OUT,ctx,true),refs.OUT)
-  local output_names={}
-  for _,col in ipairs(columns) do
-    plan.columns[#plan.columns+1]={raw=col.source_name,alias=col.name}
-    output_names[col.source_name:lower()]=col.name
-  end
-  local sort_order={sorted_by={},unique_by={}}
-  for _,item in ipairs(plan.by) do
-    local name=output_names[item.column.raw:lower()]
-    if not name then break end
-    sort_order.sorted_by[#sort_order.sorted_by+1]={name=name,descending=item.descending}
-  end
-  if plan.nodupkey and #sort_order.sorted_by==#plan.by then
-    local unique={}
-    for i,item in ipairs(sort_order.sorted_by) do unique[i]=item.name end
-    sort_order.unique_by[#sort_order.unique_by+1]=unique
-    sort_order.sequence=sort_order.sorted_by
-  elseif #sequence>0 and #sort_order.sorted_by==#plan.by then
-    local ordered,seen={},{}
-    for _,term in ipairs(sort_order.sorted_by) do
-      ordered[#ordered+1]=term
-      seen[term.name:lower()]=true
+  local function output(ref,branch)
+    local columns=projection(input,dataset_options(ref,ctx,true),ref)
+    local output_names={}
+    for _,col in ipairs(columns) do
+      branch.columns[#branch.columns+1]={raw=col.source_name,alias=col.name}
+      output_names[col.source_name:lower()]=col.name
     end
-    local complete=true
-    for _,term in ipairs(sequence) do
-      local name=output_names[term.column.raw:lower()]
-      if not name then complete=false;break end
-      if not seen[name:lower()] then
-        ordered[#ordered+1]={name=name,descending=term.descending}
-        seen[name:lower()]=true
+    local sort_order={sorted_by={},unique_by={}}
+    for _,item in ipairs(plan.by) do
+      local name=output_names[item.column.raw:lower()]
+      if not name then break end
+      sort_order.sorted_by[#sort_order.sorted_by+1]={name=name,descending=item.descending}
+    end
+    if plan.nodupkey and not branch.duplicates and #sort_order.sorted_by==#plan.by then
+      local unique={}
+      for i,item in ipairs(sort_order.sorted_by) do unique[i]=item.name end
+      sort_order.unique_by[#sort_order.unique_by+1]=unique
+      sort_order.sequence=sort_order.sorted_by
+    elseif #sequence>0 and #sort_order.sorted_by==#plan.by then
+      local ordered,seen={},{}
+      for _,term in ipairs(sort_order.sorted_by) do
+        ordered[#ordered+1]=term
+        seen[term.name:lower()]=true
+      end
+      local complete=true
+      for _,term in ipairs(sequence) do
+        local name=output_names[term.column.raw:lower()]
+        if not name then complete=false;break end
+        if not seen[name:lower()] then
+          ordered[#ordered+1]={name=name,descending=term.descending}
+          seen[name:lower()]=true
+        end
+      end
+      if complete then sort_order.sequence=ordered end
+    end
+    sort_order.synthetic_key=synthetic and output_names[synthetic:lower()] or nil
+    for _,key in ipairs(unique_keys(order_metadata(source,refs.DATA,ctx))) do
+      if type(key)=='table' and #key>0 then
+        local mapped={}
+        for _,name in ipairs(key) do
+          local output_name=type(name)=='string' and output_names[name:lower()]
+          if not output_name then break end
+          mapped[#mapped+1]=output_name
+        end
+        if #mapped==#key then sort_order.unique_by[#sort_order.unique_by+1]=mapped end
       end
     end
-    if complete then sort_order.sequence=ordered end
+    return {name=branch.target.name,columns=columns,sort_order=sort_order}
   end
-  sort_order.synthetic_key=synthetic and output_names[synthetic:lower()] or nil
-  for _,key in ipairs(unique_keys(order_metadata(source,refs.DATA,ctx))) do
-    if type(key)=='table' and #key>0 then
-      local mapped={}
-      for _,name in ipairs(key) do
-        local output_name=type(name)=='string' and output_names[name:lower()]
-        if not output_name then break end
-        mapped[#mapped+1]=output_name
-      end
-      if #mapped==#key then sort_order.unique_by[#sort_order.unique_by+1]=mapped end
-    end
+  local outputs={output(refs.OUT,plan)}
+  if duplicates then
+    plan.dupout={target={name=duplicates},columns={},duplicates=true}
+    outputs[2]=output(refs.DUPOUT,plan.dupout)
   end
   return {kind='proc',proc_kind='sort',span=ast.span,plan=plan,input={name=source,span=refs.DATA.span,
-    columns=input},output_target=target},nil,nil,{{name=target,columns=columns,sort_order=sort_order}}
+    columns=input},output_target=target},nil,nil,outputs
 end
 
 local function source_order(input,scope,node,ctx)

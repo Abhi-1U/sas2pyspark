@@ -692,7 +692,7 @@ sorted observations uniquely.
 
 | Procedure | Spark output |
 | --- | --- |
-| SORT | `DATA=`, `OUT=`, ordinary `BY` or `BY _ALL_`, and stable `NODUPKEY`, `NODUP` or `NODUPRECS`. NODUPKEY keeps the first row per key. NODUP compares adjacent records in sorted order. |
+| SORT | `DATA=`, `OUT=`, ordinary `BY` or `BY _ALL_`, and stable `NODUPKEY`, `NODUP` or `NODUPRECS`. NODUPKEY keeps the first row per key. NODUP compares adjacent records in sorted order. Optional `DUPOUT=` stores removed observations. `TAGSORT` emits a warning. |
 | MEANS and SUMMARY | Explicit `VAR` and `OUTPUT OUT=` with optional BY, CLASS, NWAY, and MISSING. Provide output names for N, NMISS, SUM, MEAN, MIN, MAX, STD, VAR, and MEDIAN. With no explicit output statistics, the table includes default statistics under `_STAT_`. The table includes `_TYPE_` and `_FREQ_`. |
 | FREQ | One one-way or two-way `TABLES` request with `OUT=`; COUNT and PERCENT, optional MISSING and cross-tab OUTPCT. |
 | TRANSPOSE | Explicit `VAR`, one `ID`, optional BY and LET. Supply the ordered ID domain with final output column names. Spark checks unknown IDs and duplicate IDs within each group. LET selects the last occurrence using the declared observation order. |
@@ -701,6 +701,40 @@ sorted observations uniquely.
 The procedure subset uses unformatted grouping keys for CLASS, FREQ, and
 TRANSPOSE ID. SAS options such as WEIGHT, FREQ weighting, multilabel formats,
 and APPEND FORCE receive diagnostics. [SAS PROC SORT duplicate behavior](https://support.sas.com/kb/1/566.html)
+
+#### Keeping rejected rows for duplicate analysis
+
+```sas
+proc sort data=orders out=unique_orders nodupkey dupout=duplicate_orders;
+  by customer_id order_id;
+run;
+```
+
+Supply a verified input sequence as described above. For a key with three
+observations, the first goes to `unique_orders` and the other two go to
+`duplicate_orders`. With `NODUP` or `NODUPRECS`, only adjacent matching
+records in the sorted stream are removed. Both outputs support their own
+`KEEP=`, `DROP=` and `RENAME=` projections. The two targets must be distinct
+from each other and from the input. A duplicate table with no matches still
+has the projected schema.
+
+In a generated PySpark job, the two DataFrames share a persisted window
+result that is released after the writes. Standalone SQL and generic Iceberg
+replacement use separate statements. The writes are independent. After
+`run(spark)`, read the named output directly or reference it in a later SAS step.
+
+```python
+duplicates = spark.table("duplicate_orders")
+duplicates.groupBy("customer_id", "order_id").count().show()
+```
+
+The returned list from `run` still contains query results only. To include
+the duplicates in that list, follow the sort with
+`proc sql; select * from duplicate_orders; quit;`.
+
+Spark targets accept `TAGSORT` with the warning `SEM-SORT-TAGSORT`.
+Spark manages sort memory and disk spilling. The option leaves the generated
+sort unchanged and provides no guarantee about temporary storage.
 
 For PROC TRANSPOSE, give the Lua API a map keyed by normalized source dataset
 and ID column.

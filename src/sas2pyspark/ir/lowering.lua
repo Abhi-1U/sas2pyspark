@@ -548,6 +548,10 @@ function M.lower_proc(proc,ctx)
   if proc.output_target then
     roots[1]=node(ctx,'Emit',proc,{input=oper,
       target={name=proc.output_target},emission_point='procedure'})
+    if subtype=='sort' and proc.plan.dupout then
+      roots[2]=node(ctx,'Emit',proc,{input=oper,
+        target=copy(proc.plan.dupout.target),emission_point='procedure'})
+    end
   else roots[1]=oper end
   return I.lowered_node(ctx,'IRSubgraph',proc,{source_kind='proc',roots=roots,
     output_schemas=copy(proc.output_schemas)}),ctx.diagnostics

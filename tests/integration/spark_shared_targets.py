@@ -150,8 +150,11 @@ local source = [[
     group_seq+1;
     rounded=round(rounded+amount/200,0.01);
   run;
-  proc sort data=source out=keyed nodupkey; by id period; run;
-  proc sort data=source out=adjacent nodup; by id; run;
+  proc sort data=source out=keyed nodupkey dupout=key_dups tagsort; by id period; run;
+  proc sort data=source out=winners(keep=id seq) nodupkey
+      dupout=removed(keep=id seq amount rename=(seq=original_seq)); by descending id; run;
+  proc sort data=source out=all_rows nodupkey dupout=no_dups; by seq; run;
+  proc sort data=source out=adjacent nodup dupout=record_dups; by id; run;
   data keyed_order;
     set keyed;
     by id;
@@ -357,6 +360,14 @@ def main():
                 ]
                 assert spark.table("keyed").count() == 6
                 assert spark.table("adjacent").count() == 4
+                for table in ("key_dups", "record_dups"):
+                    assert spark.table(table).columns == ["seq", "id", "period", "amount", "text"]
+                    assert rows(spark, table, ["seq", "id"], ["seq"]) == [(2, 1)]
+                assert rows(spark, "winners", ["id", "seq"], ["seq"]) == [(1, 1), (2, 4)]
+                assert rows(spark, "removed", ["id", "original_seq", "amount"], ["original_seq"]) == [
+                    (1, 2, 1), (1, 3, 3), (2, 5, None)]
+                assert spark.table("no_dups").count() == 0
+                assert spark.table("no_dups").schema == spark.table("all_rows").schema
                 assert spark.table("stacked").count() == 10
                 assert rows(spark, "interest", ["year", "balance"], ["year"]) == [
                     (1, 105), (2, 110.25), (3, 115.76),
