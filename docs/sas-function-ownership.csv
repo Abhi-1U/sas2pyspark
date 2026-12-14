@@ -2,7 +2,7 @@ function,category,commonality,commonality_1to5,coverage_0to5,implementation,note
 STRIP,Character,Very common,5,5,Native,"TRIM returns 1 blank for empty, like SAS",2,Delegated,No,UDF: strip,strip,Native Column,STRIP(s),,Executed,Executed,Both,Native,Native,strip,Native Column,STRIP(s)
 TRIM,Character,Very common,5,5,Native,"TRIM returns 1 blank for empty, like SAS",3,Delegated,No,UDF: trim,trim,Native Column,TRIM(s),,Executed,Executed,Both,Native,Native,trim,Native Column,TRIM(s)
 UPCASE,Character,Very common,5,5,Native,"TRIM returns 1 blank for empty, like SAS",4,Delegated,No,UDF: upcase,upcase,Native Column,UPCASE(s),,Executed,Executed,Both,Native,Native,upcase,Native Column,UPCASE(s)
-CATX,Character,Very common,5,4,Python UDF,native wrapper + UDF kernel + typeof dispatch per column,5,Both,native,"UDF: catx,char_fit",catx,Wrapper + UDF,"CATX(',',s,s)",Standalone Spark SQL has a separate character renderer.,Executed,Executed,Both,Native,"Native for character-only, mixed uses UDF",catx,"Native for character-only, mixed uses UDF","CATX(',',s,s)"
+CATX,Character,Very common,5,4,Python UDF,native wrapper + UDF kernel + typeof dispatch per column,5,Both,native,"UDF: catx,char_fit",catx,Wrapper + UDF,"CATX(',',s,s)",Standalone Spark SQL has a separate character renderer.,Executed,Executed,Both,Native,Native,catx,Native Column,"CATX(',',s,s)"
 COMPRESS,Character,Very common,5,4,Python UDF,full modifier support; Python UDF = slow for the most common string functions,6,Both,native,Native or UDF,compress,Python UDF,"COMPRESS(s,'a')",Eligible literals use native expressions. Dynamic arguments use UDF.,Executed,Executed,Both,Native,Native or UDF,compress,Native or UDF,"COMPRESS(s,'a')"
 SCAN,Character,Very common,5,4,Python UDF,full modifier support; Python UDF = slow for the most common string functions,7,Both,native,Native or UDF,scan,Python UDF,"SCAN(s,1,',')",Eligible literals use native expressions. Dynamic arguments use UDF.,Executed,Executed,Both,Native,Native or UDF,scan,Native or UDF,"SCAN(s,1,',')"
 SUBSTR,Character,Very common,5,4,Python UDF,full modifier support; Python UDF = slow for the most common string functions,8,Both,native,"UDF: substr,char_pad",substr,Python UDF,"SUBSTR(s,2)",Standalone Spark SQL renderer differs from PySpark UDF route.,Executed,Executed,Both,Native,Native,substr,Native Column,"SUBSTR(s,2)"
@@ -11,7 +11,7 @@ INDEX,Character,Common,4,5,Native,byte-based positions (UTF-8),10,Both,native,na
 LENGTH,Character,Common,4,5,Native,byte-based positions (UTF-8),11,Delegated,No,UDF: length,length,Native Column,LENGTH(s),Character input shown. Numeric length folds to 12.,Executed,Executed,Both,Native,Native,length,Native Column,LENGTH(s)
 LENGTHN,Character,Common,4,5,Native,byte-based positions (UTF-8),12,Delegated,No,UDF: lengthn,lengthn,Native Column,LENGTHN(s),Character input shown. Numeric length folds to 12.,Executed,Executed,Both,Native,Native,lengthn,Native Column,LENGTHN(s)
 LOWCASE,Character,Common,4,5,Native,byte-based positions (UTF-8),13,Delegated,No,UDF: lowcase,lowcase,Native Column,LOWCASE(s),,Executed,Executed,Both,Native,Native,lowcase,Native Column,LOWCASE(s)
-CATS,Character,Common,4,4,Python UDF,,14,Delegated,No,"UDF: cats,char_fit",cats,Wrapper + UDF,CATS(s),,Executed,Executed,Both,No,"Native for character-only, mixed uses UDF",cats,"Native for character-only, mixed uses UDF",CATS(s)
+CATS,Character,Common,4,4,Python UDF,,14,Delegated,No,"UDF: cats,char_fit",cats,Wrapper + UDF,CATS(s),,Executed,Executed,Both,No,Native,cats,Native Column,CATS(s)
 COUNTW,Character,Common,4,4,Python UDF,,15,Delegated,No,UDF: countw,countw,Python UDF,COUNTW(s),,Executed,Executed,Both,Native,Native or UDF,countw,Native or UDF,COUNTW(s)
 FIND,Character,Common,4,4,Python UDF,,16,Delegated,No,UDF: find,find,Python UDF,"FIND(s,s)",,Executed,Executed,Both,No,Native or UDF,find,Native or UDF,"FIND(s,s)"
 TRANWRD,Character,Common,4,4,Python UDF,,17,Delegated,No,UDF: tranwrd,tranwrd,Python UDF,"TRANWRD(s,s,s)",,Executed,Executed,Both,Native,Native,tranwrd,Native Column,"TRANWRD(s,s,s)"
@@ -21,8 +21,8 @@ PRXPARSE,Character,Common,4,3,Native,literal validated at build time (raises); h
 TRIMN,Character,Regular,3,5,Native,,21,Delegated,No,UDF: trimn,trimn,Native Column,TRIMN(s),,Executed,Executed,Both,Native,Native,trimn,Native Column,TRIMN(s)
 ANYALPHA,Character,Regular,3,4,Python UDF,,22,Delegated,No,UDF: anyalpha,anyalpha,Python UDF,ANYALPHA(s),,Executed,Executed,Delegated,No,UDF: anyalpha,anyalpha,Python UDF,ANYALPHA(s)
 ANYDIGIT,Character,Regular,3,4,Python UDF,,23,Delegated,No,UDF: anydigit,anydigit,Python UDF,ANYDIGIT(s),,Executed,Executed,Delegated,No,UDF: anydigit,anydigit,Python UDF,ANYDIGIT(s)
-CAT,Character,Regular,3,4,Python UDF,,24,Delegated,No,"UDF: char_fit,char_pad,cat",cat,Wrapper + UDF,CAT(s),,Executed,Executed,Both,No,"Native for character-only, mixed uses UDF",cat,"Native for character-only, mixed uses UDF",CAT(s)
-CATT,Character,Regular,3,4,Python UDF,,25,Delegated,No,"UDF: catt,char_fit",catt,Wrapper + UDF,CATT(s),,Executed,Executed,Both,No,"Native for character-only, mixed uses UDF",catt,"Native for character-only, mixed uses UDF",CATT(s)
+CAT,Character,Regular,3,4,Python UDF,,24,Delegated,No,"UDF: char_fit,char_pad,cat",cat,Wrapper + UDF,CAT(s),,Executed,Executed,Both,No,Native,cat,Native Column,CAT(s)
+CATT,Character,Regular,3,4,Python UDF,,25,Delegated,No,"UDF: catt,char_fit",catt,Wrapper + UDF,CATT(s),,Executed,Executed,Both,No,Native,catt,Native Column,CATT(s)
 COUNT,Character,Regular,3,4,Python UDF,,26,Delegated,No,UDF: count,count,Python UDF,"COUNT(s,s)",Character COUNT here. Single-argument PROC SQL COUNT is an aggregate.,Executed,Executed,Delegated,No,UDF: count,count,Python UDF,"COUNT(s,s)"
 INDEXC,Character,Regular,3,4,Python UDF,,27,Delegated,No,UDF: indexc,indexc,Python UDF,"INDEXC(s,s)",,Executed,Executed,Delegated,No,UDF: indexc,indexc,Python UDF,"INDEXC(s,s)"
 LEFT,Character,Regular,3,4,Python UDF,,28,Delegated,No,UDF: left,left,Python UDF,LEFT(s),,Executed,Executed,Delegated,No,UDF: left,left,Python UDF,LEFT(s)
@@ -104,7 +104,7 @@ PRXPAREN,Character,Rare,1,3,Python UDF,,103,Delegated,No,UDF: prxparen_handle,pr
 NLITERAL,Character,Rare,1,0,-,,104,Neither,No,No,,No,,,,,Delegated,No,UDF: nliteral,nliteral,Python UDF,NLITERAL('a b')
 VLABEL,Character,Rare,1,0,-,,105,Neither,No,No,,No,,,,,Both,Native,Native,vlabel,Native Column,VLABEL(x)
 VNAME,Character,Rare,1,0,-,,106,Neither,No,No,,No,,,,,Both,Native,Native,vname,Native Column,VNAME(x)
-VVALUE,Character,Rare,1,0,-,,107,Neither,No,No,,No,,,,,Both,Native subset,Native or UDF,vvalue,Native or UDF,VVALUE(x)
+VVALUE,Character,Rare,1,0,-,,107,Neither,No,No,,No,,,,,Both,Native,Native,vvalue,Native Column,VVALUE(x)
 PUT,Conversion & formats,Very common,5,1,Native,"only $HEXw./HEXw.; no Z5., 8.2, COMMA, DATE9., YYMMDD10., $CHAR, user PROC FORMAT",108,Both,native,native,put,Native Column,"PUT(x,8.2)","Compiler supports selected numeric, date, character, hex and VALUE formats. Python only HEX and $HEX. Z5. rejected by both.",Executed,Executed,Both,Native,Native,put,Native Column,"PUT(x,8.2)"
 INPUT,Conversion & formats,Very common,5,0,-,no numeric or date informats at all,109,Compiler only,native,native,,No,"input('12345',8.2)","Selected numeric (including BEST), date, character and INVALUE informats. Constant name required.",Executed,,Both,Native,Native,input,Native Column,"input('12345',8.2)"
 INPUTC,Conversion & formats,Occasional,2,0,-,,110,Neither,No,No,,No,,,,,Both,Native subset,Native or UDF,inputc,Native or UDF,"INPUTC('abc','$char2.')"
@@ -186,7 +186,7 @@ IFN,Numeric & aggregate,Common,4,5,Native,,185,Runtime only,No,No,ifn,Native Col
 INT,Numeric & aggregate,Common,4,5,Native,,186,Both,native,native,int,Native Column,INT(x),,Executed,Executed,Both,Native,Native,int,Native Column,INT(x)
 MEAN,Numeric & aggregate,Common,4,5,Native,,187,Both,native,native,mean,Native Column,"MEAN(x,y)",,Executed,Executed,Both,Native,Native,mean,Native Column,"MEAN(x,y)"
 IFC,Numeric & aggregate,Common,4,4,Native,,188,Delegated,No,UDF: ifc,ifc,Native Column,"IFC(x,s,s)",,Executed,Executed,Both,Native,Native,ifc,Native Column,"IFC(x,s,s)"
-MOD,Numeric & aggregate,Common,4,4,Python UDF,fuzzy MOD in a row UDF for a trivial operation; add native fast path,189,Delegated,No,UDF: mod,mod,Python UDF,"MOD(x,x)",,Executed,Executed,Delegated,No,UDF: mod,mod,Python UDF,"MOD(x,x)"
+MOD,Numeric & aggregate,Common,4,4,Python UDF,fuzzy MOD in a row UDF for a trivial operation; add native fast path,189,Delegated,No,UDF: mod,mod,Python UDF,"MOD(x,x)",,Executed,Executed,Both,Native,Native,mod,Native Column,"MOD(x,x)"
 LOG,Numeric & aggregate,Regular,3,5,Native,,190,Both,native,native,log,Native Column,LOG(x),,Executed,Executed,Both,Native,Native,log,Native Column,LOG(x)
 LOG10,Numeric & aggregate,Regular,3,5,Native,,191,Both,native,native,log10,Native Column,LOG10(x),,Executed,Executed,Both,Native,Native,log10,Native Column,LOG10(x)
 N,Numeric & aggregate,Regular,3,5,Native,,192,Both,native,native,n,Native Column,"N(x,y)",,Executed,Executed,Both,Native,Native,n,Native Column,"N(x,y)"

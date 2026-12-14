@@ -2044,6 +2044,9 @@ function M.dataframe(graph, ctx, tables)
       if not sql then return end
       args[i]=call('F.expr',{expression(sql)})
     end
+    if name=='MDY' and ctx.options.yearcutoff then
+      args[#args+1]='yearcutoff='..ctx.options.yearcutoff
+    end
     return call('SAS.'..name:lower(),args)
   end
   local function window_state(n,state)
@@ -2560,7 +2563,10 @@ function M.emit(ir,ctx)
       shared_plans[#shared_plans+1]={target=group.name,query=combined,
         columns=reference_columns,source_span=span(group.events[1])}
       local statements
-      if not shared_hook then
+      local properties=group.events[1].target.properties
+      if properties and properties.put_record then
+        statements={{kind='put_record',sql=combined,source_span=span(group.events[1])}}
+      elseif not shared_hook then
         statements=storage_statements(p,group.name,combined,
           reference_columns,span(group.events[1]),projected)
       else

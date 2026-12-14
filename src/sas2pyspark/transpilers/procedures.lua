@@ -134,6 +134,55 @@ local function freq(d,plan)
   return query..'\nGROUP BY '..table.concat(groups,', ')..') AS counts\nORDER BY '..table.concat(sort,', ')
 end
 
+local function rank(d,plan)
+  local keys,outputs,inner,used={},{},{},{}
+  for i,col in ipairs(plan.input) do
+    local name=physical(d,col)
+    outputs[i]=name..' AS '..d.quote_identifier(col.name)
+    inner[i]=name
+    used[(col.source_name or col.name):lower()]=true
+  end
+  for i,col in ipairs(plan.by) do keys[i]=normalized(d,col) end
+  local partition=#keys>0 and 'PARTITION BY '..table.concat(keys,', ') or ''
+  local source=table_name(d,plan.source)
+  local dense_count=plan.ties=='DENSE' and plan.method
+  for i,field in ipairs(plan.fields) do
+    local value='NANVL(CAST('..physical(d,field.column)..' AS DOUBLE), CAST(NULL AS DOUBLE))'
+    local order=(partition=='' and '' or partition..' ')..'ORDER BY '..value..
+      (plan.descending and ' DESC' or ' ASC')..' NULLS LAST'
+    -- RANGE includes all peers. The cumulative count is the last rank
+    -- of each tie, and RANK gives its first rank using the same sort.
+    local low='RANK() OVER ('..order..')'
+    local high='COUNT('..value..') OVER ('..order..' RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)'
+    local position=({LOW=low,HIGH=high,MEAN='(('..low..' + '..high..') / 2D)',
+      DENSE='DENSE_RANK() OVER ('..order..')'})[plan.ties]
+    local n='COUNT('..value..') OVER ('..order..' ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)'
+    if dense_count then
+      -- Spark cannot nest windows or use COUNT(DISTINCT) as a window.
+      -- The maximum nonmissing dense rank is the distinct population.
+      local name='__sas_dense_'..i
+      while used[name] do name=name..'_' end
+      local alias=d.quote_identifier(name)
+      inner[#inner+1]='CASE WHEN '..value..' IS NOT NULL THEN '..position..' END AS '..alias
+      position=alias
+      n='MAX('..alias..') OVER ('..partition..')'
+    end
+    local result=position
+    if plan.groups then
+      result='FLOOR('..position..' * '..plan.groups..'D / ('..n..' + 1D))'
+    elseif plan.method then
+      local numerator=plan.method=='PERCENT' and position..' * 100D' or position
+      result='('..numerator..' / ('..n..(plan.method=='NPLUS1' and ' + 1D' or '')..'))'
+    end
+    outputs[field.position]='CASE WHEN '..value..' IS NOT NULL THEN CAST('..result..
+      ' AS DOUBLE) END AS '..d.quote_identifier(field.name)
+  end
+  if dense_count then
+    source='(SELECT '..table.concat(inner,',\n  ')..'\nFROM '..source..') AS ranked'
+  end
+  return 'SELECT '..table.concat(outputs,',\n  ')..'\nFROM '..source
+end
+
 local function append(d,plan)
   local fields,names={},{}
   for i,field in ipairs(plan.fields) do
@@ -166,7 +215,7 @@ function M.emit(plan,ctx)
     bundle,issues=transpose.emit(plan.spec,ctx)
     query=bundle.sql
   else
-    query=({means=means,freq=freq})[plan.kind](d,plan)
+    query=({rank=rank,means=means,freq=freq})[plan.kind](d,plan)
   end
   if not query then return nil,issues end
   local sql,issue=d.create_table_as(table_name(d,plan.target),query)

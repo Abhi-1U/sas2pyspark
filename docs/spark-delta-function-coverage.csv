@@ -20,11 +20,11 @@ ATAN,Yes,Yes,No,Yes,atan,Result is in radians.,Example — ATAN(1)
 ATAN2,Yes,Yes,No,Yes,atan2,Result is in radians.,"Example — ATAN2(1,-1)"
 BETA,Yes,No,Yes,No,beta,Requires mpmath on Spark executors.,"Example — BETA(x,x)"
 BYTE,Yes,No,Yes,No,byte,Character codes are limited to 0 through 255.,Example — BYTE(x)
-CAT,Yes,Conditional,Conditional,Conditional,cat,Character inputs run natively. Numeric conversion uses Python. Direct calls need character_only=True for native execution.,Example — CAT(s)
-CATQ,Yes,No,Yes,No,catq,Quoting and type handling use Python even for character inputs.,"Example — CATQ(s,s)"
-CATS,Yes,Conditional,Conditional,Conditional,cats,Character inputs run natively. Numeric conversion uses Python. Direct calls need character_only=True for native execution.,Example — CATS(s)
-CATT,Yes,Conditional,Conditional,Conditional,catt,Character inputs run natively. Numeric conversion uses Python. Direct calls need character_only=True for native execution.,Example — CATT(s)
-CATX,Yes,Conditional,Conditional,Conditional,catx,Character inputs run natively. Numeric conversion uses Python. Direct calls need character_only=True for native execution.,"Example — CATX(',',s,s)"
+CAT,Yes,Yes,No,Yes,cat,"Preserves spaces. Numeric fields use native unpadded BEST12. conversion (at most 12 characters, approximate exponents). Numeric NULL becomes a period.","Example — CAT(s,x)"
+CATQ,Yes,No,Yes,No,catq,Quoting and type handling use Python even for character inputs. Numeric values use the dynamic BEST12. approximation.,"Example — CATQ(s,s)"
+CATS,Yes,Yes,No,Yes,cats,"Trims surrounding spaces. Numeric fields use native unpadded BEST12. conversion (at most 12 characters, approximate exponents). Numeric NULL becomes a period.","Example — CATS(s,x)"
+CATT,Yes,Yes,No,Yes,catt,"Trims trailing spaces. Numeric fields use native unpadded BEST12. conversion (at most 12 characters, approximate exponents). Numeric NULL becomes a period.","Example — CATT(s,x)"
+CATX,Yes,Yes,No,Yes,catx,"Skips blank fields. The optional Python-only missing= checksum mode still uses a UDF. Numeric fields use native unpadded BEST12. conversion (at most 12 characters, approximate exponents). Numeric NULL becomes a period.","Example — CATX('-',YEAR(x),MONTH(x))"
 CEIL,Yes,Yes,No,Yes,ceil,Uses SAS-style fuzz near integer boundaries.,Example — CEIL(x)
 CEILZ,Yes,Yes,No,Yes,ceilz,Does not apply fuzz near integer boundaries.,Example — CEILZ(x)
 CHAR,Yes,No,Yes,No,char,Uses UTF-8 bytes. Multibyte characters can occupy several positions.,"Example — CHAR(s,x)"
@@ -84,9 +84,9 @@ IFN,Yes,Yes,No,Yes,ifn,The optional fourth argument supplies the result for a mi
 INDEX,Yes,Yes,No,Yes,index,Uses UTF-8 bytes. Multibyte characters can occupy several positions.,"Example — INDEX(s,'a')"
 INDEXC,Yes,No,Yes,No,indexc,Uses UTF-8 bytes. Multibyte characters can occupy several positions.,"Example — INDEXC(s,s)"
 INDEXW,Yes,No,Yes,No,indexw,Uses space as the default word delimiter.,"Example — INDEXW(s,s)"
-INPUT,Yes,Yes,No,Yes,input,"Constant informat only. Supports numeric, BEST, COMMA, character, selected dates and custom INVALUE rules.","Example — input('12345',8.2)"
+INPUT,Yes,Yes,No,Yes,input,"Literal informats include numeric, character, INVALUE, DATE, MMDDYY8/10, DDMMYY8/10, YYMMDD6/8/10, MONYY, TIME, DATETIME, COMMA, COMMAX, DOLLAR, PERCENT and common ANYDTDTE forms. English month abbreviations. Configurable DATESTYLE and YEARCUTOFF.","PERCENT scales fields ending in %. Invalid input returns NULL. Example — INPUT('31DEC1959:23:59:59.875',DATETIME22.)"
 INPUTC,Yes,Conditional,Conditional,Conditional,inputc,Supported literal names and fixed overrides can run natively. Dynamic names use Python for built-ins. Custom rules require a constant name.,"Example — INPUTC('abc','$char2.')"
-INPUTN,Yes,Conditional,Conditional,Conditional,inputn,Supported literal names and fixed overrides can run natively. Dynamic names use Python for built-ins. Custom rules require a constant name.,"Example — INPUTN('01JAN1960','date9.')"
+INPUTN,Yes,Conditional,Conditional,Conditional,inputn,Supported literal names and fixed overrides can run natively. Dynamic names use Python for built-ins. Custom rules require a constant name.,"Same calendar, clock and monetary input rules as INPUT. Defaults to MDY and YEARCUTOFF 1926. Example — INPUTN(s,'MONYY7.')"
 INT,Yes,Yes,No,Yes,int,Uses SAS-style fuzz near integer boundaries.,Example — INT(x)
 INTCINDEX,Yes,No,Yes,No,intcindex,Limited to the interval definitions and metadata implemented in the runtime calendar.,"Example — INTCINDEX('month',x)"
 INTCK,Yes,Conditional,Conditional,Conditional,intck,"Supported literal intervals and options run natively. Dynamic values use Python. Includes HOUR, MINUTE, SECOND, WEEKDAY, SEMIMONTH and TENDAY. No custom INTERVALDS calendars.","Example — INTCK('month',x,y)"
@@ -148,8 +148,8 @@ MEDIAN,Yes,Yes,No,Yes,median,Row-wise numeric calculation skips missing values.,
 MIN,Yes,Yes,No,Yes,min,Row-wise numeric calculation skips missing values.,"Example — MIN(x,y)"
 MINUTE,Yes,Yes,No,Yes,minute,Uses seconds as input. This row describes the extraction function.,Example — MINUTE(x)
 MISSING,Yes,Yes,No,Yes,missing,Numeric NULLs and blank or NULL character values count as missing.,Example — MISSING(x)
-MOD,Yes,No,Yes,No,mod,Zero divisor gives NULL. Integer arithmetic still runs inside a Python UDF. Only MOD applies fuzz.,"Example — MOD(x,3)"
-MODZ,Yes,No,Yes,No,modz,Zero divisor gives NULL. Integer arithmetic still runs inside a Python UDF. Only MOD applies fuzz.,"Example — MODZ(x,3)"
+MOD,Yes,Yes,No,Yes,mod,Zero divisor or missing operand gives NULL. Exact integers through 2^53 use signed remainder. Other inputs with |x/y| >= 2^43 give NULL.,"Fuzz near zero and near the divisor. Example — MOD(x,0.3)"
+MODZ,Yes,Yes,No,Yes,modz,Zero divisor or missing operand gives NULL. Exact integers through 2^53 use signed remainder. Other inputs with |x/y| >= 2^43 give NULL.,"No fuzzy adjustment. Example — MODZ(x,0.3)"
 MONTH,Yes,Yes,No,Yes,month,Expects a SAS date in days since 1 January 1960.,Example — MONTH(x)
 MORT,Yes,No,Yes,No,mort,Supply one missing parameter and fractional interest rates. Rate solving uses a bounded numerical search.,"Example — MORT(100,.,0,10)"
 N,Yes,Yes,No,Yes,n,Counts numeric arguments across a row. Use CMISS for mixed types.,"Example — N(x,y)"
@@ -173,6 +173,7 @@ NPV,Yes,No,Yes,No,npv,Rates are percentages. Frequency zero selects continuous d
 NWKDOM,Yes,No,Yes,No,nwkdom,Sunday is 1. Occurrence 5 denotes the last matching weekday.,"Example — NWKDOM(x,x,x,x)"
 ORDINAL,Yes,Yes,No,Yes,ordinal,Ranks in ascending order including missing values first.,"Example — ORDINAL(2,5,.,1)"
 PCTL,Yes,Yes,No,Yes,pctl,Uses SAS percentile definition 5 over nonmissing values. Percentiles range from 0 to 100.,"Example — PCTL(25,4,.,2,1,3)"
+PROC RANK,Yes,Yes,No,No,Compiler SQL windows,"Explicit DATA= and distinct OUT=. Numeric VAR columns, optional RANKS, BY, DESCENDING and TIES=LOW/HIGH/MEAN/DENSE. Choose GROUPS=, PERCENT, FRACTION or NPLUS1. No BY NOTSORTED.",Missing values are excluded per variable. DENSE uses the distinct count. No standalone Python helper. Example — proc rank data=src out=ranked groups=10; var score; ranks decile; run;
 PROPCASE,Yes,No,Yes,No,propcase,Case conversion may differ from SAS locale-specific rules.,Example — PROPCASE(s)
 PRXCHANGE,Yes,Conditional,Conditional,Conditional,prxchange,Native for simple literal s/text/replacement/ with count -1. Other supported forms use Python. The Python regex dialect supports a subset of SAS syntax.,"Native example — PRXCHANGE('s/a/b/',-1,s)"
 PRXMATCH,Yes,Conditional,Conditional,Conditional,prxmatch,Supported literal /pattern/ expressions run natively. Handles and dynamic patterns use Python. Direct native calls require simple literal text.,"Example — PRXMATCH('/a/',s)"
@@ -181,16 +182,17 @@ PRXPAREN,Yes,No,Yes,No,prxparen,Requires a compatible preceding match on the sam
 PRXPARSE,Yes,No,Yes,Driver only,prxparse,Requires a constant pattern. The compiler assigns a job-local handle. Direct Python validates the literal on the driver.,Example — PRXPARSE('/a/')
 PRXPOSN,Yes,No,Yes,No,prxposn,Requires a compatible preceding match on the same row. Direct Python takes explicit match inputs.,"After PRXMATCH with a parsed handle, use prxposn(pattern,1,s)."
 PRXSUBSTR,Yes,No,Yes,No,Internal only,DATA-step CALL routine with internal UDFs. No direct public Python function or cross-row regex state.,"After PRXMATCH with a parsed handle, use call prxsubstr(pattern,s,p,l)."
-PUT,Yes,Yes,No,Yes,put,"Constant format only. Supports numeric, COMMA, Z, character, HEX, selected dates and custom VALUE rules.","Example — PUT(x,8.2)"
-PUTC,Yes,Conditional,Conditional,Conditional,putc,Supported literal names and fixed overrides can run natively. Dynamic names use Python for built-ins. Custom rules require a constant name.,"Example — PUTC('x','$char3.')"
-PUTN,Yes,Conditional,Conditional,Conditional,putn,Supported literal names and fixed overrides can run natively. Dynamic names use Python for built-ins. Custom rules require a constant name.,"Example — PUTN(23,'z5.')"
+PUT,Yes,Yes,No,Yes,put,"Literal formats include DATE5–11, MMDDYY8/10, DDMMYY8/10, YYMMDD6/8/10, MONYY, WORDDATE, YYMMDDN, DATETIME, TIME, DOLLAR, PERCENT, $UPCASE, BEST, COMMA, COMMAX, NLMNY, Z, HEX and custom ranges. BEST and narrow WORDDATE are approximate.","COMMA and PERCENT round decimal ties away from zero. NLMNY presets include en_US (default), en_GB, de_DE and fr_FR. Example — PUT(0.285,PERCENT8.) yields 29% after trimming."
+PUT $VARYING,Yes,Yes,No,Yes,varying,"One final PUT in DATA _NULL_ with a character variable, a width of 1–32767 bytes and numeric length variable. Returns a line DataFrame without writing a file. Use UTF-8 character boundaries.",Example — data _null_; set src; put s $varying32. n; run;
+PUTC,Yes,Conditional,Conditional,Conditional,putc,Supported literal names and fixed overrides can run natively. Dynamic names use Python for built-ins. Custom rules require a constant name.,"Example — PUTC(s,'$UPCASE10.')"
+PUTN,Yes,Conditional,Conditional,Conditional,putn,Supported literal names and fixed overrides can run natively. Dynamic names use Python for built-ins. Custom rules require a constant name.,"Same built-in output formats and locale presets as PUT. Dynamic names use a Python UDF. Example — PUTN(x,'COMMAX12.2') runs natively."
 QTR,Yes,Yes,No,Yes,qtr,Expects a SAS date in days since 1 January 1960.,Example — QTR(x)
 QUOTE,Yes,No,Yes,No,quote,Handles doubled quote characters. Output width can affect quoted values.,Example — QUOTE(s)
 RANBIN,Yes,No,Yes,No,ranbin,"Random streams depend on task, partition and row order. Positive seeds do not reproduce SAS draws. Argument order is seed, trials, probability.","Example — RANBIN(13,8,0.5)"
 RAND,Yes,Conditional,Conditional,Conditional,rand,"Literal uniform or normal without parameters runs natively. Other supported distributions and dynamic names use Python. SAS sequences are not reproducible. Binomial arguments are probability, trials.",Example — RAND('uniform')
 RANEXP,Yes,No,Yes,No,ranexp,"Random streams depend on task, partition and row order. Positive seeds do not reproduce SAS draws.",Example — RANEXP(14)
 RANGE,Yes,Yes,No,Yes,range,Row-wise numeric calculation skips missing values.,"Example — RANGE(x,y)"
-RANK,Yes,No,Yes,No,rank,Uses UTF-8 bytes. Multibyte characters can occupy several positions.,Example — RANK(s)
+RANK,Yes,No,Yes,No,rank,Uses UTF-8 bytes. Multibyte characters can occupy several positions.,Character function. For ranking observations see PROC RANK. Example — RANK(s)
 RANNOR,Yes,No,Yes,No,rannor,"Random streams depend on task, partition and row order. Positive seeds do not reproduce SAS draws.",Example — RANNOR(15)
 RANPOI,Yes,No,Yes,No,ranpoi,"Random streams depend on task, partition and row order. Positive seeds do not reproduce SAS draws.","Example — RANPOI(16,3)"
 RANUNI,Yes,No,Yes,No,ranuni,"Random streams depend on task, partition and row order. Positive seeds do not reproduce SAS draws.",Example — RANUNI(11)
@@ -253,7 +255,7 @@ VAR,Yes,Yes,No,Yes,var,Row-wise sample statistic requires two nonmissing values.
 VERIFY,Yes,No,Yes,No,verify,Uses UTF-8 bytes. Multibyte characters can occupy several positions.,"Example — VERIFY(s,s)"
 VLABEL,Yes,Yes,No,Yes,vlabel,Requires a variable reference. Supply schema metadata for labels in Python. Missing labels default to the variable name.,Example — VLABEL(x)
 VNAME,Yes,Yes,No,Yes,vname,Requires a variable reference. Supply schema metadata for labels in Python. Missing labels default to the variable name.,Example — VNAME(x)
-VVALUE,Yes,Conditional,Conditional,Conditional,vvalue,Character values and supported assigned formats run natively. Default numeric formatting uses a Python approximation of BEST12.,Native example with an assigned format — FORMAT x Z5. followed by VVALUE(x).
+VVALUE,Yes,Yes,No,Yes,vvalue,Uses the assigned supported format. Unformatted numeric values use native BEST12. Width and scientific notation approximate SAS. NLMNY uses the configured locale preset.,Native example with an assigned format — FORMAT x Z5. followed by VVALUE(x).
 WEEK,Yes,No,Yes,No,week,"Supports methods U, W and V. U is the default.",Example — WEEK(x)
 WEEKDAY,Yes,Yes,No,Yes,weekday,Expects a SAS date in days since 1 January 1960.,Example — WEEKDAY(x)
 WHICHC,Yes,Yes,No,Yes,whichc,One-based result. An absent match gives zero and a missing search key gives NULL.,"Example — WHICHC('b ','a','b')"

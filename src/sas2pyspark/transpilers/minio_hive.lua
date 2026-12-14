@@ -33,20 +33,19 @@ from pyspark.sql import DataFrame, SparkSession, functions as F
 
 ]=]..defaults..[=[def create_session() -> SparkSession:
     """Connect to MinIO and the Hive metastore shared with Trino."""
+    endpoint = os.environ.get("MINIO_ENDPOINT", "http://minio:9000")
+    builder = SparkSession.builder.appName("sas2pyspark")
+    if os.environ.get("SAS_RUNTIME_BUNDLED_JARS") != "1":
+        builder = builder.config("spark.jars.packages", "org.apache.hadoop:hadoop-aws:3.3.4,"
+                                 "com.amazonaws:aws-java-sdk-bundle:1.12.262")
+    # The deployment configures S3A authentication.
     return (
-        SparkSession.builder.appName("sas2pyspark")
-        .config("spark.jars.packages", "org.apache.hadoop:hadoop-aws:3.3.4,"
-                "com.amazonaws:aws-java-sdk-bundle:1.12.262")
-        .config("spark.hadoop.fs.s3a.endpoint", "http://minio:9000")
-        .config("spark.hadoop.fs.s3a.aws.credentials.provider",
-                "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider")
-        .config("spark.hadoop.fs.s3a.access.key", os.environ["MINIO_ACCESS_KEY"])
-        .config("spark.hadoop.fs.s3a.secret.key", os.environ["MINIO_SECRET_KEY"])
+        builder.config("spark.hadoop.fs.s3a.endpoint", endpoint)
         .config("spark.hadoop.fs.s3a.path.style.access", "true")
-        .config("spark.hadoop.fs.s3a.connection.ssl.enabled", "false")
+        .config("spark.hadoop.fs.s3a.connection.ssl.enabled", endpoint.startswith("https://"))
         .config("spark.hadoop.fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem")
-        .config("spark.hadoop.hive.metastore.uris", "thrift://hive-metastore:9083")
-        .config("spark.sql.warehouse.dir", "s3a://warehouse/")
+        .config("spark.hadoop.hive.metastore.uris", os.environ.get("SAS_RUNTIME_METASTORE_URI", "thrift://hive-metastore:9083"))
+        .config("spark.sql.warehouse.dir", os.environ.get("SAS_RUNTIME_WAREHOUSE", "s3a://warehouse/"))
         .config("spark.sql.parquet.outputTimestampType", "TIMESTAMP_MICROS")
         .config("spark.sql.session.timeZone", "UTC")
         .config("spark.sql.sources.partitionOverwriteMode", "dynamic")
@@ -112,12 +111,6 @@ def write_output(frame: DataFrame, target: str, layouts: Dict[str, List[str]]) -
   if clean then
     source=source:gsub('def create_session', '# %%%% Spark and MinIO connection\ndef create_session',1)
     source=source:gsub('def parquet_columns', '# %%%% Hive output writer\ndef parquet_columns',1)
-    source=source:gsub('"http://minio:9000"','os.environ.get("MINIO_ENDPOINT", "http://minio:9000")',1)
-    source=source:gsub('"thrift://hive%-metastore:9083"',
-      'os.environ.get("SAS_RUNTIME_METASTORE_URI", "thrift://hive-metastore:9083")',1)
-    source=source:gsub('"s3a://warehouse/"','os.environ.get("SAS_RUNTIME_WAREHOUSE", "s3a://warehouse/")',1)
-    source=source:gsub('"spark.hadoop.fs.s3a.connection.ssl.enabled", "false"',
-      '"spark.hadoop.fs.s3a.connection.ssl.enabled",\n                os.environ.get("MINIO_ENDPOINT", "").startswith("https://")',1)
   end
   return source
 end

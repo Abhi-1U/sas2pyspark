@@ -97,7 +97,8 @@ def propcase(value, delimiters=" \t/-(."):
 def _cat_item(value):
     if value is None:
         return ""
-    return value if isinstance(value, str) else format(value, ".12g").upper()
+    from .dynamic_formats import _convert
+    return value if isinstance(value, str) else _convert(value, "BEST12.", False, False).strip()
 
 
 @scalar("string")
@@ -343,7 +344,10 @@ def byte(value):
 
 @scalar()
 def rank(value):
-    return (_bytes(value) or b" ")[0]
+    # BYTE stores each of the 256 byte values as its Latin-1 code point.
+    # KRANK covers characters outside that single-byte domain.
+    code = ord((_text(value) or " ")[0])
+    return code if code <= 255 else None
 
 
 @scalar("string")

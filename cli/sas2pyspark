@@ -42,6 +42,9 @@ Usage: sas2pyspark --input program.sas --schema schema.csv --target pyspark --ou
   -o, --output PATH      Output file, or - for standard output
       --output-format sql|python|manifest  Defaults to python for pyspark and sql otherwise
       --compiler-root PATH        Path to an unpacked sas2pyspark compiler
+      --locale NAME              NLMNY preset (en_US, en_GB, de_DE or fr_FR)
+      --datestyle STYLE          Ambiguous ANYDTDTE dates (MDY, DMY or YMD)
+      --yearcutoff YEAR          First year for two-digit dates (calendar default 1920, ANYDTDTE 1926)
       --spark-profile PROFILE    minio-delta, minio-hive (default), or generic (embedded)
       --spark-table-provider NAME parquet (default) or iceberg
       --spark-loop-strategy MODE  fold (default) or auto (expand independent loops)
@@ -67,6 +70,7 @@ local flags = {
   ['-o']='output', ['--output']='output',
   ['--output-format']='output_format',
   ['--compiler-root']='compiler_root', ['--spark-table-provider']='spark_table_provider',
+  ['--locale']='locale', ['--datestyle']='datestyle', ['--yearcutoff']='yearcutoff',
   ['--spark-profile']='spark_profile', ['--spark-loop-strategy']='spark_loop_strategy',
   ['--spark-fidelity']='spark_fidelity',
   ['--spark-rounding']='spark_rounding',
@@ -372,6 +376,7 @@ local function run(options)
     spark_rounding = options.spark_rounding,
     spark_arithmetic = options.spark_arithmetic,
     spark_write_order = options.spark_write_order,
+    locale = options.locale, datestyle = options.datestyle, yearcutoff = options.yearcutoff and assert(tonumber(options.yearcutoff), "Invalid YEARCUTOFF"),
     spark_profile = options.spark_profile,
     spark_table_provider = options.spark_table_provider,
     spark_loop_strategy = options.spark_loop_strategy,

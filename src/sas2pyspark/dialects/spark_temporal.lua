@@ -187,7 +187,7 @@ local function render(args,node,ctx)
     return interval(args,spec,node,ctx and ctx.options and ctx.options.spark_code_style=='clean')
   end
   if name=='MDY' then
-    local cutoff=tostring(literals.YEARCUTOFF)
+    local cutoff=tostring(ctx and ctx.options and ctx.options.yearcutoff or literals.YEARCUTOFF)
     local year='CASE WHEN '..c..' BETWEEN 0 AND 99 THEN '..cutoff..
       ' + PMOD('..c..' - '..cutoff..', 100) ELSE '..c..' END'
     local iso="FORMAT_STRING('%04d-%02d-%02d', TRY_CAST("..year..' AS INT), TRY_CAST('..

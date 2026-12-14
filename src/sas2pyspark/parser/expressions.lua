@@ -188,7 +188,7 @@ function M.parse(source, start, opts)
       pos=pos+1
       return nodes.function_call{name=name,arguments=args,span=span(first,pos)}
     end
-    local literal, issues = literals.scan(source,pos)
+    local literal, issues = literals.scan(source,pos,opts and opts.yearcutoff)
     if not literal or literal.span.end_offset > limit then return fail('Expected DATA-step operand') end
     pos = literal.span.end_offset
     for _,issue in ipairs(issues) do diagnostics[#diagnostics+1] = issue end
@@ -203,7 +203,7 @@ function M.parse(source, start, opts)
       advance()
       local start,sign=pos,source:sub(pos,pos)
       if sign=='+' or sign=='-' then pos=pos+1 else sign=nil end
-      local literal,issues=literals.scan(source,pos)
+      local literal,issues=literals.scan(source,pos,opts and opts.yearcutoff)
       if not literal or literal.span.end_offset>limit or sign and literal.kind~='number' then
         return fail('Expected a literal value in IN list')
       end

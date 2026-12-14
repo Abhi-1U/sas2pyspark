@@ -30,9 +30,20 @@ local function integer(token)
   if value and value<=2147483647 then return value end
 end
 
-function M.declaration(st, reject, variables)
+-- Each member becomes a binding and may also expand into Spark expressions.
+M.max_members = 4096
+-- Initializing new columns also builds assignment and optimizer state.
+M.max_new_members = 512
+M.max_character_bytes = 256 * 1024
+
+function M.declaration(st, reject, variables, remaining)
   local entries=st.entries
   local function invalid(message) reject(st,'SEM-ARRAY',message) end
+  local function check_size(count)
+    if count>(remaining or M.max_members) then
+      invalid('ARRAY declarations exceed the DATA step limit of '..M.max_members..' elements')
+    end
+  end
   local name=entries[1] and entries[1].kind=='Identifier' and entries[1].value
   local dims=entries[2] and entries[2].tokens
   if not name or not dims or #st.options>0 then
@@ -60,6 +71,7 @@ function M.declaration(st, reject, variables)
       invalid('Expected a positive array size or one constant lower:upper range')
     end
   end
+  if upper then check_size(upper-lower+1) end
   local at=3
   local character=entries[at] and entries[at].value=='$'
   if character then at=at+1 end
@@ -88,6 +100,7 @@ function M.declaration(st, reject, variables)
           start:sub(1,1)=='0' and #finish<#start then
         invalid('Expected an ascending numbered variable range')
       end
+      check_size(#members+end_num-start_num+1)
       local width=#start>1 and start:sub(1,1)=='0' and #start or 1
       for i=start_num,end_num do
         members[#members+1]=nodes.identifier(prefix..string.format('%0'..width..'d',i))
@@ -98,8 +111,10 @@ function M.declaration(st, reject, variables)
       if list then
         local expanded=variables(list)
         if #expanded==0 then invalid('Array variable list is empty: '..first.raw) end
+        check_size(#members+#expanded)
         for _,member in ipairs(expanded) do members[#members+1]=member end
       else
+        check_size(#members+1)
         members[#members+1]=first
       end
     end

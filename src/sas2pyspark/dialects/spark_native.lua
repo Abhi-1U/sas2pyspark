@@ -124,10 +124,74 @@ function M.SAS_NORMAL() return 'RANDN()' end
 function M.SAS_UUID_BINARY() return "UNHEX(REPLACE(UUID(), '-', ''))" end
 function M.UUIDGEN() return 'UUID()' end
 
+function M.SAS_VARYING(a)
+  local w='CAST('..a[3]..' AS INT)'
+  local size="CAST(LEAST("..w..", GREATEST(0, "..a[2]..")) AS INT)"
+  return "DECODE(SUBSTRING(ENCODE(RPAD("..text(a[1])..", "..w..", ' '), 'UTF-8'), 1, "..size.."), 'UTF-8')"
+end
+
 function M.SAS_SORTC(a)
   local index=table.remove(a)
   for i,v in ipairs(a) do a[i]='RTRIM('..text(v)..')' end
   return 'GET(SORT_ARRAY(ARRAY('..table.concat(a,', ')..')), CAST('..index..' AS INT))'
+end
+
+-- Render numeric text once for BEST and numeric CAT arguments.
+local function compact(value,width,integral)
+  local x=num(value)
+  local p=math.min(width,15)
+  local raw="FORMAT_STRING('%."..p.."G', "..x..")"
+  local short="REGEXP_REPLACE("..raw..", '([.][0-9]*?[1-9])0+(?=E|$)|[.]0+(?=E|$)', '$1')"
+  local plain='CAST('..x..' AS STRING)'
+  return "CASE WHEN "..x.." IS NULL THEN '.' WHEN ABS("..x..") < 1E"..p..
+    (integral and '' or ' AND '..x..' = RINT('..x..')')..
+    ' THEN CAST(CAST('..x..' AS BIGINT) AS STRING) WHEN LENGTH('..plain..') <= '..p..
+    " AND INSTR("..plain..", 'E')=0 THEN "..plain.." ELSE "..short.." END"
+end
+
+function M.SAS_CAT_NUMBER(a,node)
+  return M.SAS_BEST(a,{resolved_signature={width=12, integral=node and (node.type or node.value_type).integral}})
+end
+
+function M.SAS_BEST(a,node)
+  local w=node.resolved_signature.width
+  local x=num(a[1])
+  local places="GREATEST(0, "..(w-1).." - LENGTH(CAST(TRY_CAST("..x.." AS BIGINT) AS STRING)) - IF("..x.." BETWEEN -1D AND 0D AND "..x.." <> -1D AND "..x.." <> 0D,1,0))"
+  local fixed="REGEXP_REPLACE(FORMAT_STRING(CONCAT('%.', CAST("..places.." AS STRING), 'f'), "..x..
+    "), '([.][0-9]*?[1-9])0+$|[.]0+$', '$1')"
+  local function scientific(n)
+    return "REGEXP_REPLACE(FORMAT_STRING('%."..math.max(0,w-n).."E', "..x.."), 'E[+]?(-?)0*', 'E$1')"
+  end
+  local sci,fallback=scientific(5),scientific(7)
+  local short=compact(a[1],w,node.resolved_signature.integral)
+  local integer=x..' < 1E'..math.min(w,15)..' AND '..x..' > -1E'..math.min(w-1,15)..
+    (node.resolved_signature.integral and '' or ' AND '..x..'=RINT('..x..')')
+  return 'CASE WHEN '..integer..' THEN CAST(CAST('..x..' AS BIGINT) AS STRING)'..
+    ' WHEN LENGTH('..short..') <= '..w..' THEN '..short..
+    ' WHEN ABS('..x..') >= 0.001D AND ABS('..x..') < 1E16 AND LENGTH('..fixed..') <= '..w..' AND CAST('..fixed..' AS DOUBLE) <> 0 THEN '..fixed..
+    ' WHEN LENGTH('..sci..') <= '..w..' THEN '..sci..' WHEN LENGTH('..fallback..') <= '..w..
+    " THEN "..fallback.." ELSE REPEAT('*',"..w..") END"
+end
+
+for _,name in ipairs{'MOD','MODZ'} do
+  M[name]=function(args,node)
+    local a,b=num(args[1]),num(args[2])
+    local r='('..a..' % '..b..')'
+    local valid=b..' <> 0 AND ABS('..a..') <= 1.7976931348623157E308 AND ABS('..b..') <= 1.7976931348623157E308'
+    if node.resolved_signature and node.resolved_signature.exact_integer then
+      return 'CASE WHEN '..valid..' THEN '..r..' END'
+    end
+    local whole='ABS('..a..') <= 9007199254740992D AND ABS('..b..') <= 9007199254740992D AND '..
+      a..'=RINT('..a..') AND '..b..'=RINT('..b..')'
+    local adj=r
+    if name=='MOD' then
+      local e='FLOOR(LOG2(ABS('..a..')))'
+      local ulp='POW(2D, GREATEST(-1074, '..e..' - 52 - IF(POW(2D,'..e..') > ABS('..a..'),1,0)))'
+      adj='CASE WHEN LEAST(ABS('..r..'),ABS('..b..')-ABS('..r..')) <= 4D*'..ulp..' THEN 0D ELSE '..r..' END'
+    end
+    return 'CASE WHEN '..valid..' THEN CASE WHEN '..whole..' THEN '..r..
+      ' WHEN ABS(TRY_DIVIDE('..a..','..b..')) < 8796093022208D THEN '..adj..' END END'
+  end
 end
 
 return M

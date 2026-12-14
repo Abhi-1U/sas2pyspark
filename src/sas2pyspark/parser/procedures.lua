@@ -136,6 +136,8 @@ local function list_items(s, toks, a, b)
   return out
 end
 local HEADER = {
+  RANK={DATA='value',OUT='value',GROUPS='value',TIES='value',DESCENDING='flag',
+    PERCENT='flag',FRACTION='flag',NPLUS1='flag'},
   SORT={DATA='value',OUT='value',NODUPKEY='flag',NODUP='flag',NODUPRECS='flag',EQUALS='flag',NOEQUALS='flag',TAGSORT='flag',DUPOUT='value'},
   MEANS={DATA='value',N='flag',NMISS='flag',SUM='flag',MEAN='flag',MIN='flag',MAX='flag',STD='flag',VAR='flag',MEDIAN='flag',NOPRINT='flag',PRINT='flag',MISSING='flag',NWAY='flag',MAXDEC='value',FW='value',ALPHA='value'},
   SUMMARY={DATA='value',N='flag',NMISS='flag',SUM='flag',MEAN='flag',MIN='flag',MAX='flag',STD='flag',VAR='flag',MEDIAN='flag',NOPRINT='flag',PRINT='flag',MISSING='flag',NWAY='flag',MAXDEC='value',FW='value',ALPHA='value'},
@@ -145,6 +147,7 @@ local HEADER = {
   FORMAT={},
 }
 local BODY = {
+  RANK={BY=true,VAR=true,RANKS=true},
   SORT={BY=true,WHERE=true},
   MEANS={CLASS=true,VAR=true,BY=true,WEIGHT=true,OUTPUT=true,WAYS=true,TYPES=true,ID=true,FREQ=true,WHERE=true},
   SUMMARY={CLASS=true,VAR=true,BY=true,WEIGHT=true,OUTPUT=true,WAYS=true,TYPES=true,ID=true,FREQ=true,WHERE=true},

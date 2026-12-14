@@ -66,6 +66,7 @@ services:
       target: spark
     environment:
       <<: *s3-environment
+      SAS_RUNTIME_BUNDLED_JARS: "1"
       SAS_RUNTIME_WAREHOUSE: s3a://warehouse/delta
       SAS_RUNTIME_METASTORE_URI: thrift://metastore:9083
     depends_on:

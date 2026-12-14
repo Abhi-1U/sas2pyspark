@@ -111,7 +111,7 @@ def verify(spark):
             S.prxchange("s/B/X/", -1, s), S.prxmatch("/B/", s))
     fields = data.select(S.catx("|", s, x, y), S.cats(s, x, y))
     assert fields.collect()[1][:] == (".|0", ".0")
-    assert fields._jdf.queryExecution().executedPlan().toString().count("BatchEvalPython") == 1
+    assert "Python" not in fields._jdf.queryExecution().executedPlan().toString()
     assert data.select(S.prxmatch(F.lit(r"/\p{L}/"), s)).first()[0] is None
     with S.strict_errors():
         bad = S.prxmatch(F.lit(r"/\p{L}/"), s)

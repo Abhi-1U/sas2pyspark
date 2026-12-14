@@ -226,21 +226,32 @@ function M.bind(functions,used,patterns)
       if M.cat[name] then
         for i,arg in ipairs(node.args) do
           if (arg.type or arg.value_type).kind=='numeric' then
-            used.cat_number=true
-            args[i]='sasrt_cat_number('..args[i]..')'
+            args[i]=M.native.SAS_CAT_NUMBER({args[i]},arg)
           end
         end
         if name~='CATQ' then
           local fields={}
           for i=1,#args do
             local v="COALESCE("..args[i]..", '')"
-            if name=='CATS' then v='TRIM('..v..')'
+            local arg=node.args[i]
+            if (arg.type or arg.value_type).kind=='numeric' then v=args[i]
+            elseif name=='CATS' then v='TRIM('..v..')'
             elseif name=='CATT' then v='RTRIM('..v..')'
             elseif name=='CATX' and i>1 then v="NULLIF(TRIM("..v.."), '')" end
             fields[i]=v
           end
           return (name=='CATX' and 'CONCAT_WS(' or 'CONCAT(')..table.concat(fields,', ')..')'
         end
+      end
+      if ctx.options.yearcutoff and (name=='YYQ' or name=='DATEJUL' or name=='JULDATE') then
+        args[#args+1]=tostring(ctx.options.yearcutoff)
+      elseif name=='PUTN' and ctx.options.locale then
+        while #args<4 do args[#args+1]='NULL' end
+        args[5]="'"..ctx.options.locale.."'"
+      elseif name=='INPUTN' then
+        while #args<4 do args[#args+1]='NULL' end
+        args[5]="'"..(ctx.options.datestyle or 'MDY').."'"
+        args[6]=tostring(ctx.options.yearcutoff or 1926)
       end
       used[kernel]=true
       if spec.metadata and node.resolved_signature and node.resolved_signature.length then

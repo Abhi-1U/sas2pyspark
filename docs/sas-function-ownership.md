@@ -6,8 +6,8 @@ The [row-by-row audit](sas-function-ownership.csv) preserves the seven original 
 
 | Named operations | Before | Current |
 |---|---:|---:|
-| Native compiler path for at least one form, plus Python implementation | 49 | 117 |
-| Compiler relies on Python UDFs | 143 | 130 |
+| Native compiler path for at least one form, plus Python implementation | 49 | 118 |
+| Compiler relies on Python UDFs | 143 | 129 |
 | Compiler only | 4 | 0 |
 | Runtime only | 2 | 1 |
 | Neither | 50 | 0 |
@@ -35,8 +35,8 @@ evaluation. See the [runtime guide](../README.md#direct-runtime-calls-and-native
 for options and remaining fallbacks.
 
 In the CSV, the `current_` fields distinguish standalone SQL, generated
-PySpark SQL and direct Python calls. Character-only CAT paths use compiler
-type information or an explicit Python flag. Native or UDF indicates
+PySpark SQL and direct Python calls. Numeric and character CAT calls now use
+native Spark expressions. MOD and MODZ are native as well. Native or UDF indicates
 argument-dependent routing. An example shows one invocation per function.
 
 ---

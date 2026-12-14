@@ -2,9 +2,11 @@
 
 A Lua library for translating SAS DATA steps and procedures into SQL or a PySpark function. The public entry point is `require('sas2pyspark')`. A successful compilation returns ordered SQL statements and, for the PySpark target, Python source. Diagnostics carry original SAS byte spans.
 
+[Step-by-step guide with a runnable local and Docker example](docs/getting-started.md)
+
 ## Install and run
 
-Use Lua 5.3 or 5.4 with LPeg 1.0 or later. From the unpacked package directory, install with LuaRocks.
+Use Lua 5.3 or 5.4 with LPeg 1.0 or later and LuaFileSystem 1.7 or later. From the unpacked package directory, install with LuaRocks.
 
 ```sh
 luarocks make
@@ -92,8 +94,13 @@ lua cli/sas2pyspark --input program.sas --schema inputs.csv --target pyspark --o
 ```
 
 The CLI defaults PySpark jobs to the `minio-hive` profile. Pentaho can invoke the
-generated file directly. Supply `MINIO_ACCESS_KEY` and `MINIO_SECRET_KEY` in
-the driver environment. Set the partition columns for **each output table**
+generated file directly. Hive and Delta sessions inherit the deployment's
+Hadoop S3A credential provider. Configure authentication in the production
+environment before running the job. Generated jobs and the runtime leave
+credential discovery and validation to S3A. The local Compose stack uses
+its AWS environment provider.
+
+Set the partition columns for **each output table**
 using the names after lowercase normalization. For example, for a program
 that writes only `curated.daily_region_sales`:
 
@@ -161,6 +168,19 @@ docker compose -f docker/lakehouse/compose.yaml up -d --wait --wait-timeout 180
 bash docker/lakehouse/smoke-test.sh
 ```
 
+After changing the Python runtime, refresh an idle Spark service and verify
+its installed files. Recreating the container discards its temporary files.
+The two checks below compare Python source hashes and open the Hive catalog
+and S3A warehouse without creating tables. Compose sets
+`SAS_RUNTIME_BUNDLED_JARS=1` because the image includes the S3A connectors.
+
+```sh
+docker compose -f docker/lakehouse/compose.yaml build spark
+docker compose -f docker/lakehouse/compose.yaml up -d --no-deps spark
+bash docker/lakehouse/check-runtime.sh
+docker compose -f docker/lakehouse/compose.yaml exec -T spark python /workspace/docker/lakehouse/check-hive.py
+```
+
 | Local endpoint | Purpose |
 | --- | --- |
 | http://127.0.0.1:18080 | Trino SQL and web UI, with a catalog named `delta` |
@@ -206,7 +226,6 @@ The standalone job accepts these driver environment variables.
 | `SAS_RUNTIME_WAREHOUSE` | Spark warehouse URI, for example `s3a://warehouse/delta`. |
 | `SAS_RUNTIME_METASTORE_URI` | Thrift URI of the Hive metastore used for persistent catalog registration. |
 | `MINIO_ENDPOINT` | Spark-reachable MinIO S3 endpoint. The session enables S3 path-style access. |
-| `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY` | Optional when Spark already has an S3A credentials provider. |
 | `SAS_RUNTIME_TIMEZONE` | Spark session time zone, defaulting to UTC. |
 | `SAS2SQL_PARTITIONS` | Optional JSON object of physical `schema.table` names to ordered partition columns. |
 
@@ -351,8 +370,8 @@ quotes or line breaks. Embedded double quotes are doubled.
 | `"A", "<NULL>", "B"` | `A\|"<NULL>"\|B` |
 | `"A\|B", "C"` | `"A\|B"\|C` |
 
-Unformatted numbers follow the runtime's CATX conversion (12 significant
-digits). For exact finite SAS doubles, the example explicitly uses `HEX16.`
+Unformatted numbers follow the runtime's CATX conversion (unpadded
+BEST12. approximation). For exact finite SAS doubles, the example explicitly uses `HEX16.`
 on both sides. It assumes ordinary numeric missing values arrive as Spark
 nulls. Use the [matching SAS example](examples/row_checksum.sas) with the
 [sample schema](examples/row_checksum_schema.csv) for the same escaping,
@@ -564,6 +583,12 @@ Use `[*]` to infer the size, a fixed size, or explicit bounds such as
 `{0:11}`. Use `DIM`, `LBOUND`, and `HBOUND` in loop bounds. Element lists
 can contain names, numbered ranges like `sales1-sales12`, or previously
 defined variables selected by `_NUMERIC_`, `_CHARACTER_`, and `_ALL_`.
+The Spark compiler limits each DATA step to 4,096 array elements across all
+declarations, including temporary arrays and expanded variable lists. ARRAY
+declarations can create up to 512 new variables and initialize up to 256 KiB
+of character storage per DATA step. Referencing existing variables without
+initializers consumes only the element budget. Exceeding a limit produces
+`SEM-ARRAY` before the compiler builds padded values.
 Character members must share a storage width. Out-of-range dynamic
 subscripts raise a Spark execution error.
 
@@ -693,6 +718,7 @@ sorted observations uniquely.
 | Procedure | Spark output |
 | --- | --- |
 | SORT | `DATA=`, optional `OUT=`, ordinary `BY` or `BY _ALL_`, and stable `NODUPKEY`, `NODUP` or `NODUPRECS`. NODUPKEY keeps the first row per key. NODUP compares adjacent records in sorted order. Optional `DUPOUT=` stores removed observations. `TAGSORT` emits a warning. |
+| RANK | Native Spark ranking with BY groups, multiple numeric columns, four tie policies, descending order, GROUPS=, PERCENT, FRACTION and NPLUS1. |
 | MEANS and SUMMARY | Explicit `VAR` and `OUTPUT OUT=` with optional BY, CLASS, NWAY, and MISSING. Provide output names for N, NMISS, SUM, MEAN, MIN, MAX, STD, VAR, and MEDIAN. With no explicit output statistics, the table includes default statistics under `_STAT_`. The table includes `_TYPE_` and `_FREQ_`. |
 | FREQ | One one-way or two-way `TABLES` request with `OUT=`; COUNT and PERCENT, optional MISSING and cross-tab OUTPCT. |
 | TRANSPOSE | Explicit `VAR`, one `ID`, optional BY and LET. Supply the ordered ID domain with final output column names. Spark checks unknown IDs and duplicate IDs within each group. LET selects the last occurrence using the declared observation order. |
@@ -701,6 +727,47 @@ sorted observations uniquely.
 The procedure subset uses unformatted grouping keys for CLASS, FREQ, and
 TRANSPOSE ID. SAS options such as WEIGHT, FREQ weighting, multilabel formats,
 and APPEND FORCE receive diagnostics. [SAS PROC SORT duplicate behavior](https://support.sas.com/kb/1/566.html)
+
+#### PROC RANK on Spark–Delta
+
+```sas
+proc rank data=customers out=ranked groups=10 ties=mean descending;
+  by region;
+  var income balance;
+  ranks income_decile balance_decile;
+run;
+```
+
+The example assigns smaller group numbers to larger values within each
+region. Each variable has its own population. Missing values receive NULL
+and contribute to neither ranks nor denominators. Rows tied on a variable
+stay together, so some group numbers may be absent.
+
+The compiler emits native Spark SQL windows with an explicit `DATA=` source
+and a separate `OUT=` target. No Python UDF or prior physical sort is needed.
+Ordinary `BY` values define the partitions. Trailing blanks in character
+keys are ignored. `BY NOTSORTED` is unsupported. Without `BY`, a global
+window can move the entire population to one Spark partition. Delta tables
+have no guaranteed read order. Use an explicit sort for downstream ordering.
+
+Use one new `RANKS` name per explicit numeric `VAR` name. Omitting `RANKS`
+replaces the selected values in the output table. Omitting both statements
+selects numeric columns outside the BY list. The input table stays unchanged.
+
+| Ranking method | Result for rank r and population n | Default TIES |
+| --- | --- | --- |
+| Ordinary | r, starting at 1 | MEAN |
+| GROUPS=k | floor(r × k / (n + 1)), from 0 through k − 1 | MEAN |
+| PERCENT | 100 × r / n | HIGH |
+| FRACTION | r / n | HIGH |
+| NPLUS1 | r / (n + 1) | HIGH |
+
+Choose one ranking method. `TIES=LOW` uses the first position of a tie,
+`HIGH` the last, and `MEAN` their average. `DENSE` uses consecutive ranks
+and counts distinct nonmissing values for n. See the
+[SAS PROC RANK statement](https://support.sas.com/documentation/cdl/en/proc/65145/HTML/default/p16s2o8e4bnqrin1phywxdaxqba7.htm)
+and the [Spark–Delta integration test](tests/integration/spark_proc_rank.py).
+The scalar character function `RANK(s)` is a separate operation.
 
 #### In-place PROC SORT
 
@@ -984,13 +1051,18 @@ CATX, INDEX, and PRXMATCH in DATA steps and PROC SQL. Its SCAN and COMPRESS
 support a subset of SAS modifiers with constant character lists. Its CATX
 accepts character arguments. Its PRXMATCH accepts a constant SAS `/pattern/`
 with Java-compatible syntax and optional `i`, `m`, `s`, or `x` flags.
-INDEX returns a one-based byte offset for UTF-8 text and zero when there is no
+SQL-only compilation rejects unbalanced pattern delimiters. Java validates the
+remaining regex syntax at execution. For PySpark, simple literal searches stay
+native. General patterns use the portable Python kernel and unsupported or
+invalid expressions return NULL by default. This includes Java-only constructs
+such as Unicode property escapes.
+INDEX and PRXMATCH return one-based UTF-8 byte offsets and zero when there is no
 match. Spark string literals preserve SAS text such as `'${name}'` regardless
 of Spark SQL variable substitution.
 
 PUT and INPUT accept constant SAS format specifications such as `date9.`,
 `yymmdd10.`, `comma14.2`, and `$char12.`. PROC FORMAT VALUE and INVALUE
-definitions support exact values, inclusive ranges, and OTHER. The compiler
+definitions support exact values, inclusive or exclusive ranges, and OTHER. The compiler
 emits CASE expressions for custom mappings. An undefined format,
 overlapping ranges, or an unsupported format option receives a diagnostic.
 DATA-step FORMAT and INFORMAT declarations are available to downstream
@@ -1029,10 +1101,84 @@ integer, rounding and conditional functions. Literal word options,
 two-argument FIND, byte SUBSTR, TRANWRD and TRANSTRN have native paths.
 Simple literal PRX substitutions such as `s/foo/bar/` with count -1 use
 REPLACE. More complex patterns and dynamic options can require Python.
-For CAT, CATS, CATT and CATX the compiler knows which fields are character
-data. Direct callers can set `character_only=True` when every field is
-character data. Mixed direct calls combine type handling and concatenation
-in one UDF. Keep the default for numeric values to preserve missing markers.
+Mixed CAT calls use native type handling. The optional `character_only=True`
+shortcut is for calls where every argument is character data.
+
+### Spark–Delta formats and numeric execution
+
+The [coverage CSV](docs/spark-delta-function-coverage.csv) describes standard
+SAS calls on the PySpark `minio-delta` target. `sas_runtime/format_registry.py`
+defines supported widths, directions and date parsing rules. After editing it,
+run `python3 sas_runtime/format_registry.py` to refresh the Lua table.
+The Delta comparison suite checks that both copies agree.
+
+| Family | Supported forms |
+| --- | --- |
+| Numeric output | Plain widths, COMMA, COMMAX, DOLLAR, NLMNY, PERCENT, Z, BEST and HEX. COMMA uses half-away-from-zero formatting for decimal ties. Negative percentages use parentheses. |
+| Date output | DATE5. through DATE11., MONYY5. through MONYY7., YYMMDD6./8./10., YYMMDDN6./8., DDMMYY8./10., MMDDYY8./10., WORDDATE3.–32. and E8601DA10. |
+| Time output | TIME widths 2–20 and DATETIME widths 16–40. Fractional seconds need room for the decimal point and requested precision. SAS values represent seconds, with DATETIME measured from 1960-01-01. |
+| Character output | Character widths, $CHAR, $UPCASE and $HEX. |
+| Input | Numeric widths, BEST, COMMA, COMMAX, DOLLAR, PERCENT, character widths, calendar dates including MONYY, TIME, DATETIME and common ANYDTDTE forms. |
+
+PERCENT rounds at two extra decimal places before shifting the decimal point.
+The [PERCENT informat](https://support.sas.com/documentation/cdl/en/leforinforref/64790/HTML/default/n04gd7u98i0arzn17562whq5tow2.htm)
+scales values with a percent sign. For example, `28.5%` reads as `0.285` and
+`28.5` reads as `28.5`. COMMAX uses a decimal comma and period grouping.
+NLMNY uses a fixed currency layout for `en_US` (default), `en_GB`, `de_DE` or
+`fr_FR`. Set the compiler option `locale`, CLI flag `--locale` or keyword
+`locale` on `S.put` and `S.putn`. No exchange rate conversion is performed.
+
+TIME reads hours and minutes with optional seconds, fractions and AM/PM.
+DATETIME reads an English DATE followed by a colon or spaces and a clock.
+MONYY uses day 1. WORDDATE uses English names, abbreviated as needed.
+Widths below 12 use a month alone. Narrow layouts approximate SAS.
+
+For a variable-length record, `data _null_; set src; put s $varying32. n; run;`
+returns a query DataFrame with one string column named `line`. The compiler
+supports one final [formatted PUT](https://support.sas.com/documentation/cdl/en/lrdict/64316/HTML/default/a000193609.htm)
+of this form. File output, pointer controls and scalar PUT calls with
+`$VARYING` are unsupported. The corresponding Column builder is
+`S.varying(F.col("s"), F.col("n"), 32)`. Lengths are clamped to the field
+width in UTF-8 bytes. Supply lengths on character boundaries.
+
+`ANYDTDTE32.` accepts compact and separated numeric dates, English abbreviated
+month names and common date-time strings. It reads the date component. It
+does not implement every SAS locale or time-only input. Ambiguous dates use
+MDY by default. Two-digit years use the 100-year window starting in 1926.
+Override these choices with compiler options `datestyle='DMY', yearcutoff=1950`
+or CLI flags `--datestyle DMY --yearcutoff 1950`. The accepted orders are MDY,
+DMY and YMD. The Python APIs take the same keyword arguments.
+
+```python
+S.input(F.col("raw"), "ANYDTDTE32.", datestyle="DMY", yearcutoff=1950)
+S.put(F.col("score"), "band.", rules={(0, 10, "[)"): "low", (10, 20): "high", ...: "out"})
+```
+
+The optional third tuple element specifies inclusive or exclusive endpoints
+using `[]`, `[)`, `(]` or `()`. Two-element ranges remain inclusive.
+In SAS, `0 -< 10` corresponds to `(0, 10, "[)")`. Use a constant format name
+for custom catalogs. Column-valued built-in names use Python kernels.
+
+Standard numeric and mixed CAT, CATS, CATT and CATX calls use Spark expressions.
+Numeric fields use the same width-fitting BEST12. expression as PUT with
+padding removed, including in [CAT](https://support.sas.com/documentation/cdl/en/lefunctionsref/63354/HTML/default/p0wism8jqta3qmn1swtpxrs71e9a.htm).
+The optional Python checksum extension `missing=` still uses a UDF.
+The compiler folds constant integer remainders and tracks integral results
+such as YEAR and MONTH. MOD and MODZ handle zero divisors and insufficient
+precision with NULL. MOD also compensates for floating-point errors near
+multiples of the divisor. BEST and implicit numeric conversion approximate
+SAS significant-digit selection, especially for narrow fields and exponents.
+Overflowing fields can display asterisks. A native plan does not imply
+bit-for-bit SAS parity.
+
+See [Delta validation and benchmark results](docs/spark-delta-validation.md)
+for the comparison procedure and timing methodology.
+
+Numeric INPUT and INPUTN map overflow to NULL, including exponent overflow
+such as `1E999`. Character INPUT and PUT widths count UTF-8 bytes. A partial
+final code point is dropped and any unused bytes are filled with spaces.
+For example, `$CHAR1.` applied to é yields a blank, and `$CHAR2.` preserves é.
+Literal and dynamic `$HEX.` encode all bytes before fitting the output width.
 
 ### Errors and random-number portability
 
@@ -1136,7 +1282,7 @@ that use these Python-backed functions.
 | Family | Supported calls |
 | --- | --- |
 | Numeric and rounding | `MOD`, `MODZ`, `DIVIDE`, `FUZZ`, `TRUNC`, `COMPFUZZ`, `CONSTANT`, `ROUNDE`, `ROUNDZ`, `INTZ`, `CEIL`, `CEILZ`, `FLOOR`, `FLOORZ`, `FACT`, `GAMMA`, `LGAMMA`, `DIGAMMA`, `TRIGAMMA`, `BETA`, `LBETA`, `ERF`, `ERFC`, `AIRY`, `DAIRY` |
-| Calendar | `YYQ`, `DATEJUL`, `JULDATE`, `JULDATE7`, `QTR`, `WEEK`, `DATDIF`, `YRDIF`, `NWKDOM`, `HOLIDAY`, IANA-based `TZONEID`, `TZONENAME`, `TZONEOFF`, `TZONES2U`, `TZONEU2S` |
+| Calendar | `YYQ`, `DATEJUL`, `JULDATE`, `JULDATE7`, `QTR`, `WEEK`, `DATDIF`, `YRDIF`, `NWKDOM`, `HOLIDAY`, `TZONEID`, `TZONENAME`, `TZONEOFF`, `TZONES2U`, `TZONEU2S` |
 | Intervals | `INTNX` and `INTCK` support DAY, WEEK, MONTH, QTR, SEMIYEAR, YEAR, HOUR, MINUTE, SECOND, WEEKDAY with custom weekends, SEMIMONTH, TENDAY, WEEKV, YEARV and retail 445/454/544 calendars, including applicable aliases, shifts, multiples and DT forms. Literal arguments use Spark expressions. Column-valued names or options use Python kernels and Python date limits. Interval inference and metadata helpers have a narrower scope. |
 | Character | `LEFT`, `RIGHT`, `TRIM`, `TRIMN`, `STRIP`, `UPCASE`, `LOWCASE`, `PROPCASE`, `CAT`, `CATS`, `CATT`, `CATX`, `CATQ`, `LENGTH`, `LENGTHN`, `LENGTHC`, `LENGTHM`, `SCAN`, `COMPRESS`, `SUBSTR`, `SUBSTRN`, `SUBPAD`, `CHAR`, `FIRST`, `REPEAT`, `REVERSE`, `TRANWRD`, `TRANSTRN`, `TRANSLATE`, `COMPBL`, `IFC`, `CHOOSEC`. `COALESCEC` and `MISSING` use native Spark expressions. |
 | Search, comparison and encoding | `INDEX`, `INDEXC`, `INDEXW`, `FIND`, `FINDC`, `FINDW`, `COUNT`, `COUNTC`, `COUNTW`, `VERIFY`, `COMPARE`, `COMPLEV`, `COMPGED`, `SPEDIS`, `SOUNDEX`, `QUOTE`, `DEQUOTE`, `BYTE`, `RANK`, `COLLATE`, URL and HTML encode/decode. `INDEX` uses a native Spark expression. |
@@ -1146,8 +1292,12 @@ that use these Python-backed functions.
 Coverage follows Spark's double and UTF-8 string representation. Exceptional
 `DIVIDE` values use ordinary NULL. Numeric fuzzing, calendar edge cases,
 and locale-dependent character behavior have no SAS comparison fixtures yet.
-The date kernels use Gregorian years supported by Python and the compiler's
-existing two-digit cutoff of 1920. The interval inference functions cover
+The date kernels use Gregorian years supported by Python. Calendar functions
+default to a two-digit cutoff of 1920. Pass `--yearcutoff` to override it.
+Time zone conversions accept IANA names and signed Spark offsets such as
+`+05:30` and `-03:30`, with optional seconds and a maximum magnitude of 18 hours.
+`BYTE` and `RANK` represent values 0–255 as Latin-1 code points in Spark strings.
+`RANK` returns NULL outside this range. Use `KRANK` for Unicode code points. The interval inference functions cover
 common calendar fits. `KCVT` validates text against the named codecs and
 returns Unicode text. `SCAN`, `COUNTW`, `COMPRESS`, and the `FIND` family
 accept dynamic modifiers and character lists in their applicable argument
@@ -1270,8 +1420,10 @@ and alignments. Supported subsets with column-valued options use the Python
 path described above. Custom INTERVALDS calendars receive a diagnostic.
 [SAS interval definitions](https://documentation.sas.com/api/docsets/etsug/15.2/content/intervals.pdf?locale=zh-TW)
 DATE/TODAY, DATETIME and TIME use the Spark session time zone for the local clock.
-Two-digit years use the existing lexer YEARCUTOFF value (1920). Use four-digit
-years when the source session has a different cutoff.
+Set `--yearcutoff YEAR` to apply the same 100-year window to date and datetime
+literals, inline dates, MDY, YYQ, DATEJUL, JULDATE and ANYDTDTE input.
+Without this option, the calendar and literal default is 1920 and the
+ANYDTDTE default is 1926.
 
 See the [Spark 3.5.7 SQL functions](https://spark.apache.org/docs/3.5.7/api/sql/index.html)
 and [Spark CTAS reference](https://spark.apache.org/docs/3.5.7/sql-ref-syntax-ddl-create-table-datasource.html).
@@ -1376,7 +1528,7 @@ Follow its README to run the full regression suite.
 
 ## Package layout and review findings
 
-All modules live under `src/sas2pyspark/` and keep the `sas2pyspark.*` namespace. The rockspec discovers modules under `src/`. Tests live under `tests/`. The supplied archive did not declare a license.
+All modules live under `src/sas2pyspark/` and keep the `sas2pyspark.*` namespace. The rockspec discovers modules under `src/`. Tests live under `tests/`. The project uses the [MIT License](LICENSE). CSV and PNG files carry their license in adjacent `.license` files.
 
 | Original issue | Correction |
 | --- | --- |

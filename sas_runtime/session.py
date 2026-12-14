@@ -55,8 +55,6 @@ def create_delta_session():
         "SAS_RUNTIME_WAREHOUSE": "spark.sql.warehouse.dir",
         "SAS_RUNTIME_METASTORE_URI": "spark.hadoop.hive.metastore.uris",
         "MINIO_ENDPOINT": "spark.hadoop.fs.s3a.endpoint",
-        "MINIO_ACCESS_KEY": "spark.hadoop.fs.s3a.access.key",
-        "MINIO_SECRET_KEY": "spark.hadoop.fs.s3a.secret.key",
     }
     for env, key in settings.items():
         if env in os.environ:

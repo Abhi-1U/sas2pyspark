@@ -81,6 +81,37 @@ local function char_class(chars,modifiers,allowed,reject,node)
     '['..(keep and '^' or '')..table.concat(members)..']'
 end
 
+-- SQL-only jobs cannot use the error-aware Python kernel. Catch malformed
+-- delimiters without interpreting Java regex syntax as Lua patterns.
+local function balanced_pattern(body,flags)
+  local groups,classes,quoted=0,0,false
+  local i=1
+  while i<=#body do
+    local c=body:sub(i,i)
+    if quoted then
+      if body:sub(i,i+1)=='\\E' then quoted=false;i=i+1 end
+    elseif c=='\\' then
+      if i==#body then return false end
+      quoted=body:sub(i+1,i+1)=='Q'
+      i=i+1
+    elseif c=='#' and flags:find('x',1,true) then
+      i=body:find('[\r\n]',i) or #body
+    elseif c=='[' then
+      classes=classes+1
+      if body:sub(i+1,i+1)=='^' then i=i+1 end
+      if body:sub(i+1,i+1)==']' then i=i+1 end
+    elseif classes>0 then
+      if c==']' then classes=classes-1 end
+    elseif c=='(' then groups=groups+1
+    elseif c==')' then
+      groups=groups-1
+      if groups<0 then return false end
+    end
+    i=i+1
+  end
+  return groups==0 and classes==0
+end
+
 function M.resolve(node,name,arguments,resolve,reject)
   local spec=signatures[name]
   if #arguments<spec.min or #arguments>spec.max then reject(node,'FUNC-ARITY','Invalid '..name..' argument count') end
@@ -106,6 +137,9 @@ function M.resolve(node,name,arguments,resolve,reject)
     local body,flags=pattern:match('^/(.*)/([imsx]*)$')
     if not body or body:find('(?P',1,true) or body:find('(?(',1,true) or body:find('\\K',1,true) then
       reject(node,'FUNC-PRX','Expected a Java-compatible SAS /pattern/ with optional i, m, s, or x flags')
+    end
+    if not balanced_pattern(body,flags) then
+      reject(node,'FUNC-PRX','Unbalanced PRXMATCH pattern or trailing escape')
     end
     extra.pattern=(flags~='' and '(?'..flags..')' or '')..body
   end
@@ -168,7 +202,13 @@ end
 
 function M.functions.PRXMATCH(args,node,ctx)
   local pattern=ctx.dialect.render_literal(node.resolved_signature.pattern,{kind='character'})
-  return 'REGEXP_INSTR('..str(args[2])..', '..pattern..')'
+  -- Spark 3.5 reports Java UTF-16 offsets. Slice in those units before
+  -- counting UTF-8 bytes, including when the prefix contains surrogate pairs.
+  local source=str(args[2])
+  return "ELEMENT_AT(TRANSFORM(ARRAY(NAMED_STRUCT('src', "..source..
+    ", 'pos', REGEXP_INSTR("..source..", "..pattern.."))), loc -> CASE WHEN loc.pos = 0 THEN 0 "..
+    "ELSE OCTET_LENGTH(DECODE(SUBSTRING(ENCODE(loc.src, 'UTF-16LE'), 1, "..
+    "2 * (loc.pos - 1)), 'UTF-16LE')) + 1 END), 1)"
 end
 
 function M.functions.SAS_RESIZE(args,node)

@@ -190,7 +190,7 @@ local function emit_python(steps,bundle,clean,profile)
             else
               call='macro_values['..root.macro_capture..'] = numeric_sql('..call..'.first()[0])'
             end
-          elseif root and root.kind=='RelationalQuery' and not root.noprint then
+          elseif statement.kind=='put_record' or root and root.kind=='RelationalQuery' and not root.noprint then
             call=clean and python.call('queries.append',{call}) or 'queries.append('..call..')'
           end
           lines[#lines+1]=call

@@ -268,9 +268,22 @@ L.any = L.datetime + L.date + L.time + L.name_literal + L.hex_string +
   L.bit_string + L.string + L.number + L.missing + unterminated
 
 --- Match a literal at an offset, returning capture and its diagnostics; nil if absent.
-function L.scan(source, offset)
+function L.scan(source, offset, cutoff)
   local result = lpeg.match(L.any, source, offset or 1)
   if not result then return nil, {} end
+  -- Keep the shared LPeg patterns immutable across compiler instances.
+  if cutoff and result.two_digit_year then
+    local year = cutoff + (tonumber(result.year_text) - cutoff) % 100
+    local days, err = L.sas_date_to_days(year, result.month, result.day)
+    if not days then
+      bad(result, 'LEX-DATE', err, source)
+    else
+      result.year, result.days = year, days
+      if result.kind == 'date' then result.value = days
+      elseif result.fractional_digits then result.value.days = days
+      else result.value = days * 86400 + result.seconds end
+    end
+  end
   return result, result.diagnostics
 end
 

@@ -133,3 +133,98 @@ describe('Idiomatic deployment metadata',function()
     assert.equals(require('sas2pyspark.transpilers.minio_hive')('',true),body)
   end)
 end)
+
+describe('Spark review regressions',function()
+  it('renders both CASE forms and optional ELSE in every idiomatic profile',function()
+    local sql=[[
+      proc sql;
+      create table banded as select id,
+        case when amount<0 then 1 else 0 end as negative,
+        case amount when 1 then 2 when 2 then 3 end as next_value
+      from orders;
+      quit;]]
+    for _,profile in ipairs({'generic','minio-hive','minio-delta'}) do
+      local job=generate(sql,'idiomatic',{spark_profile=profile})
+      assert.matches('F.when(',job,1,true)
+      assert.matches('.otherwise(',job,1,true)
+      assert.matches('.when(',job,1,true)
+    end
+  end)
+
+  it('keeps date and datetime cutoffs local to each compilation',function()
+    local literals=require('sas2pyspark.lexer.literals')
+    local source="data dates; d='01jan24'd; run;"
+    for _,cutoff in ipairs({1950,1920,1950}) do
+      local days=literals.sas_date_to_days(cutoff==1950 and 2024 or 1924,1,1)
+      local job=generate(source,'strict',{spark_profile='generic',yearcutoff=cutoff})
+      assert.matches(tostring(days),job,1,true)
+      local stamp=literals.scan("'01jan24:00:00:01.5'dt",1,cutoff)
+      assert.equals(days,stamp.value.days)
+    end
+    local leap=literals.scan("'29feb00'd",1,1900)
+    assert.is_true(leap.invalid)
+    assert.equals(1924,literals.scan("'01jan24'd",1).year)
+  end)
+
+  it('bounds array expansion before allocating members',function()
+    for _,declaration in ipairs({
+      'array a[1000000];',
+      'array a[*] v1-v1000000;',
+      'array a[1000000] _temporary_ (1000000*1);',
+      'array a[1]; array b[4096];',
+    }) do
+      local result=compiler.transpile('data a; '..declaration..' run;',{
+        dialect='pyspark',spark_fidelity='idiomatic',stop_after='analyze'})
+      assert.is_false(result.ok)
+      assert.equals('SEM-ARRAY',result.diagnostics[1].code)
+      assert.matches('limit',result.diagnostics[1].message)
+    end
+  end)
+end)
+
+describe('Spark input safety',function()
+  it('rejects malformed SQL-only regex delimiters and preserves valid escapes',function()
+    for _,pattern in ipairs({'/[/', '/(abc/', '/a)/'}) do
+      local result=compiler.transpile("data out; x=prxmatch('"..pattern.."','a'); run;",{dialect='spark'})
+      assert.is_false(result.ok)
+      assert.equals('FUNC-PRX',result.diagnostics[1].code)
+    end
+    for _,pattern in ipairs({'/[abc]/i', '/[(]/', '/\\[/', '/(a|b)/'}) do
+      local result=compiler.transpile("data out; x=prxmatch('"..pattern.."','a'); run;",{dialect='spark'})
+      assert.is_true(result.ok,pattern)
+    end
+  end)
+
+  it('checks character initialization bytes and new columns across arrays',function()
+    for _,body in ipairs({'array a[4096] $ 32767;', 'array a[513];',
+        'array a[100] $ 2000; array b[100] $ 2000;'}) do
+      local result=compiler.transpile('data out; '..body..' run;',{dialect='pyspark',stop_after='analyze'})
+      assert.is_false(result.ok)
+      assert.equals('SEM-ARRAY',result.diagnostics[1].code)
+    end
+    local ok=compiler.transpile('data out; array a[512] $ 512; run;',{dialect='pyspark',stop_after='analyze'})
+    assert.is_true(ok.ok)
+  end)
+end)
+
+describe('Deployment authentication',function()
+  it('leaves S3A credential discovery to the deployment',function()
+    local function check(body)
+      assert.is_nil(body:find('MINIO_%u+_KEY'))
+      assert.is_nil(body:find('fs.s3a.access.key',1,true))
+      assert.is_nil(body:find('fs.s3a.secret.key',1,true))
+      assert.is_nil(body:find('fs.s3a.aws.credentials.provider',1,true))
+    end
+    for _,profile in ipairs({'minio-hive','minio-delta'}) do
+      for _,mode in ipairs({'strict','idiomatic'}) do
+        check(generate(source,mode,{spark_profile=profile}))
+      end
+      check(generate(source,'strict',{spark_profile=profile,spark_code_style='clean'}))
+    end
+    for _,file in ipairs({'sas_runtime/hive.py','sas_runtime/session.py'}) do
+      local f=assert(io.open(file))
+      check(f:read('a'))
+      f:close()
+    end
+  end)
+end)

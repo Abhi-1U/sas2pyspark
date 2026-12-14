@@ -203,7 +203,7 @@ function Parser:expression(stops)
     self.errors[#self.errors+1]=diag('PAR-302','Expression parser unavailable',span(self.src,first.a,limit))
     self.i=j; return nil
   end
-  local context={stop_pos=limit,source=self.src}
+  local context={stop_pos=limit,source=self.src,yearcutoff=self.ctx.yearcutoff}
   for k,v in pairs(self.ctx) do context[k]=v end
   context.stop_pos=limit
   local ok, expr, nextpos, ds=pcall(parse,self.src,first.a,context)
@@ -428,6 +428,17 @@ function Parser:statement()
   if kw=='DO' then return self:do_block() end
   if kw=='WHERE' then return self:where_stmt() end
   if kw=='BY' then return self:by_stmt() end
+  if kw=='PUT' and identifier(self:peek(1)) and self:peek(2).v=='$' then
+    self:take()
+    local field=self:read_name()
+    self:take()
+    local width=self:peek().upper:match('^VARYING(%d+)$')
+    if not width then return self:unsupported(t.a,'Expected $VARYINGw. length') end
+    self:take()
+    self:expect('.')
+    local length=self:read_name()
+    return node(self.src,'PutVarying',t.a,self:semicolon(),{field=field,length=length,width=tonumber(width)})
+  end
   if kw=='OUTPUT' then return self:output_stmt() end
   if kw=='CALL' then return self:call_stmt() end
   if kw=='SUBSTR' and self:peek(1).v=='(' then return self:substring_assignment() end

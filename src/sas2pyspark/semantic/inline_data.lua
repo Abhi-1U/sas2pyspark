@@ -85,11 +85,11 @@ local function delimited(line,delimiter,dsd)
   return fields
 end
 
-local function parse_date(text,format)
+local function parse_date(text,format,cutoff)
   if format=='DATE' then
     local value=text:gsub('[ /%-]','')
     if not value:match('^%d%d?%a%a%a%d+$') then return nil end
-    local literal,issues=literals.scan("'"..value.."'d",1)
+    local literal,issues=literals.scan("'"..value.."'d",1,cutoff)
     return literal and #issues==0 and literal.value or nil
   end
   local a,b,c=text:match('^(%d+)[/%-%.](%d+)[/%-%.](%d+)$')
@@ -106,13 +106,13 @@ local function parse_date(text,format)
   if (#year~=2 and #year~=4) or #month>2 or #day>2 then return nil end
   year,month,day=tonumber(year),tonumber(month),tonumber(day)
   if year<100 and #(format=='YYMMDD' and a or c)==2 then
-    local cutoff=literals.YEARCUTOFF
+    cutoff=cutoff or literals.YEARCUTOFF
     year=cutoff+(year-cutoff)%100
   end
   return literals.sas_date_to_days(year,month,day)
 end
 
-local function value_for(token,format,typ)
+local function value_for(token,format,typ,cutoff)
   local text=format.raw and token or trim(token)
   if format.width then text=text:sub(1,format.width) end
   if typ.kind=='character' then
@@ -123,7 +123,7 @@ local function value_for(token,format,typ)
   end
   if text=='' or text=='.' then return {} end
   if format.semantic_kind then
-    local date=parse_date(text,format.format)
+    local date=parse_date(text,format.format,cutoff)
     return date and {value=date},'Invalid date field'
   end
   if format.format=='COMMA' then text=text:gsub('[,%$ ]','') end
@@ -138,7 +138,7 @@ local function value_for(token,format,typ)
   return {value=value}
 end
 
-function M.rows(raw,columns,formats,opts,on_error)
+function M.rows(raw,columns,formats,opts,on_error,cutoff)
   local result={}
   local delimiter=opts.delimiter or (opts.dsd and ',' or nil)
   local first_line=raw.span.start_line
@@ -157,7 +157,7 @@ function M.rows(raw,columns,formats,opts,on_error)
       end
       local row={}
       for i,format in ipairs(formats) do
-        local cell,message=value_for(fields[i] or '',format,columns[i].type)
+        local cell,message=value_for(fields[i] or '',format,columns[i].type,cutoff)
         if not cell then on_error(first_line,message..' for '..columns[i].name) end
         row[i]=cell
       end

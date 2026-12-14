@@ -31,9 +31,10 @@ import re
 
 from pyspark.sql import Column, functions as F
 
-from ._columns import column as _column, number as _number
+from ._columns import column as _column, number as _number, char_pad, decode_slice as _decode_slice
 from .checksums import fixed_bytes, hex, hexw, md5, sha1, sha224, sha256, sha256_hex, sha384, sha512
-from .formats import input, put
+from .formats import varying, input, put
+from .native_numeric import best as _best, mod, modz, mod_integer
 from . import dynamic_formats as _dynamic, financial as _financial, randoms as _randoms
 from .dynamic_formats import vname, vlabel
 from .intervals import intck, intnx
@@ -131,7 +132,32 @@ def coalescec(*values):
     return F.coalesce(*(F.when(F.rtrim(text) != "", text) for text in texts), F.lit(""))
 
 
+def _cat_field(kind, value):
+    # Numeric BEST12. is already unpadded and never blank. Keep the CATX
+    # blank check inside the character branch so Spark can fold it away.
+    if not isinstance(value, Column) and value is not None and not isinstance(value, str):
+        return _best(value)
+    text = _text(value)
+    if kind == "catt":
+        text = F.rtrim(text)
+    elif kind in ("cats", "catx"):
+        text = F.trim(text)
+        if kind == "catx":
+            text = F.when(text != "", text)
+    if not isinstance(value, Column):
+        return text
+    dtype = F.call_function("typeof", value)
+    numeric = dtype.isin("tinyint", "smallint", "int", "bigint", "float", "double") | dtype.startswith("decimal(")
+    return F.when(numeric, _best(value)).otherwise(text)
+
+
 def _cat(kind, option, values):
+    if kind != "catq":
+        fields = [_cat_field(kind, v) for v in values]
+        if kind == "catx":
+            return F.call_function("concat_ws", _text(option), *fields)
+        return F.concat(*fields)
+
     # One Python call handles all numeric conversions. Spark folds typeof at analysis.
     args = []
     for value in values:
@@ -607,12 +633,6 @@ def compress(value, characters=" ", modifiers=""):
     return _characters.compress(value, characters, modifiers)
 
 
-def _decode_slice(data):
-    # The input is a slice of valid UTF-8, so only its two ends can be partial.
-    edges = r"^([89AB].)+|([CD].|E.([89AB].)?|F.([89AB].){0,2})$"
-    return F.decode(F.unhex(F.regexp_replace(F.hex(data), edges, "")), "UTF-8")
-
-
 def substr(value, start, length=None):
     source = _text(value)
     raw = F.encode(source, "UTF-8")
@@ -628,13 +648,6 @@ def substr(value, start, length=None):
 def char_fit(value, width):
     source = _text(value)
     return F.when(F.octet_length(source) <= _number(width), source).otherwise(F.lit(""))
-
-
-def char_pad(value, width):
-    source = _text(value)
-    size = _number(width).cast("int")
-    clipped = F.when(F.octet_length(source) <= size, source).otherwise(substr(source, 1, size))
-    return F.concat(clipped, F.call_function("space", size - F.octet_length(clipped)))
 
 
 def prxmatch(expression, source):
@@ -787,25 +800,26 @@ def inputc(value, fmt, width=None, *, rules=None):
     return _dynamic.dispatch(_dynamic.inputc, value, fmt, width, rules=rules)
 
 
-def inputn(value, fmt, width=None, decimals=None, *, rules=None):
-    return _dynamic.dispatch(_dynamic.inputn, value, fmt, width, decimals, rules=rules)
+def inputn(value, fmt, width=None, decimals=None, *, rules=None, datestyle="MDY", yearcutoff=1926):
+    return _dynamic.dispatch(_dynamic.inputn, value, fmt, width, decimals, rules=rules, datestyle=datestyle, yearcutoff=yearcutoff)
 
 
 def putc(value, fmt, width=None, *, rules=None):
     return _dynamic.dispatch(_dynamic.putc, value, fmt, width, rules=rules)
 
 
-def putn(value, fmt, width=None, decimals=None, *, rules=None):
-    return _dynamic.dispatch(_dynamic.putn, value, fmt, width, decimals, rules=rules)
+def putn(value, fmt, width=None, decimals=None, *, rules=None, locale="en_US"):
+    return _dynamic.dispatch(_dynamic.putn, value, fmt, width, decimals, rules=rules, locale=locale)
 
 
-def vvalue(value, fmt=None, *, schema=None, rules=None):
+def vvalue(value, fmt=None, *, schema=None, rules=None, locale="en_US"):
     if schema is not None:
         name, meta = _dynamic._field(value, schema)
         fmt = fmt or meta.get("format")
         value = F.col(name)
     if fmt is None:
-        return _dynamic.vvalue(value)
+        c = _column(value)
+        return F.when(F.call_function("typeof", c) == "string", _text(c)).otherwise(put(c, "BEST12."))
     if isinstance(fmt, str) and fmt.upper().startswith("BEST"):
         return putn(value, fmt)
-    return put(value, fmt, rules=rules)
+    return put(value, fmt, rules=rules, locale=locale)

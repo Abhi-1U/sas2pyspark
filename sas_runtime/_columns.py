@@ -32,3 +32,18 @@ def column(value):
 
 def number(value):
     return column(value).cast("double")
+
+
+def decode_slice(data):
+    # The input is a slice of valid UTF-8, so only its two ends can be partial.
+    edges = r"^([89AB].)+|([CD].|E.([89AB].)?|F.([89AB].){0,2})$"
+    return F.decode(F.unhex(F.regexp_replace(F.hex(data), edges, "")), "UTF-8")
+
+
+def char_pad(value, width):
+    """Clip at a complete UTF-8 boundary and fill any unused bytes with blanks."""
+    source = F.coalesce(column(value).cast("string"), F.lit(""))
+    size = number(width).cast("int")
+    prefix = F.encode(source, "UTF-8").substr(F.lit(1), size)
+    clipped = F.when(F.octet_length(source) <= size, source).otherwise(decode_slice(prefix))
+    return F.concat(clipped, F.call_function("space", size - F.octet_length(clipped)))

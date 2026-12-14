@@ -333,6 +333,14 @@ _TIMEZONE = "spark.sql.session.timeZone"
 
 
 def _zone(name):
+    # Spark accepts fixed offsets as well as IANA region names.
+    offset = re.fullmatch(r"([+-])([0-9]{2}):([0-9]{2})(?::([0-9]{2}))?", name)
+    if offset:
+        hours, minutes, seconds = map(int, offset.groups("0")[1:])
+        if minutes > 59 or seconds > 59 or (hours, minutes, seconds) > (18, 0, 0):
+            raise ValueError(f"Invalid time zone offset: {name}")
+        delta = timedelta(hours=hours, minutes=minutes, seconds=seconds)
+        return timezone(-delta if offset[1] == "-" else delta)
     try:
         return ZoneInfo(name)
     except KeyError:

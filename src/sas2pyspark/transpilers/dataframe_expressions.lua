@@ -121,14 +121,17 @@ emit=function(node,ctx,resolve)
   elseif kind=='case' then
     local lines={}
     for i,branch in ipairs(node.branches) do
-      local test=predicate(branch.test,ctx,resolve)
-      local value=emit(branch.value,ctx,resolve)
+      local test=predicate(branch.when,ctx,resolve)
+      local value=emit(branch.then_expr,ctx,resolve)
       if not test or not value then return end
       lines[i]=python.call(i==1 and 'F.when' or '.when',{test,value})
     end
-    local other=emit(node.otherwise,ctx,resolve)
-    if other then
+    if node.else_expr then
+      local other=emit(node.else_expr,ctx,resolve)
+      if not other then return end
       lines[#lines+1]='.otherwise('..other..')'
+    end
+    if #lines>0 then
       return '(\n    '..table.concat(lines,'\n'):gsub('\n','\n    ')..'\n)'
     end
   elseif kind=='conditional' then
@@ -222,6 +225,9 @@ emit=function(node,ctx,resolve)
     elseif column_helpers[id] then
       if id=='COALESCE' and node.type.kind~='numeric' then return end
       local args=args_of(node.args,ctx,resolve)
+      if args and (id=='MOD' or id=='MODZ') and spec and spec.exact_integer then
+        return python.call('SAS.mod_integer',args)
+      end
       if args and id=='ROUND' and ctx.options.spark_rounding=='idiomatic' then
         local unit=node.args[2]
         if not unit then return python.call('F.round',{args[1]}) end

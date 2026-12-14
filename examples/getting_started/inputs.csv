@@ -1,0 +1,4 @@
+libname,memname,name,type,length,varnum
+WORK,ORDERS,id,numeric,8,1
+WORK,ORDERS,amount,numeric,8,2
+WORK,ORDERS,discount,numeric,8,3

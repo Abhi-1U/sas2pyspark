@@ -69,10 +69,10 @@ local function ladder(expr,definitions)
       test=test.if_true
     end
     if test.kind~='conditional' or not constant(test.if_true,1) or not constant(test.if_false,0) then return end
-    branches[i]={test=test.test,value=step.if_true}
+    branches[i]={when=test.test,then_expr=step.if_true}
     prior=step.if_false
   end
-  local result={kind='case',branches=branches,otherwise=expr.if_true,type=expr.type}
+  local result={kind='case',branches=branches,else_expr=expr.if_true,type=expr.type}
   if outer then
     return {kind='conditional',test=outer,if_true=result,if_false=prior,type=expr.type}
   end

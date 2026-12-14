@@ -162,7 +162,7 @@ local function temporal_call(n, name, args, ctx)
   local kind=signature.result_type
   return {kind='call',function_id=name,resolved_signature={function_id=name,interval=signature.interval,
       method=signature.method,alignment=signature.alignment},
-    type=kind=='integer' and numeric or {kind='numeric',semantic_kind=kind,representation='sas'},
+    type=kind=='integer' and {kind='numeric',integral=name~='SECOND',exact_integer=name~='SECOND' and name~='INTCK'} or {kind='numeric',semantic_kind=kind,representation='sas'},
     args=args,span=n.span,semantics=signature.replay_safe and {replay_safe=true} or nil}
 end
 
@@ -235,7 +235,7 @@ local function spark_scalar_function(node,name,arguments,resolve)
   local kind=arg.type.kind
   if name=='INT' or spark_numeric.functions[name] then
     if kind~='numeric' then reject(node,'FUNC-TYPE',name..' requires a numeric argument') end
-    return {kind='call',function_id=name,args={arg},type=numeric,span=node.span,
+    return {kind='call',function_id=name,args={arg},type=name=='INT' and {kind='numeric',integral=true} or numeric,span=node.span,
       semantics={replay_safe=true}}
   end
   if kind~='numeric' and kind~='character' then
@@ -276,23 +276,35 @@ local function runtime_scalar_function(node,name,arguments,resolve,ctx,in_sql)
     end
     local fmt=(ctx.step_formats or {})[key]
     if fmt==nil then fmt=attr.format end
-    if fmt and fmt~='' and not fmt:upper():match('^BEST%d*%.$') then
-      local literal={kind='literal',value=fmt,type={kind='character',length=#fmt},span=node.span}
-      return spark_formats.resolve(node,'PUT',{ref,literal},function(x) return x end,ctx,reject)
+    if not fmt or fmt=='' then
+      if ref.type.kind=='character' then return ref end
+      fmt='BEST12.'
     end
-    if ref.type.kind=='character' then return ref end
-    if ctx.options.dialect:lower()=='spark' then
-      reject(node,'FUNC-FORMAT','Numeric VVALUE without a supported explicit format requires PySpark')
-    end
-    if fmt and fmt:upper():match('^BEST%d+%.$') then
-      local literal={kind='literal',value=fmt,type={kind='character',length=#fmt},span=node.span}
-      return spark_runtime.resolve(node,'PUTN',{ref,literal},function(x) return x end,reject)
-    end
-    return spark_runtime.resolve(node,name,{ref},function(x) return x end,reject)
+    local literal={kind='literal',value=fmt,type={kind='character',length=#fmt},span=node.span}
+    return spark_formats.resolve(node,'PUT',{ref,literal},function(x) return x end,ctx,reject)
   end
   local result=spark_runtime.resolve(node,name,arguments,resolve,reject)
   local args=result.args
   local first=args[1]
+  if name=='MOD' or name=='MODZ' then
+    local function exact(arg)
+      if arg.macro_parts or arg.operand and arg.operand.macro_parts then return false end
+      local n=numeric_functions.constant_numeric(arg)
+      if n and n==math.floor(n) and math.abs(n)<=2^53 then return true,n end
+      return arg.type.exact_integer
+    end
+    local left,a=exact(first)
+    local right,b=exact(args[2])
+    if a and b and b~=0 then
+      return {kind='literal',value=math.fmod(a,b),type={kind='numeric',integral=true,exact_integer=true},span=node.span}
+    end
+    if left and right then
+      result.resolved_signature={exact_integer=true}
+      result.type={kind='numeric',integral=true,exact_integer=true}
+    end
+  elseif ({CEIL=true,FLOOR=true,CEILZ=true,FLOORZ=true,INTZ=true})[name] then
+    result.type={kind='numeric',integral=true}
+  end
   if name=='UUIDGEN' and args[2] then
     local binary=numeric_functions.constant_numeric(args[2])
     if not binary then reject(node,'FUNC-TYPE','UUIDGEN binary flag must be constant') end
@@ -328,7 +340,7 @@ local function runtime_scalar_function(node,name,arguments,resolve,ctx,in_sql)
         fmt=family..math.floor(width)..'.'..(decimals and math.floor(decimals) or d)
       else constant=false end
     end
-    if constant and (reading or not fmt:match('^BEST%d*%.$')) and
+    if constant and
         not (reading and fmt:match('^%$?HEX%d*%.$')) then
       local literal={kind='literal',value=fmt,type={kind='character',length=#fmt},span=node.span}
       return spark_formats.resolve(node,name:sub(1,-2),{first,literal},function(x) return x end,ctx,reject)
@@ -365,8 +377,10 @@ local function runtime_scalar_function(node,name,arguments,resolve,ctx,in_sql)
       native.resolved_signature.character_native=true
       return native
     end
-  elseif name=='PRXMATCH' and first.kind=='literal' and first.type.kind=='character' and
-      first.value:sub(1,1)=='/' then
+  -- Only specialize patterns that cannot raise PatternSyntaxException.
+  -- General PySpark patterns use the same cached, error-aware kernel as dynamic ones.
+  elseif name=='PRXMATCH' and first.kind=='literal' and not first.macro_parts and
+      first.type.kind=='character' and first.value:match('^/[%w_ ]+/[imsx]*$') then
     local i=0
     return character.resolve(node,name,arguments,function() i=i+1;return args[i] end,reject)
   end
@@ -1136,6 +1150,9 @@ local function spark_data_step(ast,ctx)
   ctx.labels,ctx.step_formats=labels,formats
   local step_arrays,hidden={},{}
   bindings[array_scope]=step_arrays
+  local records=#ast.outputs==1 and ast.outputs[1].name.key=='_null_' and
+    ctx.options.spark_profile=='minio-delta' and ast.statements[#ast.statements] and
+    ast.statements[#ast.statements].kind=='PutVarying'
   local has_input=false
   local self_updates={}
   local function reads_target(expr,key)
@@ -1180,11 +1197,16 @@ local function spark_data_step(ast,ctx)
   for _,ref in ipairs(ast.outputs) do
     local name=dataset(ref,ctx,true)
     local key=symbols.dataset_key(name)
-    if targets[key] or ({_null_=true,_data_=true,_last_=true})[ref.name.key] then
+    if targets[key] or ({_null_=not records,_data_=true,_last_=true})[ref.name.key] then
       reject(ref,'SEM-OUTPUT','Duplicate or special DATA destination '..name)
     end
     local target=dataset_options(ref,ctx,true)
     target.name,target.span=name,ref.span
+    if records then
+      target.keep={'_sas_record'}
+      target.rename={_sas_record='line'}
+      target.properties={put_record=true}
+    end
     targets[key]=target
     step.output_targets[#step.output_targets+1]=target
   end
@@ -1298,6 +1320,9 @@ local function spark_data_step(ast,ctx)
     end
     return value
   end
+  local remaining_members=arrays.max_members
+  local remaining_bytes=arrays.max_character_bytes
+  local remaining_new=arrays.max_new_members
   local function declare_array(st)
     local array=arrays.declaration(st,reject,function(list)
       local members={}
@@ -1310,7 +1335,8 @@ local function spark_data_step(ast,ctx)
         end
       end
       return members
-    end)
+    end,remaining_members)
+    remaining_members=remaining_members-(array.upper-array.lower+1)
     local key=array.name.key
     if step_arrays[key] or bindings[key] or key=='_n_' or key=='_error_' then
       reject(st,'SEM-ARRAY','Array name must be distinct from variables and other arrays: '..array.name.raw)
@@ -1327,13 +1353,39 @@ local function spark_data_step(ast,ctx)
         hidden[name]=true
       end
     end
+    -- Preflight all members before allocating padded literals. Existing
+    -- bindings without initializers only reference their original columns.
+    local function element_type(i,name)
+      local old=bindings[name.key]
+      if old then return old.type end
+      local initial=array.values[i]
+      local text=initial and initial.kind=='string' and initial.value
+      return {kind=(array.character or text) and 'character' or 'numeric',
+        length=array.length or (text and math.max(1,#text) or 8)}
+    end
+    for i,name in ipairs(array.members) do
+      if not bindings[name.key] then
+        remaining_new=remaining_new-1
+        if remaining_new<0 then
+          reject(st,'SEM-ARRAY','ARRAY declarations exceed the DATA step limit of '..arrays.max_new_members..' new variables')
+        end
+      end
+      if not bindings[name.key] or array.values[i] then
+        local typ=element_type(i,name)
+        if typ.kind=='character' and typ.length then
+          remaining_bytes=remaining_bytes-typ.length
+          if remaining_bytes<0 then
+            reject(st,'SEM-ARRAY','ARRAY initializations exceed the DATA step character storage limit of '..
+              arrays.max_character_bytes..' bytes')
+          end
+        end
+      end
+    end
     local seen={}
     for i,name in ipairs(array.members) do
       local old=bindings[name.key]
       local initial=array.values[i]
-      local text=initial and initial.kind=='string' and initial.value
-      local typ=old and old.type or {kind=(array.character or text) and 'character' or 'numeric',
-        length=array.length or (text and math.max(1,#text) or 8)}
+      local typ=element_type(i,name)
       if seen[name.key] or sums[name.key] or merge_flags[name.key] or hidden[name.key] and not array.temporary then
         reject(st,'SEM-ARRAY','Array must have distinct, ordinary element variables: '..name.raw)
       end
@@ -1969,7 +2021,7 @@ local function spark_data_step(ast,ctx)
     plan.columns[#plan.columns+1]=ordinal
     plan.order={guarantee='derived',provenance='inline',keys={{version_id=ordinal.version_id}}}
     plan.rows=inline_data.rows(raw.region,plan.columns,input_formats,inline_infile and inline_infile.options or {},
-      function(line,message) reject(raw,'SEM-DATALINES',message..' on line '..line) end)
+      function(line,message) reject(raw,'SEM-DATALINES',message..' on line '..line) end,ctx.options.yearcutoff)
     step.inline=plan
     skip[raw]=true
   end
@@ -2061,6 +2113,18 @@ local function spark_data_step(ast,ctx)
           resolved.args[1].type.kind=='numeric' then
         ctx.prx_capture={handle=resolved.args[1],source=resolved.args[2]}
       end
+    elseif st.kind=='PutVarying' then
+      if not records or st~=ast.statements[#ast.statements] or bindings._sas_record or st.width<1 or st.width>32767 then
+        reject(st,'SEM-PUT-VARYING','Expected one final PUT field $VARYINGw. length in DATA _NULL_ (1-32767 bytes)')
+      end
+      local function variable(id) return scalar({tag='VariableRef',name=id,span=st.span},bindings,ctx) end
+      local field,length=variable(st.field),variable(st.length)
+      if field.type.kind~='character' or length.type.kind~='numeric' then
+        reject(st,'SEM-PUT-VARYING','Expected a character field and numeric length variable')
+      end
+      assignment({target={raw='_sas_record',key='_sas_record'},span=st.span},nil,nil,nil,
+        {kind='call',function_id='SAS_VARYING',args={field,length,{kind='literal',value=st.width,type=numeric,span=st.span}},
+         type={kind='character',length=st.width},span=st.span})
     elseif st.kind=='CallStatement' and st.routine.key=='sortc' then
       local args,seen={},{}
       if #st.arguments==0 then reject(st,'FUNC-ARITY','CALL SORTC needs character variables') end
@@ -2344,7 +2408,7 @@ local function spark_data_step(ast,ctx)
     inherit_set_order(step.inputs[1],visible,ctx)
   end
   step.final_versions=order
-  return step,nil,nil,visible
+  return step,nil,nil,records and {} or visible
 end
 
 local function sql_statement(st,ctx)
@@ -2567,7 +2631,7 @@ local function spark_sql_statement(st,ctx,noprint)
       elseif kind=='StringLiteral' and not n.value:find('%z') then
         return {kind='literal',span=n.span,value=n.value,type={kind='character',length=math.max(1,#n.value)},macro_parts=n.macro_parts}
       elseif kind=='SasTypedLiteral' and ({d=true,dt=true,t=true})[n.suffix] then
-        local parsed,issues=literals.scan(n.raw,1)
+        local parsed,issues=literals.scan(n.raw,1,ctx.options.yearcutoff)
         if not parsed or #issues>0 then reject(n,'SEM-DATE-LITERAL','Invalid SAS temporal literal') end
         local result=temporal_literal(parsed)
         result.span=n.span
@@ -2908,7 +2972,7 @@ function M.analyze(ast,context)
     elseif step.kind=='ProcStep' and step.procedure=='FORMAT' and spark(ctx) then
       add(step,function(node,context) spark_formats.compile(node,context,reject) end)
     elseif step.kind=='ProcStep' and spark(ctx) and
-        ({MEANS=true,SUMMARY=true,FREQ=true,TRANSPOSE=true,APPEND=true})[step.procedure] then
+        ({RANK=true,MEANS=true,SUMMARY=true,FREQ=true,TRANSPOSE=true,APPEND=true})[step.procedure] then
       add(step,spark_procedure)
     else
       diagnostics[#diagnostics+1]={code='SEM-STEP-UNSUPPORTED',severity='error',span=step.span,

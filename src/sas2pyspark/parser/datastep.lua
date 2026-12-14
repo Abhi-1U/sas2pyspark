@@ -178,7 +178,7 @@ local function option_value(ctx, key, a, b)
     return {kind='ControlVariable',name=id,raw=text}
   end
   if key=='where' then
-    local expression,_,issues=require('sas2pyspark.parser.expressions').parse(s,left,{stop_pos=b})
+    local expression,_,issues=require('sas2pyspark.parser.expressions').parse(s,left,{stop_pos=b,yearcutoff=ctx.opts.yearcutoff})
     for _,issue in ipairs(issues) do ctx.diagnostics[#ctx.diagnostics+1]=issue end
     return {kind='WhereOptionValue',expression=expression,raw=text}
   end

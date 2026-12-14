@@ -245,12 +245,77 @@ local function transpose(ast,source,scope,header,ctx,api)
     result_type=typ,span=ast.span}},columns
 end
 
+local function rank(ast,source,scope,header,ctx,api,input)
+  local reject=api.reject
+  local body=statements(ast,{BY=true,VAR=true,RANKS=true},reject)
+  local target=api.target(header.OUT,ast,ctx)
+  local mode,groups
+  for _,key in ipairs{'GROUPS','PERCENT','FRACTION','NPLUS1'} do
+    if header[key] then
+      if mode then reject(header[key],'SEM-RANK','Choose only one PROC RANK method') end
+      mode=key
+    end
+  end
+  if header.GROUPS then
+    local raw=header.GROUPS.value
+    groups=raw:match('^%d+$') and tonumber(raw)
+    if not groups or groups<1 or groups>2147483647 then
+      reject(header.GROUPS,'SEM-RANK','GROUPS= requires a positive 32-bit integer')
+    end
+  end
+  local ties=header.TIES and header.TIES.value:upper() or (mode and not groups and 'HIGH' or 'MEAN')
+  if not ({LOW=true,HIGH=true,MEAN=true,DENSE=true})[ties] then
+    reject(header.TIES,'SEM-RANK','TIES= must be LOW, HIGH, MEAN or DENSE')
+  end
+
+  -- Partition windows by value, independent of physical input order.
+  local by,keys={},{}
+  if body.BY then
+    if body.BY.notsorted or #body.BY.variables==0 then
+      reject(body.BY,'SEM-RANK','Expected ordinary BY variables')
+    end
+    for _,item in ipairs(body.BY.variables) do
+      local col=column(scope,item.name,body.BY,reject)
+      if keys[col.name] then reject(body.BY,'SEM-RANK','Repeated BY variable '..col.name) end
+      keys[col.name]=true
+      by[#by+1]=col
+    end
+  end
+  local vars=column_list(body.VAR,scope,reject)
+  if body.RANKS and (not body.VAR or not body.RANKS.explicit_names or #body.RANKS.items~=#vars) then
+    reject(body.RANKS,'SEM-RANK','Supply VAR and one explicit RANKS name per variable')
+  end
+  if not body.VAR then
+    for _,col in ipairs(input) do
+      if col.type.kind=='numeric' and not keys[col.name] then vars[#vars+1]=col end
+    end
+  end
+  if #vars==0 then reject(ast,'SEM-RANK','No numeric analysis variables') end
+  local columns,positions,fields={},{},{}
+  for i,col in ipairs(input) do
+    columns[i]=col
+    positions[col.name]=i
+  end
+  for i,col in ipairs(vars) do
+    if col.type.kind~='numeric' or keys[col.name] then
+      reject(body.VAR,'SEM-RANK','VAR requires numeric variables outside the BY list')
+    end
+    local name=body.RANKS and api.spelling(body.RANKS.items[i].identifier,ctx.options) or col.name
+    local position=body.RANKS and #columns+1 or positions[col.name]
+    columns[position]={name=name,type=numeric}
+    fields[i]={column=col,name=name,position=position}
+  end
+  return {kind='rank',source=source,target=target,input=input,by=by,fields=fields,
+    method=mode,groups=groups,ties=ties,descending=header.DESCENDING~=nil},columns
+end
+
 function M.build(ast,ctx,api)
   local kind=ast.procedure
   local allowed={
     MEANS=setmetatable({DATA=true,NOPRINT=true,NWAY=true,MISSING=true},{__index=statistics}),
     SUMMARY=setmetatable({DATA=true,NOPRINT=true,NWAY=true,MISSING=true},{__index=statistics}),
     FREQ={DATA=true,NOPRINT=true,ORDER=true,MISSING=true},
+    RANK={DATA=true,OUT=true,GROUPS=true,TIES=true,DESCENDING=true,PERCENT=true,FRACTION=true,NPLUS1=true},
     TRANSPOSE={DATA=true,OUT=true,NAME=true,LET=true},
     APPEND={DATA=true,BASE=true},
   }
@@ -259,8 +324,8 @@ function M.build(ast,ctx,api)
   local input=api.columns(source,ast,ctx)
   local scope={}
   for _,col in ipairs(input) do scope[col.name:lower()]=col end
-  local method=({MEANS=means,SUMMARY=means,FREQ=freq,APPEND=append,TRANSPOSE=transpose})[kind]
-  local plan,columns=method(ast,source,scope,opts,ctx,api)
+  local method=({RANK=rank,MEANS=means,SUMMARY=means,FREQ=freq,APPEND=append,TRANSPOSE=transpose})[kind]
+  local plan,columns=method(ast,source,scope,opts,ctx,api,input)
   if kind~='APPEND' and symbols.dataset_key(plan.target)==symbols.dataset_key(source) then
     api.reject(ast,'SEM-OVERWRITE','Procedure output cannot overwrite its input')
   end

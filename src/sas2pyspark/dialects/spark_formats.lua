@@ -21,8 +21,10 @@
 -- SOFTWARE.
 
 --- SAS format catalogs and PUT/INPUT over Spark's SAS numeric storage units.
+local native=require('sas2pyspark.dialects.spark_native')
 local character=require('sas2pyspark.dialects.spark_character')
 local literals=require('sas2pyspark.lexer.literals')
+local registry=require('sas2pyspark.dialects.format_registry')
 local M={functions={}}
 local numeric={kind='numeric'}
 local date={kind='numeric',semantic_kind='date',representation='sas'}
@@ -78,14 +80,19 @@ function M.compile(step,ctx,reject)
         i=i+1
       else
         rule.low=endpoint(spec.input_type)
+        if tokens[i] and tokens[i].raw=='<' then rule.low.open=true; i=i+1 end
         if tokens[i] and tokens[i].raw=='-' then
           i=i+1
+          local open=tokens[i] and tokens[i].raw=='<'
+          if open then i=i+1 end
           rule.high=endpoint(spec.input_type)
+          rule.high.open=open
+        elseif rule.low.open then reject(statement,'SEM-PROC-FORMAT','Expected a range after <')
         end
         if rule.low.bound=='HIGH' or rule.high and rule.high.bound=='LOW' or
             not rule.high and rule.low.bound or
             rule.high and (rule.low.missing or rule.high.missing or
-              (rule.low.value and rule.high.value and rule.low.value>rule.high.value)) then
+              (rule.low.value and rule.high.value and (rule.low.value>rule.high.value or rule.low.value==rule.high.value and (rule.low.open or rule.high.open)))) then
           reject(statement,'SEM-PROC-FORMAT','Invalid format range')
         end
       end
@@ -107,7 +114,7 @@ function M.compile(step,ctx,reject)
       else
         local function before(a,b)
           if a.missing or b.missing then return a.missing and not b.missing end
-          return not a.bound and not b.bound and a.value<b.value
+          return not a.bound and not b.bound and (a.value<b.value or a.value==b.value and (a.open or b.open))
         end
         for _,prior in ipairs(spec.rules) do
           if not before(prior.high or prior.low,rule.low) and not before(rule.high or rule.low,prior.low) then
@@ -137,7 +144,19 @@ function M.resolve(node,name,arguments,resolve,ctx,reject)
   else
     local family,width,decimals=raw:match('^(.-)(%d+)%.(%d*)$')
     width,decimals=tonumber(width),tonumber(decimals) or 0
-    local date_format=({DATE=9,YYMMDD=10,MMDDYY=10,DDMMYY=10,E8601DA=10})[family]
+    if not family then family=raw:match('^(.-)%.$') end
+    local def=registry[family]
+    local reading=name=='INPUT'
+    if reading then def=registry.inputs[family] or def end
+    if def and def.modes then
+      width=width or (reading and family=='BEST' and 32 or def.default)
+      if not def.modes:find(reading and 'i' or 'o') or width<def.min or width>def.max or
+          decimals>=width or decimals>def.decimals or def.dates and not def.dates[width] or
+          reading and family=='DATE' and width<7 or
+          not reading and decimals>0 and (family=='TIME' and width<9+decimals or family=='DATETIME' and width<17+decimals) then
+        reject(node,'FUNC-FORMAT','Invalid or unsupported SAS format '..raw)
+      end
+    end
     if name=='PUT' and (family=='$HEX' or family=='HEX' or raw=='$HEX.' or raw=='HEX.') then
       family=family or raw:sub(1,-2)
       local bytes=family=='$HEX'
@@ -149,22 +168,25 @@ function M.resolve(node,name,arguments,resolve,ctx,reject)
         reject(node,'FUNC-FORMAT','Invalid hexadecimal format '..raw)
       end
       result={kind='character',length=width}
-    elseif date_format and width==date_format then
-      if value.type.kind~=(name=='PUT' and 'numeric' or 'character') then reject(node,'FUNC-TYPE','Input type does not match '..raw) end
-      result=name=='PUT' and {kind='character',length=width} or date
-    elseif family=='$' or family=='$CHAR' then
-      if value.type.kind~='character' or width<1 or width>32767 or decimals~=0 then
-        reject(node,'FUNC-FORMAT','Invalid character format '..raw)
+    elseif def and def.modes then
+      local char=family:sub(1,1)=='$'
+      if value.type.kind~=((reading or char) and 'character' or 'numeric') then
+        reject(node,'FUNC-TYPE','Input type does not match '..raw)
       end
-      result={kind='character',length=width}
-    elseif (family=='' or family=='COMMA' or (family=='Z' and name=='PUT') or (family=='BEST' and name=='INPUT')) and
-        width>=1 and width<=32 and decimals>=0 and decimals<width then
-      if value.type.kind~=(name=='PUT' and 'numeric' or 'character') then reject(node,'FUNC-TYPE','Input type does not match '..raw) end
-      result=name=='PUT' and {kind='character',length=width} or numeric
+      result=(not reading or char) and {kind='character',length=width} or
+        (def.dates or family=='ANYDTDTE') and date or numeric
     else
       reject(node,'FUNC-FORMAT','Unsupported or undefined SAS format '..raw)
     end
-    spec={family=family,width=width,decimals=decimals,date_format=date_format~=nil}
+    spec={family=family,width=width,decimals=decimals,pattern=def and def.dates and def.dates[width]}
+    if family=='NLMNY' then spec.locale=ctx.options.locale or 'en_US' end
+    if reading and (family=='DATETIME' or family=='TIME') then
+      result={kind='numeric',semantic_kind=family:lower(),representation='sas'}
+    end
+    if reading and (spec.pattern or family=='ANYDTDTE' or family=='DATETIME') then
+      spec.datestyle=ctx.options.datestyle or 'MDY'
+      spec.yearcutoff=ctx.options.yearcutoff or 1926
+    end
     if family=='$HEX' then spec.byte_width=character.byte_width(value) end
   end
   return {kind='call',function_id=name,args={value},type=result,resolved_signature=spec,
@@ -187,8 +209,8 @@ local function custom(sql,spec,ctx)
     local low,high=rule.low,rule.high
     local condition
     if high then
-      local a=low.bound and input..' IS NOT NULL' or input..' >= '..literal(low,spec.input_type)
-      local b=high.bound and input..' IS NOT NULL' or input..' <= '..literal(high,spec.input_type)
+      local a=low.bound and input..' IS NOT NULL' or input..(low.open and ' > ' or ' >= ')..literal(low,spec.input_type)
+      local b=high.bound and input..' IS NOT NULL' or input..(high.open and ' < ' or ' <= ')..literal(high,spec.input_type)
       condition=a..' AND '..b
     else condition=input..' <=> '..literal(low,spec.input_type) end
     parts[#parts+1]='WHEN '..condition..' THEN '..literal(rule.label,spec.result_type)
@@ -198,27 +220,50 @@ local function custom(sql,spec,ctx)
 end
 
 local months="'JAN','FEB','MAR','APR','MAY','JUN','JUL','AUG','SEP','OCT','NOV','DEC'"
-local function format_date(sql,family)
-  local d='DATE_ADD('..epoch..', TRY_CAST('..sql..' AS INT))'
-  if family=='DATE' then
-    return "CONCAT(DATE_FORMAT("..d..", 'dd'), ELEMENT_AT(ARRAY("..months.."), MONTH("..d..")), DATE_FORMAT("..d..", 'yyyy'))"
+local function input_date(sql,spec)
+  local raw='UPPER('..sql..')'
+  local key=spec.family..spec.width
+  if spec.family=='ANYDTDTE' then
+    key=spec.family..spec.datestyle
+    raw="REGEXP_REPLACE("..raw..", '[T :][0-9]{1,2}:[0-9]{2}.*$', '')"
   end
-  local pattern=({MMDDYY='MM/dd/yyyy',DDMMYY='dd/MM/yyyy'})[family] or 'yyyy-MM-dd'
-  return "DATE_FORMAT("..d..", '"..pattern.."')"
+  local candidates={}
+  for _,rule in ipairs(registry.rules[key]) do
+    local pattern="'"..rule[1].."'"
+    candidates[#candidates+1]="CASE WHEN "..raw.." RLIKE "..pattern.." THEN SPLIT(REGEXP_REPLACE("..
+      raw..", "..pattern..", '"..rule[2].."'), '-') END"
+  end
+  -- A valid but ambiguous month/day pair follows DATESTYLE. Invalid dates
+  -- fall through to the next candidate, with two-digit years in a 100-year window.
+  local y="TRY_CAST(GET(parts,0) AS INT)"
+  local cutoff=spec.yearcutoff
+  local year="IF(LENGTH(GET(parts,0))=2, "..cutoff.."+PMOD("..y.."-"..cutoff..",100), "..y..")"
+  local month="IF(LENGTH(GET(parts,1))=3, CAST(ARRAY_POSITION(ARRAY("..months.."),GET(parts,1)) AS STRING), GET(parts,1))"
+  local parsed="TRY_CAST(CONCAT(CAST("..year.." AS STRING), '-', "..month..", '-', GET(parts,2)) AS DATE)"
+  return "DATEDIFF(GET(ARRAY_COMPACT(TRANSFORM(ARRAY("..table.concat(candidates,', ')..
+    "), parts -> "..parsed..")), 0), "..epoch..")"
 end
 
-local function input_date(sql,family)
-  local iso=sql
-  if family=='DATE' then
-    local month="ARRAY_POSITION(ARRAY("..months.."), UPPER(SUBSTRING("..sql..", 3, 3)))"
-    iso="CONCAT(SUBSTRING("..sql..", 6, 4), '-', LPAD(CAST("..month.." AS STRING), 2, '0'), '-', SUBSTRING("..sql..", 1, 2))"
-  elseif family=='MMDDYY' or family=='DDMMYY' then
-    local m,d=family=='MMDDYY' and 1 or 4,family=='MMDDYY' and 4 or 1
-    iso="CONCAT(SUBSTRING("..sql..", 7, 4), '-', SUBSTRING("..sql..", "..m..", 2), '-', SUBSTRING("..sql..", "..d..", 2))"
+local function clock(sql,spec)
+  local d,w=spec.decimals,spec.width
+  local scale='1'..string.rep('0',d)
+  local ticks='TRY_CAST(ROUND(CAST('..sql..' AS DOUBLE)*'..scale..'D) AS BIGINT)'
+  local dt=spec.family=='DATETIME'
+  local v=dt and 'PMOD('..ticks..', 86400L*'..scale..'L)' or 'ABS('..ticks..')'
+  local secs='('..v..' DIV '..scale..'L)'
+  local fmt=dt and ':%02d' or '%d'
+  local fields={secs..' DIV 3600'}
+  if w>=4 then fmt=fmt..':%02d';fields[2]='('..secs..' DIV 60) % 60' end
+  if w>=7 then fmt=fmt..':%02d';fields[3]=secs..' % 60' end
+  if d>0 then fmt=fmt..'.%0'..d..'d';fields[4]=v..' % '..scale..'L' end
+  local prefix="IF("..sql.." < 0, '-', '')"
+  if dt then
+    local pattern=w-(d>0 and d+1 or 0)>=18 and 'ddMMMyyyy' or 'ddMMMyy'
+    prefix="UPPER(DATE_FORMAT(DATE_ADD("..epoch..", TRY_CAST(FLOOR("..ticks..
+      "/(86400D*"..scale..")) AS INT)), '"..pattern.."'))"
   end
-  local pattern=family=='DATE' and '^[0-9]{2}[A-Za-z]{3}[0-9]{4}$' or
-    (family=='MMDDYY' or family=='DDMMYY') and '^[0-9]{2}/[0-9]{2}/[0-9]{4}$' or '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
-  return "CASE WHEN "..sql.." RLIKE '"..pattern.."' THEN DATEDIFF(TRY_CAST("..iso.." AS DATE), "..epoch..") END"
+  return "CASE WHEN "..ticks.." IS NULL THEN REPEAT('*', "..w..") ELSE CONCAT("..prefix..
+    ", FORMAT_STRING('"..fmt.."', "..table.concat(fields,', ')..")) END"
 end
 
 function M.functions.PUT(args,node,ctx)
@@ -235,10 +280,36 @@ function M.functions.PUT(args,node,ctx)
     end
     return "SUBSTRING(LPAD(HEX(CAST("..sql.." AS BIGINT)), 16, '0'), "..(17-width)..", "..width..")"
   end
-  if spec.family:sub(1,1)=='$' then return "RPAD(COALESCE("..sql..", ''), "..width..", ' ')" end
+  if spec.family=='$UPCASE' then sql='UPPER('..sql..')' end
+  if spec.family:sub(1,1)=='$' then return native.SAS_CHAR_PAD({sql,tostring(width)}) end
   local output
-  if spec.date_format then output=format_date(sql,spec.family)
-  elseif spec.family=='COMMA' then output='FORMAT_NUMBER('..sql..', '..spec.decimals..')'
+  local x='CAST('..sql..' AS DOUBLE)'
+  if spec.pattern then
+    output="UPPER(DATE_FORMAT(DATE_ADD("..epoch..", TRY_CAST("..sql.." AS INT)), '"..spec.pattern.."'))"
+  elseif spec.family=='TIME' or spec.family=='DATETIME' then output=clock(sql,spec)
+  elseif spec.family=='WORDDATE' then
+    local tail=width>=12 and ' d, yyyy' or ''
+    local day="DATE_ADD("..epoch..", TRY_CAST("..sql.." AS INT))"
+    local full="DATE_FORMAT("..day..", 'MMMM"..tail.."')"
+    output="IF(LENGTH("..full..") <= "..width..", "..full..", DATE_FORMAT("..day..", 'MMM"..tail.."'))"
+  elseif spec.family=='BEST' then
+    local best=require('sas2pyspark.dialects.spark_native').SAS_BEST(args,node)
+    return "LPAD("..best..", "..width..", ' ')"
+  elseif spec.family=='COMMA' then output="FORMAT_STRING('%,."..spec.decimals.."f', "..x..")"
+  elseif spec.family=='COMMAX' then
+    output="TRANSLATE(FORMAT_STRING('%,."..spec.decimals.."f', "..x.."), ',.', '.,')"
+  elseif spec.family=='NLMNY' then
+    local l=registry.locales[spec.locale]
+    output="CONCAT(IF("..x.." < 0, '-', ''), '"..l[1].."', TRANSLATE(FORMAT_STRING('%,."..
+      spec.decimals.."f', ABS("..x..")), ',.', '"..l[3]..l[4].."'), '"..l[2].."')"
+  elseif spec.family=='DOLLAR' then
+    output="CONCAT(IF("..x.." < 0, '-$', '$'), FORMAT_STRING('%,."..spec.decimals.."f', ABS("..x..")))"
+  elseif spec.family=='PERCENT' then
+    local raw="FORMAT_STRING('%."..(spec.decimals+2).."f%%', ABS("..x.."))"
+    local shifted="REGEXP_REPLACE("..raw..", '^([0-9]+)[.]([0-9]{2})', '$1$2"..(spec.decimals>0 and '.' or '').."')"
+    local magnitude="REGEXP_REPLACE("..shifted..", '^0+(?=[0-9])', '')"
+    output="CASE WHEN "..x.." >= 0 THEN "..magnitude.." WHEN LENGTH("..magnitude..") > "..(width-2)..
+      " THEN REPEAT('*', "..width..") ELSE CONCAT('(', LPAD("..magnitude..", "..(width-2)..", ' '), ')') END"
   elseif spec.family=='Z' then
     output="FORMAT_STRING('%0"..width.."."..spec.decimals.."f', CAST("..sql.." AS DOUBLE))"
   else output="FORMAT_STRING('%."..spec.decimals.."f', CAST("..sql.." AS DOUBLE))" end
@@ -246,19 +317,51 @@ function M.functions.PUT(args,node,ctx)
     width.." THEN LPAD("..output..", "..width..", ' ') ELSE REPEAT('*', "..width..") END"
 end
 
+local function read_clock(raw,spec)
+  local base="0D"
+  raw="UPPER("..raw..")"
+  if spec.family=='DATETIME' then
+    local day="REGEXP_EXTRACT("..raw..", '"..registry.stamp.."', 1)"
+    base=input_date(day,{family='DATE',width=9,yearcutoff=spec.yearcutoff}).." * 86400D"
+    raw="REGEXP_EXTRACT("..raw..", '"..registry.stamp.."', 2)"
+  end
+  local function part(i)
+    return "REGEXP_EXTRACT("..raw..", '"..registry.clock.."', "..i..")"
+  end
+  local h="TRY_CAST("..part(2).." AS INT)"
+  local hours="CASE WHEN "..part(5).."='' THEN "..h.." WHEN "..h.." BETWEEN 1 AND 12 THEN PMOD("..
+    h..",12)+IF("..part(5).."='PM',12,0) END"
+  return "("..base.." + IF("..part(1).."='-',-1,1)*("..hours.."*3600D + TRY_CAST("..
+    part(3).." AS INT)*60D + COALESCE(TRY_CAST("..part(4).." AS DOUBLE),0D)))"
+end
+
 function M.functions.INPUT(args,node,ctx)
   local spec=node.resolved_signature
   local sql=args[1]
   if spec.custom then return custom(sql,spec.custom,ctx) end
+  if spec.family:sub(1,1)=='$' then return native.SAS_CHAR_PAD({sql,tostring(spec.width)}) end
   sql='SUBSTRING('..sql..', 1, '..spec.width..')'
-  if spec.family:sub(1,1)=='$' then return "RPAD(COALESCE("..sql..", ''), "..spec.width..", ' ')" end
   sql='TRIM('..sql..')'
-  if spec.date_format then return input_date(sql,spec.family) end
-  if spec.family=='COMMA' then sql="TRANSLATE("..sql..", ', $', '')" end
+  if spec.pattern or spec.family=='ANYDTDTE' then return input_date(sql,spec) end
+  local family=spec.family
+  if family=='DATETIME' or family=='TIME' then return read_clock(sql,spec) end
+  local scale=''
+  if family=='COMMA' or family=='DOLLAR' or family=='COMMAX' or family=='PERCENT' then
+    if family=='COMMAX' then sql="TRANSLATE("..sql..", ',.', '.,')" end
+    if family=='PERCENT' then
+      scale=" / IF("..sql.." RLIKE '%[ ]*[)]?$',100D,1D)"
+      sql="REGEXP_REPLACE("..sql..", '%[ ]*(?=[)]?$)', '')"
+    end
+    sql="REGEXP_REPLACE(TRANSLATE("..sql..", ', $', ''), '^[(](.*)[)]$', '-$1')"
+    sql="REGEXP_REPLACE("..sql..", '(?<=[0-9])-(?=[0-9])', '')"
+  end
   local value="CASE WHEN "..sql.." RLIKE '^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$' "..
     'THEN TRY_CAST('..sql..' AS DOUBLE) END'
-  if spec.decimals==0 then return value end
-  return '('..value..") / (CASE WHEN "..sql.." RLIKE '[.eE]' THEN 1D ELSE 1E"..spec.decimals.."D END)"
+  -- TRY_CAST accepts overflowing exponents as infinity. Match scalar UDF missing values.
+  value='ELEMENT_AT(TRANSFORM(ARRAY('..value..'), parsed -> CASE WHEN ABS(parsed) <= '..
+    '1.7976931348623157E308D THEN parsed END), 1)'
+  if spec.decimals==0 then return value..scale end
+  return '('..value..") / (CASE WHEN "..sql.." RLIKE '[.eE]' THEN 1D ELSE 1E"..spec.decimals.."D END)"..scale
 end
 
 return M

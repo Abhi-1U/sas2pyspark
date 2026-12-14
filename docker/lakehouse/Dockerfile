@@ -28,7 +28,7 @@ RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.l
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/sas2pyspark
-COPY pyproject.toml ./
+COPY pyproject.toml LICENSE ./
 COPY sas_runtime ./sas_runtime
 RUN pip install --no-cache-dir --disable-pip-version-check '.[delta]' boto3==1.38.46
 
