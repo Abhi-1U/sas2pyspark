@@ -56,6 +56,36 @@ describe('SAS formats and calendar compilation',function()
     assert.is_nil(result.sql.statements[1].sql:find('FORMAT=',1,true))
   end)
 
+  for _,module in ipairs{'sas2pyspark','sas2sql'} do
+    it('preserves computed column formats on either side of AS in '..module,function()
+      local result=require(module).transpile([[
+        proc sql;
+          create table FD.Formatted as
+          select Principal*2 as Amount format=comma14.2,
+                 Open_Date+1 as 'Next Day'n FORMAT date9.,
+                 case when Principal>0 then 'yes' else 'no' end format=$3. as Flag,
+                 Customer_ID format
+          from FD.Deposits;
+        quit;
+        data FD.Copy; set FD.Formatted; run;
+      ]],{dialect='pyspark',schema_provider=schema})
+      assert.is_true(result.ok,result.diagnostics[1] and result.diagnostics[1].message)
+      for _,table in ipairs(result.sql.output_manifest.tables) do
+        local cols=table.columns
+        assert.equals('Amount',cols[1].name)
+        assert.equals('comma14.2',cols[1].sas.format)
+        assert.equals('DOUBLE',cols[1].spark_type)
+        assert.equals('Next Day',cols[2].name)
+        assert.equals('date9.',cols[2].sas.format)
+        assert.equals('Flag',cols[3].name)
+        assert.equals('$3.',cols[3].sas.format)
+        assert.equals('STRING',cols[3].spark_type)
+        assert.equals('format',cols[4].name)
+      end
+      assert.equals(2,#result.sql.output_manifest.tables)
+    end)
+  end
+
   it('groups by the computed alias with formats and summary aggregates',function()
     local result=compile([[
       proc sql;
@@ -131,6 +161,8 @@ describe('SAS formats and calendar compilation',function()
 
   it('rejects bad formats, invalid calculated aliases, and character NMISS arguments',function()
     for _,test in ipairs{
+      {'proc sql; select Principal as p format=8. format=9. from FD.Deposits; quit;','PAR-SQL-FORMAT'},
+      {'proc sql; select Principal as p format= from FD.Deposits; quit;','PAR-SQL-FORMAT'},
       {'proc sql; select Principal format=comma from FD.Deposits; quit;','PAR-SQL-FORMAT'},
       {'proc sql; select Principal+1 as Amount from FD.Deposits group by calculated Typo; quit;','SEM-UNBOUND'},
       {'proc sql; select sum(Principal) as Amount from FD.Deposits group by calculated Amount; quit;','SEM-SQL-AGG'},

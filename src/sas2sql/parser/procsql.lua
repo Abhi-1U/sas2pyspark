@@ -298,18 +298,23 @@ end
 function Parser:select_item()
   local a=self:at().start;local expr=self:expression(0);if not expr then return nil end
   local alias,format
+  -- A bare FORMAT can still be an implicit alias, as in SELECT x format FROM t.
+  local modifier=self:is('FORMAT') and
+    (self:peek().raw=='=' or lpeg.match(format_spec,self.src,self:peek().start))
   if self:accept('AS') then alias=self:name()
-  elseif self:at().kind=='word' and not keywords[self:at().upper] and
-      not (self:is('FORMAT') and self:peek().raw=='=') then alias=self:name() end
+  elseif not modifier and self:at().kind=='word' and not keywords[self:at().upper] then
+    alias=self:name()
+  end
   if self:accept('FORMAT') then
-    if self:expect('=') then
-      local after
-      format,after=lpeg.match(format_spec,self.src,self:at().start)
-      if format then
-        while self:at().start<after do self:take() end
-      else
-        self:diag('PAR-SQL-FORMAT','Expected a SAS format after FORMAT=')
-      end
+    self:accept('=')
+    local after
+    format,after=lpeg.match(format_spec,self.src,self:at().start)
+    if format then
+      while self:at().start<after do self:take() end
+      if not alias and self:accept('AS') then alias=self:name() end
+      if self:is('FORMAT') then self:diag('PAR-SQL-FORMAT','Duplicate FORMAT modifier') end
+    else
+      self:diag('PAR-SQL-FORMAT','Expected a SAS format such as DATE9. or COMMA12.2')
     end
   end
   return self:node('SelectItem',a,self.t[self.i-1].finish,{expression=expr,alias=alias,format=format})

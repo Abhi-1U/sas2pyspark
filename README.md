@@ -1394,9 +1394,21 @@ an import sequence column, omit it from the right input projection or rename it.
 
 ### PROC SQL formats, computed groups, and summary remerge
 
-Use `FORMAT=` after a SELECT item, including a computed alias. The compiler
-preserves display formats as column metadata for downstream SAS steps in the
-same compilation. SQL values retain their SAS storage units.
+Use `AS name FORMAT=spec` to attach a SAS display format to a computed column.
+Both CLIs also accept `AS name FORMAT spec` and `FORMAT=spec AS name`.
+
+```sas
+proc sql;
+  create table work.scored as
+  select amount - discount as net format=comma12.2,
+         order_date + 1 as next_day format=date9.
+  from work.orders;
+quit;
+```
+
+The compiler carries the display formats into the Spark output manifest and
+downstream steps in the same compilation. Both columns remain numeric.
+Use `put(amount - discount, comma12.2)` when you need formatted text.
 
 In Spark, `GROUP BY CALCULATED alias` resolves to the corresponding SELECT
 expression even if an input column has the same name. With summary functions,
