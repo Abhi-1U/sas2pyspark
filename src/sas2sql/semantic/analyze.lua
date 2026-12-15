@@ -2228,14 +2228,16 @@ local function spark_sql_statement(st,ctx,noprint)
       local alias=src.alias and spelling(src.alias,ctx.options) or spelling(member,ctx.options)
       local key=alias:lower()
       if qualified[key] then reject(src,'SEM-SQL-SOURCE','Duplicate table alias '..alias) end
-      qualified[key]={}
+      local binding={by_name={},columns={}}
+      qualified[key]=binding
       for _,col in ipairs(columns_for(name,src,ctx)) do
         local colkey=col.name:lower()
         local entry={kind='identifier',identifier={identifier={name=col.source_name or col.name},
           qualifier=(src.alias or qualify) and alias or nil},span=src.span,type=col.type,
           column_id=key..'.'..colkey,output_name=col.name,attributes=col.attributes}
         sources[#sources+1]=entry
-        qualified[key][colkey]=entry
+        binding.by_name[colkey]=entry
+        binding.columns[#binding.columns+1]=entry
         lookup[colkey]=lookup[colkey]==nil and entry or false
       end
       return {name=path(name),alias=src.alias and alias or nil}
@@ -2263,7 +2265,10 @@ local function spark_sql_statement(st,ctx,noprint)
       if kind=='ColumnReference' and #n.parts<=2 then
         local entry
         if #n.parts==1 then entry=lookup[n.parts[1].key]
-        else entry=(qualified[n.parts[1].key] or {})[n.parts[2].key] end
+        else
+          local binding=qualified[n.parts[1].key]
+          entry=binding and binding.by_name[n.parts[2].key]
+        end
         if entry==nil and unqualified_aliases and #n.parts==1 and aliases[n.parts[1].key] then
           return alias_expr(aliases[n.parts[1].key],n,allow_aggregate)
         end
@@ -2420,9 +2425,20 @@ local function spark_sql_statement(st,ctx,noprint)
     end
     projecting=true
     for _,item in ipairs(q.items) do
-      if item.expression.kind=='Star' and not item.alias and not item.format then
-        for _,value in ipairs(sources) do project(value,nil,item) end
-      else project(expr(item.expression,true),item.alias,item) end
+      local node=item.expression
+      local wildcard
+      if not item.alias and not item.format then
+        if node.kind=='Star' then
+          wildcard=sources
+        elseif node.kind=='ColumnReference' and #node.parts==2 and node.parts[2].kind=='Wildcard' then
+          local binding=qualified[node.parts[1].key]
+          if not binding then reject(node,'SEM-UNBOUND','Unknown PROC SQL source '..node.parts[1].name) end
+          wildcard=binding.columns
+        end
+      end
+      if wildcard then
+        for _,value in ipairs(wildcard) do project(value,nil,item) end
+      else project(expr(node,true),item.alias,item) end
     end
     projecting=false
     if #cols==0 then reject(q,'SEM-SQL-COLUMN','SELECT has no output columns') end

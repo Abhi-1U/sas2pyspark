@@ -43,6 +43,34 @@ local function ctes(sql)
 end
 
 describe('Spark SQL compilation',function()
+  for _,module in ipairs({'sas2pyspark','sas2sql'}) do
+    describe(module..' PROC SQL qualified wildcards',function()
+      local function select_columns(columns)
+        return require(module).transpile('proc sql; select '..columns..[[
+          from work.orders t1 left join work.new t2 on t1.id=t2.id; quit;]],
+          {dialect='pyspark',schema_provider=schema})
+      end
+
+      it('expands only the requested alias in schema order at its select position',function()
+        local result=select_columns('T1.*, t2.region')
+        assert.is_true(result.ok)
+        assert.matches('SELECT `t1`.`id`, `t1`.`amount`, `t2`.`region`',result.sql.statements[1].sql,1,true)
+        result=select_columns('t1.amount, t2.*')
+        assert.is_true(result.ok)
+        assert.matches('SELECT `t1`.`amount`, `t2`.`id`, `t2`.`region`',result.sql.statements[1].sql,1,true)
+      end)
+
+      it('rejects unknown qualifiers and duplicate output names',function()
+        local result=select_columns('missing.*')
+        assert.is_false(result.ok)
+        assert.equals('SEM-UNBOUND',result.diagnostics[1].code)
+        result=select_columns('t1.*, t2.id')
+        assert.is_false(result.ok)
+        assert.equals('SEM-SQL-COLUMN',result.diagnostics[1].code)
+      end)
+    end)
+  end
+
   it('uses native Parquet CTAS and quotes name literals',function()
     local out=compile("data work.'copy`2024'n; set work.orders(keep=id); run;",{dialect='pyspark'})
     assert.matches('CREATE TABLE `work`.`copy``2024` USING PARQUET AS',out[1].sql,1,true)

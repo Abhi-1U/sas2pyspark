@@ -502,7 +502,10 @@ The Spark path supports the supplied examples for input and output
 KEEP/DROP/RENAME, input WHERE, aligned multi-table SET, conditional assignment
 to one variable, subsetting IF, and explicit OUTPUT. PROC SQL supports named
 sources, JOIN ... ON, DISTINCT, scalar temporal calls, HAVING, ORDER BY, UNION
-and UNION ALL.
+and UNION ALL. In a Spark SELECT list, `t1.*` expands only the columns of
+source `t1` in schema order. For example, `select t1.*, t2.col1` adds
+`t2.col1` after those columns. If `t1` already has a column named `col1`,
+give the added column a unique alias.
 
 Copies, projections, input filters and independent assignments share a SELECT
 where possible. Aligned SET branches project directly into UNION ALL. Dependent
