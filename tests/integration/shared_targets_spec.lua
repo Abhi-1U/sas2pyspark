@@ -62,6 +62,55 @@ proc sql; select x3 from &destination.; quit;
     assert.equals(3,invalid.diagnostics[1].span.start_line)
   end)
 
+  for _,profile in ipairs{'generic','minio-hive','minio-delta'} do
+    it('retains LET values and binds DataFrame names in '..profile,function()
+      local r=compile([[
+        %let src=orders;
+        %let dest=scored;
+        %let measure=amount;
+        %let new=total;
+        %let rate=2;
+        %let enabled=1;
+        %let unused=archive;
+        %if &enabled %then %do;
+          data work.&dest; set &src; &new=&measure*&rate; run;
+        %end;
+        proc sql; select &measure as &new from &src; quit;
+        proc sql; select amount from orders; quit;
+      ]],{spark_profile=profile,spark_fidelity='idiomatic',retain_macros=true,
+        schema_provider={orders={{name='amount',type='numeric'}}}})
+      assert.is_true(r.ok,r.diagnostics[1] and r.diagnostics[1].message)
+      local job=r.sql.python
+      for _,text in ipairs{'SAS_UNUSED: str = "archive"  # Unused','SAS_SRC: str = "orders"',
+          'sas_measure: str = SAS_MEASURE','sas_rate: int = SAS_RATE','"work." + sas_dest',
+          'spark.table(sas_src)','F.col(sas_measure)', '.alias(sas_new)',
+          'Recompile SAS after changing SAS_ENABLED','Invalid SAS identifier for sas_dest',
+          'spark.table("`orders`")','F.col("amount")'} do
+        assert.matches(text,job,1,true)
+      end
+    end)
+  end
+
+  it('retains executed assignments in scope without changing normal output',function()
+    local source=[[
+      %let note=first;
+      %let note=second;
+      %if 0 %then %let skipped=never;
+      %let cutoff=5;
+      data x; a=&cutoff; run;
+    ]]
+    local plain=compile(source,{spark_profile='generic'})
+    assert.is_true(plain.ok)
+    assert.is_nil(plain.sql.python:find('SAS_NOTE',1,true))
+    local result=compile(source,{spark_profile='generic',retain_macros=true})
+    assert.is_true(result.ok)
+    local job=result.sql.python
+    assert.matches('SAS_NOTE: str = "first"',job,1,true)
+    assert.matches('SAS_NOTE_2: str = "second"',job,1,true)
+    assert.is_nil(job:find('SAS_SKIPPED',1,true))
+    assert.matches('sas_cutoff: int = SAS_CUTOFF',job,1,true)
+  end)
+
   it('binds scoped macro scalars, interpolated text and SQL predicates in the MinIO job',function()
     local result=compile([[
 %let limit=2;

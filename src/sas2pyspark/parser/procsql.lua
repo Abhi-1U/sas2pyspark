@@ -110,7 +110,7 @@ local function ident(t)
   if not t then return nil end
   local quoted=type(t.value)=='table' and t.value.quoted or false
   local name=quoted and t.value.text or t.raw
-  return {kind='Identifier',key=name:lower(),raw=t.raw,quoted=quoted,name=name}
+  return {kind='Identifier',token_start=t.start,key=name:lower(),raw=t.raw,quoted=quoted,name=name}
 end
 local Parser={};Parser.__index=Parser
 function Parser:new(source,pos,opts)

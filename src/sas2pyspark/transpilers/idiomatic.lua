@@ -29,7 +29,10 @@ local symbols=require('sas2pyspark.semantic.symbols')
 local M={}
 local lit=py.literal
 
-local function column(name)
+local function column(name,macros)
+  if macros and macros.names and macros.names.columns[name:lower()] then
+    return 'F.col('..py.identifier(macros,'columns',name)..')'
+  end
   if not name:match('^[%a_][%w_]*$') then name='`'..name:gsub('`','``')..'`' end
   return 'F.col('..lit(name)..')'
 end
@@ -102,10 +105,10 @@ function M.emit(graph,context,tables)
     if facts.key and facts.stable and facts.unique and facts.source=='metadata' then
       known[facts.key:lower()]=true
     end
-    lines[1]='rows = spark.table('..lit(table_name(ctx,source.dataset))..')'
+    lines[1]='rows = spark.table('..py.identifier(ctx.macro_parameters,'tables',source.dataset,table_name(ctx,source.dataset))..')'
     for _,c in ipairs(source.columns) do
       local name=c.source_name or c.name
-      refs[c.version_id]=column(name)
+      refs[c.version_id]=column(name,ctx.macro_parameters)
       ctx.nonnull[c.version_id]=known[name:lower()] or (c.attributes and c.attributes.nonnull)
     end
   elseif source.kind=='OneRow' then
@@ -162,7 +165,7 @@ function M.emit(graph,context,tables)
         end
         value=aliases[key]
       end
-      fields[j]=value..'.cast('..lit(output.spark_type:lower())..').alias('..lit(output.name)..')'
+      fields[j]=value..'.cast('..lit(output.spark_type:lower())..').alias('..py.identifier(ctx.macro_parameters,'columns',output.name)..')'
     end
     if root.guard then
       local test=expr.predicate(root.guard,ctx,resolve)

@@ -94,7 +94,7 @@ local function arithmetic(s,p,fail)
   return value
 end
 
-function M.expand(source,preserve_values,preserve_lists)
+function M.expand(source,preserve_values,preserve_lists,retain)
   if not source:find('[&%%][%a_&]') and not source:find(':',1,true) then return source,{} end
   local locate=span.index(source)
   local n=#source
@@ -288,7 +288,7 @@ function M.expand(source,preserve_values,preserve_lists)
       return item
     end
   end
-  local size,operations,runtime_id=0,0,0
+  local size,operations,runtime_id,retained_size=0,0,0,0
   local function tick(p)
     operations=operations+1
     if operations>100000 then fail(p,'Macro expansion exceeded 100,000 operations') end
@@ -392,6 +392,10 @@ function M.expand(source,preserve_values,preserve_lists)
           value=env[key:upper()]
           if value==nil then fail(origin+a-1,'Undefined macro variable &'..key) end
           if preserve_values and write then ref=binding(env,key:upper()) end
+          if retain and not write and type(value)=='string' then
+            local item=binding(env,key:upper())
+            if item then item.structural=true end
+          end
           b=s:sub(after,after)=='.' and after+1 or after
         end
       else
@@ -479,6 +483,14 @@ function M.expand(source,preserve_values,preserve_lists)
         local key,value,start=assignment(node.value,node.value_start)
         local scope=symbol_table(env,key)
         assign(scope,key,substitute(value,env,start))
+        if retain then
+          map.lets=map.lets or {}
+          local item=binding(scope,key)
+          retained_size=retained_size+#item.text
+          if retained_size>math.max(8*1024*1024,n) then fail(p,'Retained macro values exceed the output size limit') end
+          item.declared=true
+          map.lets[#map.lets+1]=item
+        end
         if preserve_lists and active_loop and active_call then
           bindings[scope][key].scan=scan_origin(value,env,scope[key])
         end
@@ -726,6 +738,85 @@ function M.bind_values(ast,map,expanded)
     for _,child in pairs(node) do visit(child) end
   end
   visit(ast)
+end
+
+-- Capture name templates before remapping offsets to the original SAS.
+-- A spelling shared by literal and macro references stays fixed: the Spark
+-- plan no longer distinguishes those references after column resolution.
+function M.retained(ast,map,expanded)
+  local result={values={},steps={}}
+  local names
+  local refs={}
+  for _,part in ipairs(map) do
+    local item=part.macro_value
+    if item and item.declared then
+      item.referenced=true
+      refs[#refs+1]=part
+    end
+  end
+  local function record(names,name,first)
+    if not name or not name:match('^[%w_%.]+$') then return end
+    local last=first+#name
+    local lo,hi=1,#refs+1
+    while lo<hi do
+      local mid=(lo+hi)//2
+      if refs[mid].expanded_start<first then lo=mid+1 else hi=mid end
+    end
+    local parts,pos={},first
+    while refs[lo] and refs[lo].expanded_start<last do
+      local ref=refs[lo]
+      if ref.expanded_end>last then return end
+      local item=ref.macro_value
+      if not item.structural then
+        parts[#parts+1]=expanded:sub(pos,ref.expanded_start-1)
+        parts[#parts+1]=item.name
+        pos=ref.expanded_end
+      end
+      lo=lo+1
+    end
+    parts[#parts+1]=expanded:sub(pos,last-1)
+    local key=name:lower()
+    local previous=names[key]
+    if #parts==1 or previous==false or previous and table.concat(previous,'\0')~=table.concat(parts,'\0') then
+      names[key]=false
+    else
+      names[key]=parts
+    end
+  end
+  local seen={}
+  local function visit(node)
+    if type(node)~='table' or seen[node] then return end
+    seen[node]=true
+    local span=node.span
+    if span and names then
+      local first,last=span.start_offset,span.end_offset
+      if node.kind=='DatasetRef' or node.kind=='QualifiedName' then
+        record(names.tables,expanded:sub(first,last-1):match('^[%w_%.]+'),first)
+      elseif node.tag=='VariableRef' or node.kind=='ColumnReference' then
+        local name=expanded:sub(first,last-1):match('([%w_]+)$')
+        if name then record(names.columns,name,last-#name) end
+      elseif node.kind=='SelectItem' and node.alias then
+        record(names.columns,node.alias.raw,node.alias.token_start)
+      end
+    end
+    for key,child in pairs(node) do
+      if key~='span' and key~='macro_parts' then visit(child) end
+    end
+  end
+  -- Scope substitutions to the source statement. Identical names in other
+  -- DATA steps or SQL queries must not inherit a parameter by coincidence.
+  for _,unit in ipairs(ast.steps) do
+    for _,step in ipairs(unit.kind=='ProcSql' and unit.statements or {unit}) do
+      names={tables={},columns={}}
+      visit(step)
+      result.steps[#result.steps+1]=names
+      step.span.let_step=#result.steps
+    end
+  end
+  for _,item in ipairs(map.lets) do
+    result.values[#result.values+1]={name=item.name,text=item.text,structural=item.structural,referenced=item.referenced}
+  end
+  return result
 end
 
 function M.bind_runtime_references(ast,map,source,diagnostics)

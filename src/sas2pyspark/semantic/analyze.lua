@@ -2929,7 +2929,7 @@ end
 
 function M.analyze(ast,context)
   local ctx={options=context.options,outputs={},observation_orders={},formats={},runtime_bindings={}}
-  local model={kind='program',span=ast.span,steps={},output_schema={}}
+  local model={kind='program',span=ast.span,steps={},output_schema={},lets=ast.lets}
   local output_spans={}
   local facts={{kind='program',span=ast.span}}
   local diagnostics={}

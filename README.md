@@ -922,6 +922,61 @@ case-insensitive. Calls bind positional or named arguments and defaults,
 substitute references such as `&name.`, and can call other macros from
 their bodies. The expanded SAS is then compiled as one program.
 
+#### Keep %LET values in generated PySpark
+
+Use `--retain-macros` with `cli/sas2pyspark` (Lua API `retain_macros=true`).
+It includes **all executed %LET assignments**, even unused values, in the
+Python source. Check for secrets before sharing the generated file. Repeated
+assignments have distinct suffixes such as `SAS_RATE_2`. A skipped macro
+branch contributes no assignments.
+
+```sas
+%let src=orders;
+%let measure=amount;
+%let factor=2;
+%let dest=scored;
+%let enabled=1;
+%let unused=archive;
+%if &enabled %then %do;
+  data &dest;
+    set &src;
+    total=&measure * &factor;
+  run;
+%end;
+```
+
+Save this example as `job.sas` and generate an importable module.
+
+```sh
+lua cli/sas2pyspark -i job.sas -s examples/getting_started/inputs.csv \
+  -t pyspark --spark-profile generic --spark-fidelity idiomatic \
+  --retain-macros -o - > job.py
+```
+
+Check the `# %% SAS macro defaults` section and the keyword arguments of
+`run`. In an existing Spark session, you can call
+
+```python
+from job import run
+run(spark, sas_src="payments", sas_measure="cost", sas_factor=3, sas_dest="adjusted")
+```
+
+Use compatible schemas for overrides. In this example `payments` needs
+`id`, `cost` and `discount` with the same types as the example input.
+Identifier arguments accept ordinary names, with a library prefix when the
+original variable includes one. The SQL and output manifest reflect the
+compiled defaults. The Hive and Delta profiles also expose arguments such as
+`--sas-factor` to `spark-submit`.
+
+Use idiomatic PySpark for runtime table and column names in eligible DATA
+step and PROC SQL DataFrame plans. Ambiguous references and SQL fallback
+plans can require recompilation. Values controlling macro expansion such as
+`enabled` are checked against their compiled values. Change them in the SAS
+source and recompile to select another branch. Unused values are visible
+for reference only.
+
+#### Default macro handling
+
 With `--spark-profile minio-hive`, numeric scalar literals supplied by a macro
 and references inside double-quoted string literals can become typed,
 keyword-only Python arguments. The generated job binds their values with

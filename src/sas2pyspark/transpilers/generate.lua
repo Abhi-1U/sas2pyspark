@@ -123,7 +123,7 @@ local function emit_python(steps,bundle,clean,profile)
     end
     if step.frame and step.target then
       definition[#definition+1]='    return '..step.frame
-      definition[#definition+1]=python.output_call(profile,name..'()',step.target)
+      definition[#definition+1]=python.output_call(profile,name..'()',step.target,bundle.macro_parameters)
     else
       definition[#definition+1]=name..'()'
     end
@@ -132,6 +132,7 @@ local function emit_python(steps,bundle,clean,profile)
   local i=1
   while i<=#steps do
     local step=steps[i]
+    if bundle.macro_parameters then bundle.macro_parameters.names=step.names end
     local last=i
     local dynamic,finish=list_macro.emit(steps,i,bundle,profile)
     if step.group and not dynamic then
@@ -230,8 +231,9 @@ function M.emit(ir, ctx)
   end
   local profile=ctx.options.spark_profile
   bundle.native_columns=ctx.options.native_columns
-  if profile=='minio-hive' or profile=='minio-delta' then
+  if profile=='minio-hive' or profile=='minio-delta' or ctx.options.retain_macros then
     bundle.macro_parameters=macro_parameters.new()
+    bundle.macro_parameters.lets=ir.lets
   end
   local manifest_positions={}
   if ctx.dialect.name=='pyspark' then
@@ -239,6 +241,8 @@ function M.emit(ir, ctx)
   end
   for index,graph in ipairs(ir.subgraphs) do
     local result,issues,tables
+    local names=ir.lets and ir.lets.steps[graph.origin.span.let_step]
+    if bundle.macro_parameters then bundle.macro_parameters.names=names end
     local root=graph.roots[1]
     if root and root.macro_capture then bundle.requires_python=true end
     local is_sort=root and root.input and root.input.kind=='Sort'
@@ -375,7 +379,7 @@ function M.emit(ir, ctx)
             or require('sas2pyspark.transpilers.idiomatic').emit(graph,emission_context,tables)
         end
         if not native then
-          native,frame=data.dataframe(graph,columns and emission_context or ctx,tables)
+          native,frame=data.dataframe(graph,(columns or names) and emission_context or ctx,tables)
           if delta_builder and native then
             native[#native]=nil
             target=root.target.name
@@ -391,7 +395,7 @@ function M.emit(ir, ctx)
               if not delta_builder then
                 local parts={}
                 for i,part in ipairs(tables[1].name_parts) do parts[i]=ctx.dialect.quote_identifier(part) end
-                native[#native+1]=python.write(ctx,frame,target,table.concat(parts,'.'))
+                native[#native+1]=python.write(emission_context,frame,target,table.concat(parts,'.'))
               end
             elseif root.macro_capture then
               local macro=root.macro_capture_name or 'value'
@@ -427,7 +431,20 @@ function M.emit(ir, ctx)
           bundle.macro_helpers[name]=helper
         end
       end
-      python_steps[index]={first=first,last=#bundle.statements,root=root,label=label,
+      -- A failed DataFrame attempt may have registered names before falling
+      -- back to static SQL. Do not expose a partial override across steps.
+      if names and not native then
+        local state=bundle.macro_parameters
+        state.fixed_names=state.fixed_names or {}
+        for _,templates in pairs(names) do
+          for _,parts in pairs(templates) do
+            if parts then
+              for i=2,#parts,2 do state.fixed_names['sas_'..parts[i]]=true end
+            end
+          end
+        end
+      end
+      python_steps[index]={first=first,last=#bundle.statements,root=root,label=label,names=names,
         native=native,group=group,frame=frame,target=target}
     end
   end

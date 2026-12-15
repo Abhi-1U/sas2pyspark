@@ -60,6 +60,7 @@
 ---@field spark_rounding? 'strict'|'idiomatic'
 ---@field spark_arithmetic? 'strict'|'idiomatic'
 ---@field spark_write_order? 'preserve'|'skip'
+---@field retain_macros? boolean @Include executed %LET values in Python output.
 ---@field spark_code_style? 'raw'|'clean' @Select compact Spark emission and readable layout.
 ---@field spark_datalines_uri? string @Runtime directory for emitted DATALINES CSV artifacts.
 ---@field spark_stage_run_id? string @Unique run ID for shared Spark MERGE staging.
@@ -118,7 +119,7 @@ local OPTION_KEYS = {
   best_effort=true, stop_after=true, on_phase=true, clock=true, modules=true,
   locale=true, datestyle=true, yearcutoff=true, spark_profile=true, spark_table_provider=true, spark_loop_strategy=true, spark_code_style=true,
   spark_fidelity=true, spark_rounding=true, spark_arithmetic=true, spark_write_order=true,
-  spark_datalines_uri=true,
+  retain_macros=true, spark_datalines_uri=true,
   spark_stage_run_id=true, spark_output_policy=true,
 }
 local DEFAULTS = {
@@ -147,6 +148,9 @@ local function normalize(base, overrides)
   assert(not options.datestyle or ({MDY=true,DMY=true,YMD=true})[options.datestyle],'invalid datestyle')
   assert(not options.yearcutoff or math.type(options.yearcutoff)=='integer' and options.yearcutoff>=1000 and options.yearcutoff<=9900,'invalid yearcutoff')
   assert(type(options.dialect) == 'string' and options.dialect ~= '', 'dialect must be a nonempty string')
+  if options.retain_macros then
+    assert(options.dialect=='pyspark','retain_macros requires PySpark')
+  end
   if options.spark_fidelity or options.spark_rounding or options.spark_arithmetic or options.spark_write_order then
     assert(options.dialect=='pyspark','Spark fidelity options require PySpark')
     for _,key in ipairs({'spark_fidelity','spark_rounding','spark_arithmetic'}) do

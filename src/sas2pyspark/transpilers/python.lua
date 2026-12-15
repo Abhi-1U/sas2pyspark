@@ -75,8 +75,25 @@ function M.sql_string(sql,clean,as_block)
   return '('..table.concat(rendered,' + ')..')'
 end
 
-function M.output_call(profile,frame,name)
-  local args={frame,M.literal(name)}
+-- Only bind names whose source tokens were traced to %LET by the parser.
+function M.identifier(macros,kind,name,fallback)
+  local lets=macros and macros.names
+  local template=lets and lets[kind][name:lower()]
+  if not template then return M.literal(fallback or name) end
+  local parts={}
+  for i,part in ipairs(template) do
+    if i%2==0 then
+      local key='sas_'..part
+      macros.identifiers=macros.identifiers or {}
+      macros.identifiers[key]=true
+      parts[#parts+1]=key
+    elseif part~='' then parts[#parts+1]=M.literal(part) end
+  end
+  return table.concat(parts,' + ')
+end
+
+function M.output_call(profile,frame,name,macros)
+  local args={frame,M.identifier(macros,'tables',name)}
   if profile=='minio-delta' then
     args[3]='mode="replace"'
     return M.call('sas.write',args)
@@ -87,9 +104,9 @@ end
 
 function M.write(ctx,frame,name,quoted)
   local profile=ctx.options.spark_profile
-  if profile=='minio-delta' or profile=='minio-hive' then return M.output_call(profile,frame,name) end
+  if profile=='minio-delta' or profile=='minio-hive' then return M.output_call(profile,frame,name,ctx.macro_parameters) end
   return frame..'.write.format('..M.literal(ctx.options.spark_table_provider or 'parquet')..
-    ').mode("error").saveAsTable('..M.literal(quoted)..')'
+    ').mode("error").saveAsTable('..M.identifier(ctx.macro_parameters,'tables',name,quoted)..')'
 end
 
 function M.emit(steps,clean,runtime,profile,macros,helpers,functions,patterns,temporary_views,native_columns)
@@ -99,16 +116,52 @@ function M.emit(steps,clean,runtime,profile,macros,helpers,functions,patterns,te
     'def run(spark):', '    """Execute the SAS program and return query DataFrames in order."""',
     '    queries = []'}
   local parameters=macros and require('sas2pyspark.transpilers.macro_parameters').describe(macros) or {}
-  local defaults,signature={},{}
+  local defaults,signature,checks={},{},{}
+  local active={}
+  for _,parameter in ipairs(parameters) do active[parameter.name]=parameter end
+  if macros and macros.lets then
+    for _,item in ipairs(macros.lets.values) do
+      local name='sas_'..item.name
+      local constant=name:upper()
+      local value=M.literal(item.text)
+      if macros.identifiers and macros.identifiers[name] then
+        if not active[name] then
+          parameters[#parameters+1]={name=name,type='str',default=value}
+          active[name]=parameters[#parameters]
+        end
+        local pattern=item.text:find('.',1,true) and '[A-Za-z_][A-Za-z_0-9]*[.][A-Za-z_][A-Za-z_0-9]*' or '[A-Za-z_0-9]+'
+        active[name].type='str'
+        active[name].default=value
+        checks[#checks+1]='    if not isinstance('..name..', str) or not re.fullmatch("'..pattern..'", '..name..'):'
+        checks[#checks+1]='        raise ValueError("Invalid SAS identifier for '..name..'")'
+      end
+      if active[name] and not active[name].list and
+          (item.structural or macros.fixed_names and macros.fixed_names[name]) then
+        checks[#checks+1]='    if '..name..' != '..active[name].default..':'
+        checks[#checks+1]='        raise ValueError("Recompile SAS after changing '..constant..'")'
+      elseif not active[name] then
+        local fixed=item.structural or item.referenced
+        local suffix=fixed and '  # Compiled into the plan. Recompile to change.' or '  # Unused'
+        defaults[#defaults+1]=constant..': str = '..value..suffix
+        if fixed then
+          checks[#checks+1]='    if '..constant..' != '..value..':'
+          checks[#checks+1]='        raise ValueError("Recompile SAS after changing '..constant..'")'
+        end
+      end
+    end
+  end
   for _,parameter in ipairs(parameters) do
     local constant=parameter.name:upper()
     defaults[#defaults+1]=constant..': '..parameter.type..' = '..parameter.default
     signature[#signature+1]=parameter.name..': '..parameter.type..' = '..constant
   end
-  if deployment then
-    local block=#defaults>0 and '# Editable job defaults. CLI flags override them for one run.\n'..
-      table.concat(defaults,'\n')..'\n\n\n' or ''
-    if clean and #defaults>0 then block='# %% SAS macro defaults\n'..block end
+  local block=#defaults>0 and '# Editable job defaults. CLI flags override them for one run.\n'..
+    table.concat(defaults,'\n')..'\n\n\n' or ''
+  if macros and macros.lets then block=table.concat(defaults,'\n')..'\n\n\n' end
+  if (clean or macros and macros.lets) and #defaults>0 then block='# %% SAS macro defaults\n'..block end
+  if not deployment then
+    lines[2]=block~='' and '\n'..block:gsub('\n+$','') or ''
+  else
     local preamble=delta and ([=[
 from typing import Dict, List, Optional
 
@@ -172,6 +225,8 @@ def create_session() -> SparkSession:
         '    queries = []'}
     end
   end
+  if macros and macros.identifiers then lines[1]='import re\n'..lines[1] end
+  for _,check in ipairs(checks) do lines[#lines+1]=check end
   if #parameters>0 then
     local bindings=macros.parameters
     local names={}
@@ -182,8 +237,12 @@ def create_session() -> SparkSession:
       lines[#lines+1]='        "'..name..'": '..bindings[name].python..','
     end
     if #names>0 then lines[#lines+1]='    }' end
-    lines[3]='def run(\n    spark: SparkSession,\n    partitions: Optional[Dict[str, List[str]]] = None,\n    *,\n    '..
+    if not deployment then
+      lines[4]='def run(\n    spark,\n    *,\n    '..table.concat(signature,',\n    ')..',\n):'
+    else
+      lines[3]='def run(\n    spark: SparkSession,\n    partitions: Optional[Dict[str, List[str]]] = None,\n    *,\n    '..
       table.concat(signature,',\n    ')..',\n) -> List[DataFrame]:'
+    end
   end
   if clean and deployment then lines[3]='# %% SAS job\n'..lines[3] end
   if macros and macros.fixed_text then

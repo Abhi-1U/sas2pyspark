@@ -2216,7 +2216,7 @@ function M.dataframe(graph, ctx, tables)
   end
   local function relation(n,expected)
     if n.kind=='Scan' then
-      transform('source','spark.table('..py_literal(table_name(d,n.dataset))..')')
+      transform('source','spark.table('..python.identifier(ctx.macro_parameters,'tables',n.dataset,table_name(d,n.dataset))..')')
       local fields,bindings={},{}
       for i,c in ipairs(n.columns) do
         local physical=c.source_name or c.name
@@ -2292,7 +2292,7 @@ function M.dataframe(graph, ctx, tables)
       return state
     elseif n.kind=='UnionAll' and not n.alignment then
       local union=p:unique('df_union')
-      if clean and #n.inputs>1 then
+      if clean and #n.inputs>1 and not ctx.options.retain_macros then
         local names,projection,bindings=aligned_scans(n)
         if names then
           local args={}
@@ -2387,10 +2387,10 @@ function M.dataframe(graph, ctx, tables)
   select(fields)
   if unsupported then return end
   if deployment then
-    add(python.output_call(ctx.options.spark_profile,current,root.target.name))
+    add(python.output_call(ctx.options.spark_profile,current,root.target.name,ctx.macro_parameters))
   else
     add('df.write.format('..py_literal(ctx.options.spark_table_provider or 'parquet')..
-    ').mode("error").saveAsTable('..py_literal(table_name(d,root.target.name))..')')
+    ').mode("error").saveAsTable('..python.identifier(ctx.macro_parameters,'tables',root.target.name,table_name(d,root.target.name))..')')
   end
   return lines,current
 end

@@ -375,11 +375,12 @@ end
 
 function G.parse(source, opts)
   local macro=require('sas2pyspark.parser.macro')
-  local preserve=opts and (opts.spark_profile=='minio-hive' or opts.spark_profile=='minio-delta')
-  local expanded,map,issues=macro.expand(source,preserve,preserve and opts.spark_fidelity=="idiomatic")
+  local preserve=opts and (opts.retain_macros or opts.spark_profile=='minio-hive' or opts.spark_profile=='minio-delta')
+  local expanded,map,issues=macro.expand(source,preserve,preserve and opts.spark_fidelity=="idiomatic",opts and opts.retain_macros)
   if not expanded then return nil,issues end
   local ast,diagnostics=parse_program(expanded,opts)
   if preserve then macro.bind_values(ast,map,expanded) end
+  if map.lets then ast.lets=macro.retained(ast,map,expanded) end
   local runtime_diagnostics={}
   macro.bind_runtime_references(ast,map,source,runtime_diagnostics)
   if expanded~=source then

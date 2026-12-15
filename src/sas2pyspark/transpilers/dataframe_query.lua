@@ -39,7 +39,15 @@ function M.emit(query,ctx,table_schema,options)
   local function quote(name)
     return dialect.quote_identifier(name)
   end
+  local function field_name(name)
+    return py.identifier(ctx.macro_parameters,'columns',name)
+  end
   local function column(name,alias)
+    local macros=ctx.macro_parameters
+    if macros and macros.names and macros.names.columns[name:lower()] then
+      local prefix=alias and py.literal(quote(alias)..'.')..' + ' or ''
+      return 'F.col('..prefix..field_name(name)..')'
+    end
     if ctx.options.native_columns and name:match('^[%a_][%w_]*$') and
         (not alias or alias:match('^[%a_][%w_]*$')) then
       return 'F.col('..py.literal((alias and alias..'.' or '')..name)..')'
@@ -62,7 +70,7 @@ function M.emit(query,ctx,table_schema,options)
     if from.name then
       local parts={}
       for i,part in ipairs(from.name.parts) do parts[i]=quote(part) end
-      result=frame('source','spark.table('..py.literal(table.concat(parts,'.'))..')')
+      result=frame('source','spark.table('..py.identifier(ctx.macro_parameters,'tables',table.concat(from.name.parts,'.'),table.concat(parts,'.'))..')')
     elseif from.query then
       result=emit(from.query)
     end
@@ -163,13 +171,13 @@ function M.emit(query,ctx,table_schema,options)
       end
       if #groups>0 then
         if not key_name and group_names[names[i]:lower()] then return end
-        if not key_name then stats[#stats+1]='('..value..').alias('..py.literal(names[i])..')' end
+        if not key_name then stats[#stats+1]='('..value..').alias('..field_name(names[i])..')' end
         value=column(key_name or names[i])
       end
       if q==query and fuse then
         local output=table_schema.columns[i]
         if not output then return end
-        local alias={py.literal(output.name)}
+        local alias={field_name(output.name)}
         if options.list_filter then
           if key_name and output.sas.length then
             value=call('SAS.pad_group',{value,tostring(output.sas.length)})
@@ -182,7 +190,7 @@ function M.emit(query,ctx,table_schema,options)
       elseif ctx.options.native_columns and node.kind=='identifier' and identifier(node)==names[i] then
         fields[i]=value
       else
-        fields[i]='('..value..').alias('..py.literal(names[i])..')'
+        fields[i]='('..value..').alias('..field_name(names[i])..')'
       end
     end
     if #groups>0 then
@@ -218,7 +226,7 @@ function M.emit(query,ctx,table_schema,options)
     local fields={}
     for i,output in ipairs(table_schema.columns) do
       if not names[i] then return end
-      fields[i]=column(names[i])..'.cast('..py.literal(output.spark_type)..').alias('..py.literal(output.name)..')'
+      fields[i]=column(names[i])..'.cast('..py.literal(output.spark_type)..').alias('..field_name(output.name)..')'
     end
     current=frame('result',call(current..'.select',fields))
   end
