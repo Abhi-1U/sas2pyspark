@@ -56,6 +56,58 @@ local function names(columns)
   return result
 end
 
+describe('Spark SET character widths',function()
+  local schema={
+    sparse={num('id')},
+    small={num('id'),char('city',2)},
+    large={char('CITY',10),num('id')},
+    incompatible={num('city')},
+  }
+  for _,module in ipairs{'sas2pyspark','sas2sql'} do
+    for _,dialect in ipairs{'spark','pyspark'} do
+      local function stack(body)
+        return require(module).transpile('data want; '..body..' run;',
+          {dialect=dialect,schema_provider=schema})
+      end
+      local function check_width(result,width)
+        assert.is_true(result.ok,result.diagnostics[1] and result.diagnostics[1].message)
+        for _,field in ipairs(result.sql.output_manifest.tables[1].columns) do
+          if field.name:lower()=='city' then
+            assert.equals(width,field.sas.length)
+            return
+          end
+        end
+        error('Missing city column')
+      end
+
+      it('uses the first contributing width and warns on truncation in '..module..' '..dialect,function()
+        local result=stack('set sparse small large;')
+        check_width(result,2)
+        assert.equals(1,#result.diagnostics)
+        local diagnostic=result.diagnostics[1]
+        assert.equals('SEM-SET-TRUNCATION',diagnostic.code)
+        assert.equals('warning',diagnostic.severity)
+        assert.matches('large.CITY from 10 to 2 bytes',diagnostic.message,1,true)
+        assert.matches('OCTET_LENGTH',result.sql.statements[1].sql,1,true)
+        local reversed=stack('set large small;')
+        check_width(reversed,10)
+        assert.equals(0,#reversed.diagnostics)
+      end)
+
+      it('honors declared SET widths and rejects type conflicts in '..module..' '..dialect,function()
+        local result=stack('length city $12; set small large sparse;')
+        check_width(result,12)
+        assert.equals(0,#result.diagnostics)
+        check_width(stack('length city $2; set small;'),2)
+        check_width(stack('length city $3; set large;'),3)
+        local conflict=stack('set small incompatible;')
+        assert.is_false(conflict.ok)
+        assert.equals('SEM-SET',conflict.diagnostics[1].code)
+      end)
+    end
+  end
+end)
+
 describe('Spark shared MERGE staging',function()
   it('stages an eligible prefix once and cleans it up after the two writes',function()
     local opts=options()
@@ -239,7 +291,7 @@ describe('PROC SORT and matched DATA steps',function()
     opts.observation_order={}
     rejects(prepare_deposits,'SEM-MERGE-UNIQUE',opts)
     rejects(prepare_deposits:gsub('in=customer','in=application'),'SEM-MERGE-IN')
-    rejects('data x; length Customer_Name $20; set FD.Customers; run;','SEM-LENGTH')
+    rejects('data x; length Customer_Name 8; set FD.Customers; run;','SEM-LENGTH')
     rejects('data x; length a 4; a=1; run;','SEM-LENGTH')
   end)
 

@@ -76,7 +76,7 @@ For an invoice with amount 10 and discount 3, the output has net 8 and doubled 1
 | Area | Public compiler behavior |
 | --- | --- |
 | DATA input and output | One new output table and either one unconditional SET input or a single implicit observation. Earlier outputs supply their schemas to later steps in the same program. |
-| Assignments | Numeric literals, parentheses, unary signs, addition, subtraction, multiplication and division. Zero divisors produce missing values. PostgreSQL and Spark also map overflowing binary arithmetic to ordinary missing. Character literals and references can be copied when established lengths agree. |
+| Assignments | Numeric literals, parentheses, unary signs, addition, subtraction, multiplication and division. Zero divisors produce missing values. PostgreSQL and Spark also map overflowing binary arithmetic to ordinary missing. Spark DATA steps also convert between different character widths. |
 | Filters | WHERE resolves input columns before DATA-step execution. Subsetting IF sees earlier assignments. Numeric comparisons involving SAS missing values use the explicit collapse policy. |
 | Projection | KEEP or DROP with explicit variable names. The output retains PDV column order. SAS name literals are decoded and SQL identifiers are quoted per dialect. |
 | DATA-step functions | Row-wise SUM and MEAN with numeric arguments and the collapse policy. A sum statement such as `total + amount;` needs retained state and receives a diagnostic. |
@@ -528,7 +528,29 @@ boundaries so successive SAS reads see the expected values.
 Spark DATA steps accept mixed `LENGTH` groups such as
 `length Deposit_ID Customer_ID 8 Customer_Name $40;`. Declare variables before
 their first definition. Numeric declarations use eight-byte SAS storage.
-Declarations over SET or MERGE inputs require matching types and lengths.
+For SET, a preceding character `LENGTH` overrides the input widths. Otherwise
+the first dataset that supplies each column determines its width. Inputs align
+by name, and omitted character columns receive blanks. A wider source produces
+a `SEM-SET-TRUNCATION` warning. Character and numeric columns with the same
+name still conflict. MERGE declarations require matching types and lengths.
+
+For example, to keep city names up to 40 bytes across three inputs, use
+
+```sas
+data work.want;
+    length city $40;
+    set work.a work.b work.c;
+run;
+```
+
+For character assignments, the destination keeps its declared or input width.
+A new variable without a declaration takes its width from the first assignment
+in source order, even when that branch does not run. For example, in
+`if flag then result='OK'; else result=upcase(city);`, `result` is two bytes
+wide. Declare `length result $30;` before the IF to use 30 bytes instead.
+When widths differ, Spark clips text at a complete UTF-8 character boundary
+and fills unused bytes with spaces. The same rule applies inside nested DO
+blocks and when assigning to an existing input column.
 
 An `IF ... THEN DO; ... END;` group can combine assignments, nested IFs and
 explicit OUTPUT. Assignments take effect in source order. Each OUTPUT captures
@@ -1448,7 +1470,7 @@ and [Spark CTAS reference](https://spark.apache.org/docs/3.5.7/sql-ref-syntax-dd
 
 - An external table needs an ordered column list. Use `numeric` for SAS numeric storage and `character` with a positive `length` for character data. A provider can be a lookup table, a function receiving a normalized dataset reference, or an object with `get_schema(ref)`. Lookup tables accept lowercase keys such as `work.invoices` or `invoices`.
 - Supply the physical column spelling in the schema and the physical spelling of external table names in the source. Quoted identifiers preserve case by default. A one-level SAS name resolves to an unqualified SQL table. A two-level external name resolves to a SQL schema and table.
-- Numeric input is assumed to be loaded as finite SAS-compatible numbers with ordinary missing represented by SQL NULL. Character input should already carry its SAS values. Storage encodings for special missings, character transcoding, SAS truncation/padding and exceptional floating-point overflow are outside the verified subset. FORMAT and INFORMAT metadata do not apply display formatting in the database.
+- Numeric input is assumed to be loaded as finite SAS-compatible numbers with ordinary missing represented by SQL NULL. Character input should already carry its SAS values. Storage encodings for special missings, character transcoding, and exceptional floating-point overflow are outside the verified subset. FORMAT and INFORMAT metadata do not apply display formatting in the database.
 - Under the default `missing_policy='preserve'`, Spark supports ordinary numeric missing as SQL NULL and applies SAS comparison rules. Special missing values such as `.A` still require a separate encoding or explicit collapse with `missing_policy='collapse', strict=false`, which produces a warning.
 - Generated statements assume new output tables. Execute them in bundle order. In-place updates and repeated destinations require a replacement strategy. SQL tables have no inherent observation order.
 - `sas2pyspark.new(options)` returns a reusable compiler. `transpile(source, {stop_after='analyze'})` returns intermediate artifacts, including `ast` and `semantic`. The other stop points are `parse`, `lower`, `optimize` and `emit`. Standalone phase functions return an artifact and a diagnostic list. `ast.units` contains source steps. Spans use one-based byte offsets with an exclusive end.

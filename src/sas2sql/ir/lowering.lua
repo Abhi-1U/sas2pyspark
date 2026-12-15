@@ -313,8 +313,11 @@ local function scan_inputs(step,ctx)
       local source=names[c.key or string.lower(c.name)]
       if source then
         assert(source.version_id~=nil,'input column requires resolved version_id')
+        local conversion=input.conversions and input.conversions[source.version_id]
         projections[#projections+1]={name=c.name,type=copy(c.type),
-          expression={kind='variable',name=source.name,version_id=source.version_id,
+          version_id=conversion and c.version_id,
+          expression=conversion and lower_expr(conversion,ctx) or
+          {kind='variable',name=source.name,version_id=source.version_id,
           type=copy(source.type),origin=origin(input)}}
       else
         projections[#projections+1]={name=c.name,type=copy(c.type),

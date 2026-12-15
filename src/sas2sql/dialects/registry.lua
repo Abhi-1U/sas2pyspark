@@ -153,6 +153,9 @@ function M.resolve(name,context)
       adapter.runtime_patterns={index={}}
       require('sas2sql.dialects.spark_runtime').bind(adapter.functions,adapter.runtime_functions,adapter.runtime_patterns)
     end
+    local native=require('sas2pyspark.dialects.spark_native')
+    adapter.functions.SAS_CHAR_PAD=native.SAS_CHAR_PAD
+    adapter.functions.UPCASE=native.UPCASE
     for name,render in pairs(require('sas2sql.dialects.spark_numeric').functions) do
       adapter.functions[name]=render
     end

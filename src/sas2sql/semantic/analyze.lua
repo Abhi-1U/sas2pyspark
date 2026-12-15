@@ -417,7 +417,8 @@ local function scalar(n, bindings, ctx)
       end
       return spark_runtime.resolve(n,'SAS_'..name..(last.start and '_NEXT' or ''),args,function(arg) return arg end,reject)
     end
-    if ctx.options.dialect:lower()=='pyspark' and spark_runtime.specs[name] then
+    if (ctx.options.dialect:lower()=='pyspark' and spark_runtime.specs[name]) or
+        (ctx.options.dialect:lower()=='spark' and name=='UPCASE') then
       return runtime_scalar_function(n,name,n.arguments,function(arg) return scalar(arg,bindings,ctx) end)
     end
     if spark(ctx) and (spark_scalar_functions[name] or character.functions[name] and name~='SAS_RESIZE') then
@@ -1032,23 +1033,19 @@ local function spark_data_step(ast,ctx)
     if typ.kind~=value.type.kind or typ.kind=='boolean' then
       reject(st,'SEM-ASSIGN','Incompatible SAS assignment type')
     end
-    if typ.kind=='character' and ctx.options.dialect:lower()=='pyspark' and
-        value.kind=='call' and (spark_runtime.cat[value.function_id] or value.function_id=='QUOTE') then
+    if typ.kind~='character' then return value end
+    if ctx.options.dialect:lower()=='pyspark' and value.kind=='call' and
+        (spark_runtime.cat[value.function_id] or value.function_id=='QUOTE') then
       return character_width(st,value,typ.length,'SAS_CHAR_FIT')
     end
-    local coalescec=value.kind=='call' and value.function_id=='COALESCEC'
-    if typ.kind=='character' and (value.type.length~=typ.length or value.kind=='literal' or coalescec) then
-      if value.kind=='literal' and not value.value:find('[\128-\255]') then
-        if value.macro_parts then value.macro_width=typ.length end
-        local text=value.value:sub(1,typ.length)
-        value.value=text..string.rep(' ',typ.length-#text)
-      elseif value.kind=='call' and
-          (coalescec or character.functions[value.function_id] or spark_formats.functions[value.function_id] or spark_runtime.specs[value.function_id]) then
-        value={kind='call',function_id='SAS_RESIZE',args={value},type=typ,
-          resolved_signature={length=typ.length},span=st.span,semantics={replay_safe=true}}
-      elseif value.type.length~=typ.length then
-        reject(st,'SEM-ASSIGN','Runtime SAS character length conversion is unsupported')
-      end
+    -- Fit each assignment to the destination slot before combining IF branches.
+    if value.kind=='literal' and not value.value:find('[\128-\255]') then
+      if value.macro_parts then value.macro_width=typ.length end
+      local text=value.value:sub(1,typ.length)
+      value.value=text..string.rep(' ',typ.length-#text)
+      value.type=typ
+    elseif value.type.length~=typ.length or value.function_id=='COALESCEC' then
+      return character_width(st,value,typ.length,'SAS_CHAR_PAD')
     end
     return value
   end
@@ -1732,20 +1729,34 @@ local function spark_data_step(ast,ctx)
           local col=version(source.name,source.type,source.attributes,source.source_name)
           input.columns[#input.columns+1]=col
           scope[key]=col
-          local old=bindings[key]
           if retained[key] then
-            retained[key],old=nil,nil
+            retained[key]=nil
             if not declared[key] then bindings[key]=nil end
           end
-          if declared[key] and not declared[key].from_input then old=nil end
-          if old then
-            if old.type.kind~=col.type.kind or old.type.kind=='character' and old.type.length~=col.type.length then
-              reject(ref,'SEM-SET','SET inputs disagree on type or length of '..col.name)
+          -- The declaration or first contributing source fixes the PDV width.
+          -- Input WHERE predicates still read the original scan columns.
+          local pdv=bindings[key]
+          if not pdv or declared[key] and not declared[key].from_input then
+            local typ=col.type
+            if pdv and typ.kind=='character' and pdv.type.kind=='character'
+                and pdv.type.length~=typ.length then
+              typ=pdv.type
             end
-          else
-            local pdv=#st.sources==1 and col or version(col.name,col.type,col.attributes)
+            pdv=#st.sources==1 and typ==col.type and col or version(col.name,typ,col.attributes)
             bind_input(pdv,ref)
             step.input_schema[#step.input_schema+1]=pdv
+          elseif pdv.type.kind~=col.type.kind then
+            reject(ref,'SEM-SET','SET inputs disagree on type of '..col.name..' in '..name)
+          end
+          if col.type.kind=='character' and pdv.type.length~=col.type.length then
+            if col.type.length>pdv.type.length then
+              ctx.report({code='SEM-SET-TRUNCATION',severity='warning',span=ref.span,
+                message=('SET may truncate %s.%s from %d to %d bytes'):format(
+                  name,col.name,col.type.length,pdv.type.length)})
+            end
+            local value={kind='variable',name=col.name,version_id=col.version_id,type=col.type,span=ref.span}
+            input.conversions=input.conversions or {}
+            input.conversions[col.version_id]=fit_assignment(value,pdv.type,ref)
           end
         end
         if options.where then

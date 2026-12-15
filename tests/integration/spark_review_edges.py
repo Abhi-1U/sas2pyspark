@@ -31,20 +31,45 @@ SCHEMA = """libname,memname,name,type,length,varnum
 WORK,SEED,id,numeric, 8, 1
 WORK,SEED,x,numeric, 8, 2
 WORK,SEED,s,character, 8, 3
+WORK,SHORT,id,numeric,8,1
+WORK,SHORT,y,character,2,2
+WORK,WIDE,Y,character,8,1
+WORK,WIDE,id,numeric,8,2
+WORK,SPARSE,id,numeric,8,1
 """
 ROWS = [(1., None, "        "), (2., -2., "ab,c    "), (3., 3., "éx      ")]
 # Current conversion limits. Check that these fail with actionable diagnostics.
 LIMITS = {
     "boolassign": ("y=(x<0); z=(x=.);", "SEM-ASSIGN"),
-    "width": ("length y $ 2; y=s;", "SEM-ASSIGN"),
     "bounds": ("y=(0<=x<=2);", "SEM-EXPRESSION"),
     "hugearray": ("array a[1000000];", "SEM-ARRAY"),
     "hugerange": ("array a[*] v1-v1000000;", "SEM-ARRAY"),
     "hugetemp": ("array a[1000000] _temporary_ (1000000*1);", "SEM-ARRAY"),
     "power": ("y=-2**2; z=2**3**2;", "PAR-EXPR"),
 }
-# Expected values in ID order. Ignore only trailing SAS storage blanks.
+# Check exact storage blanks for fixed-width assignments, including UTF-8 boundaries.
+WIDTH_CASES = {
+    "setfirst": ("data setfirst; set sparse short wide; run;",
+                 [("  ",), ("AB",), ("é",), ("  ",)]),
+    "setdeclared": ("data setdeclared; length y $4; set short wide sparse; run;",
+                    [("    ",), ("AB  ",), ("éxy",), ("    ",)]),
+    "setfilter": ("data setfilter; length y $2; set wide(where=(y='éxy')); run;",
+                  [("é",)]),
+    "width": ("length y $2 z $1; y=s; z=s;",
+              [("  ", " "), ("ab", "a"), ("é", " ")]),
+    "inferredwidth": ("if id=1 then y='ok'; else y=s; s=y; z=s;",
+                      [("ok", "ok      "), ("ab", "ab      "), ("é", "é      ")]),
+    "branchwidth": ("""length y $3 z $10;
+        if id>1 then do;
+            if id=2 then do; y=upcase(s); end;
+            else do; y=s; end;
+        end;
+        else y='x';
+        z=y;""", [("x  ", "x         "), ("AB,", "AB,       "), ("éx", "éx       ")]),
+}
+# Expected values in ID order. Ignore trailing SAS storage blanks in other cases.
 CASES = {
+    **WIDTH_CASES,
     "missing": ("if x<0 then y=1; else y=0;", [(1,), (1,), (0,)]),
     "assignment": ("y=x; x=99; z=y+1;", [(None,None), (-2, -1), (3, 4)]),
     "division": ("y=x/(x-3);", [(None,), (.4,), (None,)]),
@@ -72,7 +97,7 @@ def generate(root):
     errors = []
     for name, (body, expected) in (CASES | LIMITS).items():
         source = root / (name + ".sas")
-        source.write_text(body if body.startswith("proc ") else f"data {name}; set seed; {body} run;")
+        source.write_text(body if body.startswith(("proc ", "data ")) else f"data {name}; set seed; {body} run;")
         for mode in MODES:
             job = root / f"{name}_{mode}.py"
             job.unlink(missing_ok=True)
@@ -106,6 +131,9 @@ def execute(root, warehouse):
     errors = []
     try:
         spark.createDataFrame(ROWS, "id double,x double,s string").createOrReplaceTempView("seed")
+        spark.createDataFrame([(1.,)], "id double").createOrReplaceTempView("sparse")
+        spark.createDataFrame([(2., "AB")], "id double,y string").createOrReplaceTempView("short")
+        spark.createDataFrame([("éxy", 3.), (None, 4.)], "Y string,id double").createOrReplaceTempView("wide")
         for mode in MODES:
             spark.sql(f"CREATE DATABASE review_{mode}")
             spark.catalog.setCurrentDatabase(f"review_{mode}")
@@ -118,7 +146,9 @@ def execute(root, warehouse):
                     runpy.run_path(str(job))["run"](spark)
                     fields = ["y", "z"][:len(expected[0])]
                     rows = spark.table(name).orderBy("id").select(*fields).collect()
-                    actual = [tuple(x.rstrip(" ") if isinstance(x, str) else x for x in row) for row in rows]
+                    actual = [tuple(row) for row in rows]
+                    if name not in WIDTH_CASES:
+                        actual = [tuple(x.rstrip(" ") if isinstance(x, str) else x for x in row) for row in rows]
                     if actual != expected:
                         errors.append((job.name, actual, expected))
                 except Exception as exc:

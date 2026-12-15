@@ -28,6 +28,36 @@ describe('Native Spark functions',function()
       ['work.a']={{name='x',type='numeric'},{name='y',type='numeric'},
         {name='s',type='character',length=10}}}})
   end
+  for _,module in ipairs{'sas2pyspark','sas2sql'} do
+    for _,target in ipairs{'spark','pyspark'} do
+      it('keeps declared, inferred and input widths in '..module..' for '..target,function()
+        local result=require(module).transpile([[
+          data want;
+            set seed;
+            length short $2;
+            short=long;
+            if upcase(code)='A' then choice=upcase(code);
+            else choice=long;
+            if id>0 then do;
+              if id=1 then do; short=upcase(long); end;
+              else short=code;
+            end;
+            long=short;
+          run;
+        ]],{dialect=target,schema_provider={seed={
+          {name='id',type='numeric'}, {name='code',type='character',length=1},
+          {name='long',type='character',length=12}}}})
+        assert.is_true(result.ok,result.diagnostics[1] and result.diagnostics[1].message)
+        local widths={}
+        for _,col in ipairs(result.sql.output_manifest.tables[1].columns) do
+          if col.spark_type=='STRING' then widths[col.name]=col.sas.length end
+        end
+        assert.same({code=1,long=12,short=2,choice=1},widths)
+        assert.matches('OCTET_LENGTH',result.sql.statements[1].sql,1,true)
+      end)
+    end
+  end
+
   for _,target in ipairs{'spark','pyspark'} do
     it('compiles native expressions without runtime registration on '..target,function()
       local result=compile([[
