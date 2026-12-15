@@ -6,11 +6,24 @@ A Lua library for translating SAS DATA steps and procedures into SQL or a PySpar
 
 ## Install and run
 
-Use Lua 5.3 or 5.4 with LPeg 1.0 or later and LuaFileSystem 1.7 or later. From the unpacked package directory, install with LuaRocks.
+The compiler requires only Lua 5.3 or 5.4 and LPeg 1.0 or later. From the unpacked package directory, install with LuaRocks.
 
 ```sh
 luarocks make
 ```
+
+The Lua API and both CLIs support compilation without LuaFileSystem. Use
+`--output -` to write to standard output, for example
+
+```sh
+lua cli/sas2pyspark -i examples/getting_started/orders.sas \
+  -s examples/getting_started/inputs.csv -t pyspark --spark-profile generic -o -
+```
+
+Install LuaFileSystem 1.7 or later with `luarocks install luafilesystem` if
+the CLI should write files directly. This includes DATALINES CSV files and
+the raw SQL file produced by `sas2sql --sql-optimizer sqlglot`, even when
+the main output goes to standard output.
 
 Run `./cli/sas2pyspark --help` from the source tree to see the CLI options. The
 Python distribution is also named `sas2pyspark`. Generated jobs import the

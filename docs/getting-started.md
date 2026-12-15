@@ -28,19 +28,18 @@ This walkthrough converts a DATA step and PROC SQL query, runs them on three ord
 
 ## 1. Prepare the compiler
 
-Use Lua 5.3 or 5.4, LPeg and LuaFileSystem. Match the LuaRocks version to your Lua interpreter. For a user-local installation with Lua 5.4, run the following commands if the modules are missing.
+Use Lua 5.3 or 5.4 with LPeg 1.0 or later. Match the LuaRocks version to your Lua interpreter. For a user-local installation with Lua 5.4, run the following commands if LPeg is missing.
 
 ```bash
 lua -v
 luarocks --lua-version=5.4 --local install lpeg
-luarocks --lua-version=5.4 --local install luafilesystem
 eval "$(luarocks --lua-version=5.4 path)"
 ```
 
-Check that Lua can load both modules. The CLI locates the source tree itself.
+Check that Lua can load LPeg. The CLI locates the source tree itself.
 
 ```bash
-lua -e 'require("lpeg"); require("lfs"); print("Compiler dependencies ready")'
+lua -e 'require("lpeg"); print("Compiler dependencies ready")'
 lua cli/sas2pyspark --help
 demo=examples/getting_started
 work=$(mktemp -d)
@@ -77,13 +76,17 @@ The CSV describes columns. Supply the actual rows separately through Spark. Use 
 
 ## 3. Generate and check the Python
 
+This walkthrough redirects standard output to new files in the temporary directory.
+For direct CLI file output or DATALINES CSV files, install the optional
+LuaFileSystem module with `luarocks --lua-version=5.4 --local install luafilesystem`.
+
 Start with strict mode. Generate the idiomatic variant for comparison. The generic profile lets the caller supply the Spark session.
 
 ```bash
 for mode in strict idiomatic; do
   lua cli/sas2pyspark -i "$demo/orders.sas" -s "$demo/inputs.csv" \
     -t pyspark --spark-profile generic --spark-fidelity "$mode" \
-    -o "$work/$mode.py" || break
+    -o - > "$work/$mode.py" || break
 done
 python3 -m py_compile "$work/strict.py" "$work/idiomatic.py"
 cat "$work/idiomatic.py"
@@ -153,7 +156,7 @@ Request a manifest separately. The CLI accepts the profile flag only for Python 
 
 ```bash
 lua cli/sas2pyspark -i "$demo/orders.sas" -s "$demo/inputs.csv" \
-  -t pyspark --output-format manifest -o "$work/manifest.json"
+  -t pyspark --output-format manifest -o - > "$work/manifest.json"
 python3 -m json.tool "$work/manifest.json"
 ```
 
@@ -185,7 +188,7 @@ for query in queries:
 | Symptom | Action |
 | --- | --- |
 | SEM-INPUT-SCHEMA | Match the library, dataset and ordered input descriptors to the SAS source. |
-| Lua cannot load lfs | Install LuaFileSystem for the interpreter running the CLI. |
+| CLI file output requires LuaFileSystem | Use `-o -` without extra output files or install LuaFileSystem for the interpreter running the CLI. |
 | Missing sas_runtime or mpmath | Check the Python environment on the driver and workers. Ensure their package revisions match. |
 | S3A authentication failure | Check the credential provider configured by your deployment. Rebuild older images and regenerate previously embedded session code. |
 | Spark cannot find an input | Check the active database, table name and session that created the view. |

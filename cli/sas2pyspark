@@ -39,7 +39,7 @@ Usage: sas2pyspark --input program.sas --schema schema.csv --target pyspark --ou
       --verify-schema PATH         CSV with expected descriptors for all outputs
       --actual-schema PATH         Compare an exported descriptor CSV directly
   -t, --target DIALECT   spark, pyspark, postgres, postgresql, sqlserver, oracle, snowflake
-  -o, --output PATH      Output file, or - for standard output
+  -o, --output PATH      Output file (requires LuaFileSystem), or - for standard output
       --output-format sql|python|manifest  Defaults to python for pyspark and sql otherwise
       --compiler-root PATH        Path to an unpacked sas2pyspark compiler
       --locale NAME              NLMNY preset (en_US, en_GB, de_DE or fr_FR)
@@ -231,6 +231,15 @@ local function show_diagnostics(path, diagnostics)
   end
 end
 
+local function file_system()
+  local ok, lfs = pcall(require, 'lfs')
+  if not ok then
+    fail('CLI file output requires LuaFileSystem. Install it with "luarocks install luafilesystem" '
+      .. 'or use --output - without extra output files.')
+  end
+  return lfs
+end
+
 local function check_destination(lfs, path, options)
   local destination = lfs.attributes(path)
   for _, input in pairs({options.input, options.schema, options.verify_schema,
@@ -284,7 +293,7 @@ local function write_file(lfs, path, contents, immutable)
 end
 
 local function local_uri(path)
-  local lfs=require('lfs')
+  local lfs=file_system()
   if not posix then path=path:gsub('\\','/') end
   if path:sub(1,1)~='/' and (posix or not path:match('^%a:/')) then
     local cwd=assert(lfs.currentdir())
@@ -309,7 +318,7 @@ end
 local function write_output(options, output, files)
   local path=options.output
   local lfs
-  if path~='-' or files then lfs=require('lfs') end
+  if path~='-' or files then lfs=file_system() end
   if path~='-' then check_destination(lfs,path,options) end
   if files then
     local dir=options.datalines_dir

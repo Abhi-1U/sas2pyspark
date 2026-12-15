@@ -7,7 +7,7 @@ description = {
   license = "MIT",
   summary = "A Lua and LPeg compiler for a subset of SAS DATA steps and PROC SQL",
 }
-dependencies = { "lua >= 5.3, < 5.5", "lpeg >= 1.0", "luafilesystem >= 1.7" }
+dependencies = { "lua >= 5.3, < 5.5", "lpeg >= 1.0" }
 test_dependencies = { "busted >= 2.0" }
 build = { type = "builtin" }
 test = { type = "busted" }
