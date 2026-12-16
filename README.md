@@ -174,7 +174,7 @@ Use `--output-format sql` to export SQL explicitly from either Spark target.
 
 The [Docker Compose stack](docker/lakehouse/compose.yaml) runs Spark 3.5.1
 with Delta Lake 3.2.0, MinIO, Hive Metastore, PostgreSQL for metastore
-persistence, and Trino 474. Its named volumes and loopback ports are separate
+persistence, Trino 474, JupyterLab and Airflow 3.3.2. Its named volumes and loopback ports are separate
 from other Compose projects.
 
 ```sh
@@ -198,6 +198,9 @@ docker compose -f docker/lakehouse/compose.yaml exec -T spark python /workspace/
 
 | Local endpoint | Purpose |
 | --- | --- |
+| http://127.0.0.1:18081 | Airflow scheduler and DAG runs |
+| http://127.0.0.1:18888/lab | JupyterLab |
+| http://127.0.0.1:14040/jobs/ | Spark UI for the first active notebook Spark context |
 | http://127.0.0.1:18080 | Trino SQL and web UI, with a catalog named `delta` |
 | http://127.0.0.1:19000 | MinIO S3 API |
 | http://127.0.0.1:19001 | MinIO console |
@@ -207,6 +210,58 @@ The default MinIO user is `lakehouse` and the local development password is
 `LAKEHOUSE_MINIO_PASSWORD` before startup to override them. Port overrides
 are `LAKEHOUSE_TRINO_PORT`, `LAKEHOUSE_S3_PORT`, and
 `LAKEHOUSE_CONSOLE_PORT`.
+
+**Run a generated example in JupyterLab**
+
+The Jupyter service extends the Spark image with JupyterLab, ipykernel,
+pandas, PyArrow, pyreadstat, boto3 and the Trino client. It uses the same
+Hive metastore and MinIO warehouse as the batch service. If the stack is
+already running, add just the notebook service with
+`docker compose -f docker/lakehouse/compose.yaml up -d --build --no-deps --wait jupyter`.
+
+Open [Sales orders](http://127.0.0.1:18888/lab/tree/Sales%20orders.ipynb).
+For the login prompt, copy the value after `?token=` from the following
+command. The server generates a fresh token each time it starts.
+
+```sh
+docker compose -f docker/lakehouse/compose.yaml exec jupyter jupyter server list
+```
+
+Choose **Run → Run All Cells**. The [notebook](notebooks/Sales%20orders.ipynb)
+checks MinIO and Trino connectivity, builds a 25-column input and runs
+[the generated sales job](examples/native_inputs/lazy.py). It directs the
+result to a temporary DataFrame so reruns leave permanent tables untouched.
+Expect two orders totaling 1,090.00. Notebook edits persist in `notebooks/`.
+
+Open the [Spark UI](http://127.0.0.1:14040/jobs/) after starting Spark.
+The **SQL / DataFrame** tab shows the query plans. Only the first driver
+on container port 4040 is published. Calling `spark.stop()` or shutting down
+that kernel closes its UI. Set `LAKEHOUSE_JUPYTER_PORT` and
+`LAKEHOUSE_SPARK_UI_PORT` before startup to change the host ports.
+
+**Orchestrate the sales example with Airflow**
+
+The local stack runs Airflow standalone with a persistent SQLite database,
+logs and generated credentials in the `airflow-data` volume. The scheduler
+reads DAGs from [dags/](dags/). Tasks use the Spark image's Python and a
+separate local Spark driver. The notebook kernel can stay open.
+
+To add Airflow to an already running stack, run the first command below.
+Use the second command to retrieve the password for user `admin`.
+
+```sh
+docker compose -f docker/lakehouse/compose.yaml up -d --build --no-deps --wait airflow
+docker compose -f docker/lakehouse/compose.yaml exec airflow cat /opt/airflow/simple_auth_manager_passwords.json.generated
+```
+
+Open [Airflow](http://127.0.0.1:18081), select **DAGs → sales_orders**,
+unpause it if necessary and choose **Trigger**. The [DAG](dags/sales_orders.py)
+runs only on demand. First, `check_warehouse` checks the MinIO warehouse
+bucket and reads the Hive catalog. Then `verify_sales` runs the generated
+sales example using [check_lazy.py](examples/native_inputs/check_lazy.py).
+Its temporary Delta warehouse is removed after the run. Look for the two
+`PASS` messages in the task log. Set `LAKEHOUSE_AIRFLOW_PORT` before
+startup to override the default host port.
 
 The smoke test compiles a SAS job, writes its Delta tables to MinIO through
 Spark, then checks the results in Trino. To query that sample or open a
@@ -434,6 +489,69 @@ keys uses a null-safe join and checks undeclared lookup uniqueness. Other
 shapes can use the existing DataFrame and Spark SQL paths. SQL fallbacks
 retain their stricter expression semantics. See the [SHOP examples](examples/shop_idiomatic/README.md).
 
+#### Keep WORK datasets lazy
+
+Use `--spark-lazy-work` (Lua option `spark_lazy_work=true`) to compose DATA
+steps and PROC SQL as DataFrames. This opts into idiomatic PySpark with the
+Delta writer. Install the current runtime from this checkout in your Spark
+environment. The input schema CSV still describes the logical SAS tables.
+
+```sh
+python3 -m pip install .
+lua cli/sas2pyspark -i examples/native_inputs/lazy.sas \
+  -s examples/native_inputs/inputs.csv -t pyspark --spark-lazy-work \
+  --spark-native-inputs --retain-macros -o job.py
+```
+
+With an existing Delta-enabled Spark session, pass each external input as a
+DataFrame or a catalog table name. The example assumes that `customers_df`
+has columns `id` (DOUBLE) and `col` (STRING).
+
+```python
+from job import run
+
+work, queries = run(
+    spark,
+    inputs={"orders": "landing.raw_orders", "work.customers": customers_df},
+    outputs={"reports.sales": "analytics.sales_daily"},
+)
+```
+
+Inside the [generated Python](examples/native_inputs/lazy.py) each step
+references the preceding DataFrame by name. For example, the pricing step
+starts with `df_orders` and assigns `df_priced = df_orders.withColumn(...)`.
+The join uses `df_priced` and `df_customers` to build `df_enriched`. Spark SQL
+receives `df_enriched` directly as a DataFrame argument. The output dictionary
+is assembled only for callers at the end of the job.
+
+For a standalone job, supply JSON mappings of logical names to catalog names.
+
+```sh
+spark-submit job.py \
+  --inputs '{"orders":"landing.raw_orders","customers":"reference.clients"}' \
+  --outputs '{"reports.sales":"analytics.sales_daily"}'
+```
+
+- Input keys are case-insensitive. `orders` and `WORK.ORDERS` are equivalent.
+  An unmapped external input raises an error. DataFrame inputs are used directly.
+- One-level and WORK outputs stay local to each invocation. The return value is
+  a dictionary of WORK results keyed by lowercase member name and a list of
+  query DataFrames in SAS order. Spark SQL accepts DataFrames as query inputs.
+- Permanent outputs use the existing Delta create-or-replace policy. Unmapped
+  destinations keep their SAS names. Use one- or two-part physical table
+  names in the active catalog. Configure partition layouts by physical name.
+- A permanent write, an explicit action, a scalar SELECT INTO or a required
+  validation can trigger a Spark job. Reused lazy plans may be recomputed.
+  WORK results disappear when the job ends unless you explicitly save them.
+- The flag selects the Delta backend even with the generic profile. It does
+  not support Hive, Iceberg or strict fidelity. Without the flag the existing
+  storage and return behavior stays unchanged.
+
+See the [generated job](examples/native_inputs/lazy.py) and
+[Docker validation](examples/native_inputs/check_lazy.py).
+
+#### Trust matching Spark inputs
+
 When an upstream Spark job supplies tables matching the schema CSV exactly,
 use `--spark-fidelity idiomatic --spark-native-inputs` (Lua option
 `spark_native_inputs=true`). The compiler still needs ordered metadata.
@@ -445,6 +563,14 @@ Simple DATA steps reuse the input DataFrame or apply `withColumn` or
 `withColumns` for changed fields. Explicit subsets and renames keep a
 projection. Eligible PROC SQL queries preserve wildcards such as `t1.*`.
 Computed fields and more complex plans can still require casts.
+
+In idiomatic PROC SQL joins, the generated code qualifies columns by table
+name when the member names are unique. For example, both `T1.*` and `T3.*`
+become `orders.*` when they refer to orders in different queries. Consecutive
+DataFrame joins reuse named inputs without caching Spark data. Self-joins
+and tables with matching names in different libraries retain aliases.
+A runtime table override gets a stable qualifier so changing the table
+does not break column references. See the [three-table example](examples/native_inputs/joins.py).
 
 For direct SET inputs the schema CSV can include `nullable=false` on known
 non-null columns. Alternatively supply `--observation-order order.csv` with

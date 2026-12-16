@@ -2216,7 +2216,7 @@ function M.dataframe(graph, ctx, tables)
   end
   local function relation(n,expected)
     if n.kind=='Scan' then
-      transform('source','spark.table('..python.identifier(ctx.macro_parameters,'tables',n.dataset,table_name(d,n.dataset))..')')
+      transform('source',python.input(ctx,n.dataset,table_name(d,n.dataset)))
       local fields,bindings={},{}
       for i,c in ipairs(n.columns) do
         local physical=c.source_name or c.name
@@ -2292,7 +2292,7 @@ function M.dataframe(graph, ctx, tables)
       return state
     elseif n.kind=='UnionAll' and not n.alignment then
       local union=p:unique('df_union')
-      if clean and #n.inputs>1 and not ctx.options.retain_macros then
+      if clean and #n.inputs>1 and not ctx.options.retain_macros and not ctx.options.spark_lazy_work then
         local names,projection,bindings=aligned_scans(n)
         if names then
           local args={}

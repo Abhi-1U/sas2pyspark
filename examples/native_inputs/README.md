@@ -1,6 +1,6 @@
 # Reading a 25-column DATA step in PySpark
 
-[orders.sas](orders.sas) keeps all 25 fields from [inputs.csv](inputs.csv), subtracts
+[orders.sas](orders.sas) keeps all 25 WORK.ORDERS fields from [inputs.csv](inputs.csv), subtracts
 the discount from quantity times unit price, and assigns HIGH priority at 500
 or more. Dates are character fields in this example.
 
@@ -21,6 +21,39 @@ tables can change.
 Use native inputs only when the upstream job guarantees the CSV names,
 order and types (DOUBLE or STRING). Spark does not check that contract here.
 Additional input columns can pass through, and input types are preserved.
+
+## Three-table PROC SQL joins
+
+[joins.sas](joins.sas) selects `T1.*` from orders and one column from each
+of two lookup tables. Both lookup fields are named `col`, so the query
+aliases them as `customer_name` and `store_name`. Output names must be unique.
+
+In [joins.py](joins.py), both DataFrame queries use `orders.*` even though
+the first PROC SQL step calls orders `T1` and the next calls it `T3`.
+They share three named inputs, one for each table. The first applies
+DISTINCT and casts only the computed gross amount. The second preserves
+duplicate matches. The third uses Spark SQL for the Z5. format and keeps
+the qualified star there too.
+
+The Docker check verifies the original 25 fields, the two lookup fields,
+the computed fields where present, unmatched keys and duplicate rows.
+
+## Lazy DATA steps and SQL
+
+[lazy.sas](lazy.sas) computes net amounts, enriches orders with customer
+names, formats quantities through Spark SQL and selects sales of at least
+500. [lazy.py](lazy.py) accepts physical input and output mappings at runtime.
+The generated job resolves external inputs once and uses ordinary Python
+variables throughout the transformations. Follow `df_orders` through
+`df_priced`, `df_enriched`, `df_formatted` and `df_reports_sales`.
+Both `priced` and `work.priced` refer to `df_priced`. Other libraries
+keep their prefix, and colliding variable names get a numeric suffix.
+
+[check_lazy.py](check_lazy.py) first runs the entire job with DataFrame
+inputs and `sas_destination="WORK.preview"`. It checks that no Spark job
+started before the first action. The second run reads a Delta table and
+a customer DataFrame, then maps `reports.sales` to `default.published_sales`.
+Only the initial and final Delta tables should exist in the isolated warehouse.
 
 ## Reproduce from the repository root
 

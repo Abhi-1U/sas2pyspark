@@ -420,11 +420,21 @@ end
 
 -- Materialize the shared window once. Only the output projections can drop
 -- the sequence or rename a BY key. Never leak the helper into either dataset.
-function M.split_dataframe(plan,ranked,tables,ctx)
+function M.split_dataframe(plan,ranked,tables,ctx,inputs)
   local py=require('sas2pyspark.transpilers.python')
   local output=require('sas2pyspark.dialects.spark_output')
   local d=ctx.dialect
-  local lines={'ranked_rows = '..py.call('spark.sql',{py.sql_string(ranked,false)})..'.persist()', 'try:'}
+  local bindings={}
+  if inputs then ranked,bindings=require('sas2pyspark.transpilers.spark_layout').frame_relations(ranked,inputs) end
+  local args={py.sql_string(ranked,false)}
+  for _,var in ipairs(bindings) do args[#args+1]=var..'='..var end
+  local lines={'ranked_rows = '..py.call('spark.sql',args)}
+  local indent=''
+  if not inputs then
+    lines[1]=lines[1]..'.persist()'
+    lines[2]='try:'
+    indent='    '
+  end
   local branches={plan,plan.dupout}
   for _,i in ipairs(plan.target.mode=='replace' and {2,1} or {1,2}) do
     local branch=branches[i]
@@ -435,12 +445,14 @@ function M.split_dataframe(plan,ranked,tables,ctx)
     local predicate=d.quote_identifier(plan.window_column)..(branch.duplicates and ' <> 1' or ' = 1')
     local frame=branch.duplicates and 'duplicate_rows' or 'kept_rows'
     local selection=py.call('ranked_rows.filter('..py.literal(predicate)..').selectExpr',fields)
-    lines[#lines+1]='    '..frame..' = '..selection:gsub('\n','\n    ')
+    lines[#lines+1]=indent..frame..' = '..selection:gsub('\n','\n'..indent)
     local name=branch.target.name
-    lines[#lines+1]='    '..py.write(ctx,frame,name,quote_name(name,d)):gsub('\n','\n    ')
+    lines[#lines+1]=indent..py.write(ctx,frame,name,quote_name(name,d)):gsub('\n','\n'..indent)
   end
-  lines[#lines+1]='finally:'
-  lines[#lines+1]='    ranked_rows.unpersist()'
+  if not inputs then
+    lines[#lines+1]='finally:'
+    lines[#lines+1]='    ranked_rows.unpersist()'
+  end
   return lines
 end
 
@@ -477,7 +489,10 @@ function M.macro_dataframe(plan,macro,schema,ctx)
   end
   if ctx.options.native_columns then
     local source=quote_name(plan.source.name,ctx.dialect)
-    local lines={'rows = spark.table('..py.literal(source)..')'}
+    local input=py.input(ctx,name_of(plan.source.name),source)
+    local lines={}
+    local rows=input
+    if not ctx.options.spark_lazy_work then lines[1]='rows = '..input;rows='rows' end
     local function cols(keys)
       local result={}
       for i,key in ipairs(keys) do result[i]='F.col('..key..')' end
@@ -486,19 +501,22 @@ function M.macro_dataframe(plan,macro,schema,ctx)
     if plan.nodupkey then
       local rank=py.literal(plan.window_column)
       lines[#lines+1]='survivors = Window.partitionBy('..cols(keys)..').orderBy('..cols(sequence)..')'
-      lines[#lines+1]='rows = rows.withColumn('..rank..', F.row_number().over(survivors))'
+      lines[#lines+1]='rows = '..rows..'.withColumn('..rank..', F.row_number().over(survivors))'
       lines[#lines+1]='rows = rows.filter(F.col('..rank..') == 1)'
+      rows='rows'
     end
     if ctx.options.spark_write_order~='skip' or plan.output_order_contract then
-      lines[#lines+1]='rows = rows.orderBy('..cols(keys)..')'
+      lines[#lines+1]='rows = '..rows..'.orderBy('..cols(keys)..')'
+      rows='rows'
     end
     local fields={}
     for i,c in ipairs(schema.columns) do
       fields[i]='F.col('..py.literal(ctx.dialect.quote_identifier(c.name))..').cast('..
         py.literal(c.spark_type:lower())..').alias('..py.literal(c.name)..')'
     end
-    lines[#lines+1]='rows = '..py.call('rows.select',fields)
-    lines[#lines+1]=py.write(ctx,'rows',name_of(plan.target.name),quote_name(plan.target.name,ctx.dialect))
+    local result=py.call(rows..'.select',fields)
+    if not ctx.options.spark_lazy_work then lines[#lines+1]='rows = '..result;result='rows' end
+    lines[#lines+1]=py.write(ctx,result,name_of(plan.target.name),quote_name(plan.target.name,ctx.dialect))
     return lines
   end
   local preamble='def '..name..[=[(frame: DataFrame, by: List[str], columns: Dict[str, str]) -> DataFrame:

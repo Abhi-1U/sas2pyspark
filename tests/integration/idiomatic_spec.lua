@@ -70,6 +70,144 @@ describe('PySpark fidelity',function()
     assert.matches('.select("a.*", F.col("b.amount").alias("other"))',job,1,true)
   end)
 
+  it('uses the same physical tables across PROC SQL alias swaps',function()
+    local sql=[[
+      proc sql;
+      create table first as select T1.*, T2.amount as other
+      from work.orders T1 left join work.prices T2 on T1.id=T2.id;
+      quit;
+      proc sql;
+      create table second as select T3.*, T1.amount as other
+      from work.orders T3 left join work.prices T1 on T3.id=T1.id;
+      create table third as select T3.*, put(T1.amount,z5.) as other
+      from work.orders T3 left join work.prices T1 on T3.id=T1.id;
+      quit;
+    ]]
+    local cols=schema['work.orders']
+    for _,profile in ipairs{'generic','minio-hive','minio-delta'} do
+      local r=compiler.transpile(sql,{dialect='pyspark',spark_profile=profile,
+        spark_fidelity='idiomatic',spark_native_inputs=true,
+        schema_provider={['work.orders']=cols,['work.prices']=cols}})
+      assert.is_true(r.ok,r.diagnostics[1] and r.diagnostics[1].message)
+      local job=r.sql.python
+      local _,reads=job:gsub('spark%.table%(', '')
+      assert.equals(2,reads)
+      assert.matches('df_work_orders.join(df_work_prices',job,1,true)
+      assert.matches('"orders.*", F.col("prices.amount").alias("other")',job,1,true)
+      assert.matches('`orders`.*',job,1,true)
+      assert.is_nil(job:find('.alias("T',1,true))
+      assert.is_nil(job:find('T3.',1,true))
+    end
+  end)
+
+  it('retains distinct qualifiers for identical member names and dynamic sources',function()
+    local cols=schema['work.orders']
+    local r=compiler.transpile([[
+      %let src=orders;
+      proc sql;
+      create table different as select a.*, b.amount as other
+      from work.orders a left join hist.orders b on a.id=b.id;
+      create table dynamic as select t1.*, t2.amount as other
+      from work.&src t1 left join work.prices t2 on t1.id=t2.id;
+      quit;
+    ]],{dialect='pyspark',spark_profile='generic',spark_fidelity='idiomatic',
+        spark_native_inputs=true,retain_macros=true,
+        schema_provider={['work.orders']=cols,['hist.orders']=cols,['work.prices']=cols}})
+    assert.is_true(r.ok,r.diagnostics[1] and r.diagnostics[1].message)
+    local job=r.sql.python
+    assert.matches('df_work_orders.alias("a")',job,1,true)
+    assert.matches('df_hist_orders.alias("b")',job,1,true)
+    assert.matches('spark.table("work." + sas_src).alias("orders")',job,1,true)
+  end)
+
+  it('keeps joined wildcards through DISTINCT, preserved ordering and SQL fallback',function()
+    local joins=[[
+      from orders T1 left join orders T2 on T1.id=T2.id
+      left join orders T3 on T1.id=T3.id]]
+    local distinct='proc sql; create table joined as select distinct T1.*, T2.amount as second, T3.amount as third '
+      ..joins..'; quit;'
+    local ordered='proc sql; create table joined as select T1.*, T2.amount as second, T3.amount+1 as third '
+      ..joins..' order by second; quit;'
+    local fallback='proc sql; create table joined as select T1.*, T2.amount as second, put(T3.amount,z5.) as third '
+      ..joins..'; quit;'
+    for _,profile in ipairs{'generic','minio-hive','minio-delta'} do
+      local function trusted(sql)
+        return generate(sql,'idiomatic',{spark_profile=profile,spark_native_inputs=true,spark_write_order='preserve'})
+      end
+      local job=trusted(distinct)
+      assert.matches('"T1.*"',job,1,true)
+      assert.matches('.distinct()',job,1,true)
+      assert.is_nil(job:find('F.col("T1.amount")',1,true))
+      assert.is_nil(job:find('F.col("amount").cast',1,true))
+      job=trusted(ordered)
+      assert.matches('"T1.*"',job,1,true)
+      assert.matches('.orderBy(',job,1,true)
+      assert.matches('F.col("third").cast',job,1,true)
+      job=trusted(fallback)
+      assert.matches('`T1`.*',job,1,true)
+      assert.is_nil(job:find('`__sas_output`',1,true))
+      assert.matches('AS STRING) AS `third`',job,1,true)
+    end
+    assert.is_nil(generate(distinct,'idiomatic'):find('"T1.*"',1,true))
+    assert.matches('`__sas_output`',generate(fallback,'idiomatic'),1,true)
+  end)
+
+  it('keeps WORK lazy across DataFrames, SQL fallback and permanent outputs',function()
+    local job=generate([[
+      data priced; set work.orders; net=amount*2; run;
+      proc sql;
+        create table work.formatted as
+        select a.*, put(a.net,z5.) as code from priced a;
+        select * from work.formatted;
+      quit;
+      data reports.sales; set formatted; run;
+    ]],'idiomatic',{spark_lazy_work=true,spark_native_inputs=true})
+    for _,fragment in ipairs{'df_orders = io.read("orders")','df_priced = df_orders.withColumn',
+        'df_formatted = spark.sql(', 'FROM {df_priced} AS `a`',
+        'df_priced=df_priced','df_reports_sales = df_formatted','io.write(df_reports_sales, "reports.sales")',
+        'return {"formatted": df_formatted, "priced": df_priced}, queries','--inputs','--outputs'} do
+      assert.matches(fragment,job,1,true)
+    end
+    for _,fragment in ipairs{'frames[', 'DataFrameStore', 'spark.table(', 'saveAsTable(', 'CREATE TABLE', 'sas.write(', '.persist()'} do
+      assert.is_nil(job:find(fragment,1,true),fragment)
+    end
+  end)
+
+  it('chains named DataFrames through multiple DATA outputs, sort and aggregate SQL',function()
+    local job=generate([[
+      data work.x work.y; set work.orders;
+        if amount>2 then output work.x; else output work.y;
+      run;
+      proc sort data=work.x out=work.sorted; by id; run;
+      proc means data=work.sorted noprint; var amount; output out=summary sum=total; run;
+    ]],'idiomatic',{spark_lazy_work=true})
+    assert.matches('df_sorted = df_x.select(',job,1,true)
+    assert.matches('df_summary = spark.sql(',job,1,true)
+    assert.matches('df_sorted=df_sorted',job,1,true)
+    assert.is_nil(job:find('sas.write(',1,true))
+    assert.is_nil(job:find('spark.table(',1,true))
+  end)
+
+  it('reuses one input and separates colliding library and WORK variable names',function()
+    local job=generate([[
+      data work.a; set orders; x=amount+1; run;
+      data b; set work.a; y=x+2; run;
+      data work.lib_orders; set b; run;
+      data lib.orders; set work.orders; run;
+      proc sql;
+        create table joined as select x.*, y.amount as other
+        from work.lib_orders x left join lib.orders y on x.id=y.id;
+      quit;
+    ]],'idiomatic',{spark_lazy_work=true,spark_native_inputs=true})
+    local _,count=job:gsub('io%.read%(', '')
+    assert.equals(1,count)
+    for _,fragment in ipairs{'df_a = df_orders.withColumn','df_b = df_a.withColumn',
+        'df_lib_orders = df_b','df_lib_orders_2 = df_orders','df_joined = (',
+        'df_lib_orders.alias("lib_orders")','df_lib_orders_2.alias("orders")'} do
+      assert.matches(fragment,job,1,true)
+    end
+  end)
+
   it('leaves strict defaults unchanged for every profile',function()
     for _,profile in ipairs({'generic','minio-hive','minio-delta'}) do
       assert.equals(generate(source,nil,{spark_profile=profile}),generate(source,'strict',{spark_profile=profile}))

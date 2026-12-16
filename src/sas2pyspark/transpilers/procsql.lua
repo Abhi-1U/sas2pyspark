@@ -259,10 +259,40 @@ local function limit(sql,q,s)
   end
   return adapter(s,'render_limit',q,sql,q.limit,q)
 end
+-- In a trusted Spark SELECT the wildcard columns already have the storage
+-- schema. Project computed fields here so an outer SELECT need not list them all.
+local function native_projections(q,s,ctx,target)
+  local fields,skip={},0
+  for i,p in ipairs(q.columns) do
+    if i>skip then
+      local node=p.expr
+      local sql
+      if p.wildcard_width then
+        local qualifier=p.qualified_star and node.identifier.qualifier
+        sql=qualifier and s.dialect.quote_identifier(qualifier)..'.*' or '*'
+        skip=i+p.wildcard_width-1
+      elseif target and (node.kind~='identifier' or not node.column_id) then
+        local value=scalar(node,s,ctx); if not value then return end
+        sql=s.dialect.project_output_field(target,i,p.alias or node.output_name,value)
+      else
+        sql=projection(p,s,ctx)
+      end
+      if not sql then return end
+      fields[#fields+1]=sql
+    end
+  end
+  return table.concat(fields,', ')
+end
 local function regular(q,s,options)
   options=options or {}
   local ctx=options.ctx or s.ctx
-  local cols=projections(q.columns,s,ctx); if not cols then return nil end
+  local cols
+  if options.native then
+    cols=native_projections(q,s,ctx,options.target)
+  else
+    cols=projections(q.columns,s,ctx)
+  end
+  if not cols then return nil end
   local parts={'SELECT '..(q.distinct and 'DISTINCT ' or '')..cols}
   local fw=from_and_where(q,s,ctx); if not fw then return nil end
   for _,v in ipairs(fw) do parts[#parts+1]=v end
@@ -536,14 +566,14 @@ local function remerge_select(q,s)
   return limit('SELECT '..table.concat(out,', ')..'\nFROM ('..base..') AS '..qa,q,s)
 end
 
-emit_query=function(q,s)
+emit_query=function(q,s,target)
   if type(q)~='table' then return add(s,'SQL-010','Expected query expression IR',q) end
   if not unsafe(q,s) then return nil end
   if q.kind=='RelationalQuery' then
     if q.input~=nil then
       return add(s,'SQL-052','RelationalQuery.input DAG must be lowered into plan before SQL emission',q)
     end
-    return emit_query(q.plan,s)
+    return emit_query(q.plan,s,target)
   elseif q.kind=='select' then
     if q.remerge then return remerge_select(q,s) end
     if #references({q.columns,q.order_by},{calculated=true,CalculatedRef=true})>0 then
@@ -551,6 +581,14 @@ emit_query=function(q,s)
     end
     if #references({q.where,q.joins,q.group_by,q.having},{calculated=true,CalculatedRef=true})>0 then
       return add(s,'SQL-030','Unlowered CALCULATED outside SELECT/ORDER BY',q)
+    end
+    if s.ctx.options and s.ctx.options.spark_native_inputs and #(q.group_by or {})==0
+        and (not target or s.dialect.create_projected_table_as) then
+      for _,field in ipairs(q.columns) do
+        if field.wildcard_width then
+          return regular(q,s,{native=true,target=target}),true
+        end
+      end
     end
     return regular(q,s)
   elseif q.kind=='set_operation' then
@@ -577,8 +615,8 @@ local function emit_statement(n,s)
     return emit_statement({kind='create_table',name=name,query=n.input,origin=n.origin},s)
   elseif n.kind=='create_table' then
     local target=path(n.name,s);if not target then return nil end
-    local q=emit_query(n.query,s);if not q then return nil end
-    return adapter(s,'create_table_as',n,target,q,n)
+    local q,projected=emit_query(n.query,s,target);if not q then return nil end
+    return adapter(s,projected and 'create_projected_table_as' or 'create_table_as',n,target,q,n)
   end
   return add(s,'SQL-060','Unsupported PROC SQL statement kind: '..tostring(n.kind),n)
 end

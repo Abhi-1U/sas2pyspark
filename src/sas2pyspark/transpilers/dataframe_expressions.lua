@@ -155,6 +155,9 @@ emit=function(node,ctx,resolve)
         return python.call('SAS.text_eq',{left,right})
       end
       if ctx.options.native_columns and lhs=='numeric' then
+        if op=='=' and node.left.kind=='identifier' and node.right.kind=='identifier' then
+          return left..'.eqNullSafe('..right..')'
+        end
         if node.right.kind=='missing' and op=='=' then return left..'.isNull()' end
         local function known(n)
           return n.kind=='literal' or (ctx.nonnull and ctx.nonnull[n.version_id])

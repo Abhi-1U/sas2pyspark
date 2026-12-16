@@ -77,6 +77,73 @@ services:
       - ../../src:/workspace/src:ro
       - ./:/workspace/docker/lakehouse:ro
 
+  jupyter:
+    image: sas-delta-lakehouse-jupyter:3.5.1
+    build:
+      context: .
+      dockerfile: Dockerfile.jupyter
+      additional_contexts:
+        spark_base: service:spark
+    init: true
+    environment:
+      <<: *s3-environment
+      SAS_RUNTIME_BUNDLED_JARS: "1"
+      SAS_RUNTIME_WAREHOUSE: s3a://warehouse/delta
+      SAS_RUNTIME_METASTORE_URI: thrift://metastore:9083
+    depends_on:
+      metastore:
+        condition: service_healthy
+    volumes:
+      - ../../notebooks:/workspace/notebooks
+      - ../../examples:/workspace/examples:ro
+      - ../../sas_runtime:/workspace/sas_runtime:ro
+      - ../../sas2parquet:/workspace/sas2parquet:ro
+      - ../../cli:/workspace/cli:ro
+      - ../../src:/workspace/src:ro
+    ports:
+      - "127.0.0.1:${LAKEHOUSE_JUPYTER_PORT:-18888}:8888"
+      - "127.0.0.1:${LAKEHOUSE_SPARK_UI_PORT:-14040}:4040"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8888/api/"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+
+  airflow:
+    image: sas-delta-lakehouse-airflow:3.3.2
+    build:
+      context: .
+      dockerfile: Dockerfile.airflow
+      additional_contexts:
+        spark_base: service:spark
+    init: true
+    environment:
+      <<: *s3-environment
+      SAS_RUNTIME_BUNDLED_JARS: "1"
+      SAS_RUNTIME_WAREHOUSE: s3a://warehouse/delta
+      SAS_RUNTIME_METASTORE_URI: thrift://metastore:9083
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: admin:admin
+      AIRFLOW__API__BASE_URL: http://127.0.0.1:${LAKEHOUSE_AIRFLOW_PORT:-18081}
+      AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://localhost:8080/execution/
+      AIRFLOW__API__WORKERS: "1"
+      AIRFLOW__CORE__PARALLELISM: "2"
+    depends_on:
+      metastore:
+        condition: service_healthy
+    volumes:
+      - airflow-data:/opt/airflow
+      - ../../dags:/opt/airflow/dags:ro
+      - ../../examples:/workspace/examples:ro
+      - ../../sas_runtime:/workspace/sas_runtime:ro
+    ports:
+      - "127.0.0.1:${LAKEHOUSE_AIRFLOW_PORT:-18081}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/api/v2/monitor/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+
   trino:
     image: trinodb/trino:474
     environment:
@@ -93,3 +160,4 @@ services:
 volumes:
   minio-data:
   postgres-data:
+  airflow-data:

@@ -1,0 +1,15 @@
+ARG SPARK_IMAGE=spark_base
+FROM ${SPARK_IMAGE}
+
+# Keep Airflow's dependencies separate from the Spark driver's Python environment.
+RUN python -m venv /opt/airflow-venv \
+    && /opt/airflow-venv/bin/pip install --no-cache-dir --disable-pip-version-check "apache-airflow==3.3.2" \
+    && /opt/airflow-venv/bin/pip check
+
+ENV AIRFLOW_HOME=/opt/airflow \
+    PATH="/opt/airflow-venv/bin:${PATH}"
+RUN useradd --create-home --uid 1000 airflow \
+    && mkdir -p /opt/airflow && chown airflow:airflow /opt/airflow
+USER airflow
+WORKDIR /opt/airflow
+CMD ["airflow", "standalone"]

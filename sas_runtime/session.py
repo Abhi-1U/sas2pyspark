@@ -176,3 +176,52 @@ def macro_tables(items, prefix, suffix, *, exclude):
             raise ValueError(f"Macro input and output would overlap: {name}")
         tables.append(name)
     return tables
+
+
+class JobIO:
+    """Resolve external inputs and publish outputs at the job boundaries."""
+
+    @staticmethod
+    def _key(name):
+        if not isinstance(name, str) or not name or not all(name.split(".")):
+            raise ValueError(f"Invalid SAS dataset name: {name!r}")
+        return (name if "." in name else "work." + name).lower()
+
+    def _mapping(self, items):
+        if items is None:
+            return {}
+        if not isinstance(items, Mapping):
+            raise ValueError("Expected a mapping keyed by SAS dataset name")
+        result = {}
+        for name, value in items.items():
+            key = self._key(name)
+            if key in result:
+                raise ValueError(f"Duplicate dataset mapping: {name}")
+            result[key] = value
+        return result
+
+    def __init__(self, spark, inputs=None, outputs=None, partitions=None):
+        self._spark = spark
+        self._inputs = self._mapping(inputs)
+        self._outputs = self._mapping(outputs)
+        self.work = {}
+        self._delta = SasSession(spark, partitions=partitions)
+        for key, target in self._outputs.items():
+            if key.startswith("work."):
+                raise ValueError(f"WORK is temporary. Use a permanent SAS library for {key}")
+            self._delta._resolve(target)
+
+    def read(self, name):
+        key = self._key(name)
+        if key not in self._inputs:
+            raise KeyError(f"Supply inputs[{key!r}] as a Spark DataFrame or Delta table name")
+        source = self._inputs[key]
+        return self._spark.table(source) if isinstance(source, str) else source
+
+    def write(self, frame, name):
+        """A runtime macro may redirect a permanent output to WORK."""
+        key = self._key(name)
+        if key.startswith("work."):
+            self.work[key.split(".", 1)[1]] = frame
+            return
+        self._delta.write(frame, self._outputs.get(key, name), mode="replace")

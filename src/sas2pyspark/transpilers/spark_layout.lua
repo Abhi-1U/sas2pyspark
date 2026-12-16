@@ -94,6 +94,42 @@ function M.replace_relation(source,identifier,replacement)
   return table.concat(parts)
 end
 
+-- Bind only physical input relations to Spark SQL's DataFrame placeholders.
+-- Leave literals, generated CTEs, subqueries and existing table aliases alone.
+function M.frame_relations(source,inputs)
+  local tokens,finish=lex:match(source)
+  local out,bindings,used={},{},{}
+  local function raw(i) return tokens[i] and tokens[i][2] or '' end
+  local function escape(value) return (value:gsub('([{}])','%1%1')) end
+  local i=1
+  while i<=#tokens do
+    local previous=raw(i-1):upper()
+    local gap,value=tokens[i][1],raw(i)
+    local last=i
+    if previous=='FROM' or previous=='JOIN' then
+      if raw(i+1)=='.' then last=i+2 end
+      local relation=last==i and value or value..'.'..raw(last)
+      local key=inputs[relation:lower()]
+      if key then
+        if not used[key] then
+          used[key]=true
+          bindings[#bindings+1]=key
+        end
+        local following=raw(last+1)
+        value='{'..key..'}'
+        if following:upper()~='AS' and following:sub(1,1)~='`' then
+          value=value..' AS '..escape(raw(last))
+        end
+        i=last
+      else value=escape(value) end
+    else value=escape(value) end
+    out[#out+1]=gap..value
+    i=i+1
+  end
+  if #bindings==0 then return source,bindings end
+  return table.concat(out)..source:sub(finish),bindings
+end
+
 function M.can_indent(sql)
   local tokens,finish=lex:match(sql)
   if sql:sub(finish):find('%S') or sql:find('[%z\1-\8\11-\31]') then return false end

@@ -1,0 +1,15 @@
+# Compose supplies the batch image via its spark_base build context.
+ARG SPARK_IMAGE=spark_base
+FROM ${SPARK_IMAGE}
+
+COPY requirements-jupyter.txt /tmp/requirements-jupyter.txt
+RUN python -m pip install --no-cache-dir --disable-pip-version-check -r /tmp/requirements-jupyter.txt \
+    && python -m pip check
+
+RUN useradd --create-home --uid 1000 --shell /bin/bash notebook \
+    && mkdir -p /workspace/notebooks && chown notebook:notebook /workspace/notebooks
+USER notebook
+WORKDIR /workspace/notebooks
+ENV PYTHONPATH=/workspace \
+    PYSPARK_SUBMIT_ARGS="--conf spark.ui.enabled=true --conf spark.ui.port=4040 pyspark-shell"
+CMD ["jupyter", "lab", "--ip=0.0.0.0", "--port=8888", "--no-browser", "--ServerApp.port_retries=0"]

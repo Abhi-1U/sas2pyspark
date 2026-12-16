@@ -37,9 +37,9 @@ local function indent(text,spaces)
   return padding..text:gsub('\n','\n'..padding)
 end
 
-function M.call(name,args)
+function M.call(name,args,width)
   local joined=name..'('..table.concat(args,', ')..')'
-  if #joined<=92 and not joined:find('\n',1,true) then return joined end
+  if #joined<=(width or 92) and not joined:find('\n',1,true) then return joined end
   return name..'(\n'..indent(table.concat(args,',\n')..',',4)..'\n)'
 end
 
@@ -92,8 +92,72 @@ function M.identifier(macros,kind,name,fallback)
   return table.concat(parts,' + ')
 end
 
+-- Allocate Python identifiers once per job. One-level names and WORK names
+-- share a binding. Keep library prefixes elsewhere and disambiguate e.g.
+-- work.lib_orders vs lib.orders after normalizing Python identifiers.
+local function dataset_key(name)
+  return name:lower():gsub('^work%.','')
+end
+
+local function variable(state,key)
+  local base='df_'..key:gsub('[^%w_]','_')
+  local var,i=base,1
+  while state.used[var] do i=i+1;var=base..'_'..i end
+  state.used[var]=true
+  return var
+end
+
+function M.bind_inputs(macros,relations,tables)
+  local state=macros.lazy_work
+  local keys={}
+  for relation in pairs(relations) do keys[#keys+1]=relation end
+  table.sort(keys)
+  state.sources={}
+  for _,relation in ipairs(keys) do
+    local name=relations[relation]
+    local key=dataset_key(name)
+    local var=state.outputs[key]
+    if not var then
+      local dynamic=macros.names and macros.names.tables[name:lower()]
+      local argument=dynamic and M.identifier(macros,'tables',name) or M.literal(key)
+      var=state.inputs[argument]
+      if not var then
+        var=variable(state,key)
+        state.inputs[argument]=var
+        state.reads[#state.reads+1]=var..' = io.read('..argument..')'
+      end
+    end
+    state.sources[key]=var
+    relations[relation]=var
+  end
+  for _,output in ipairs(tables or {}) do
+    local key=dataset_key(table.concat(output.name_parts,'.'))
+    state.outputs[key]=state.outputs[key] or variable(state,key)
+  end
+end
+
+function M.input(ctx,name,quoted)
+  if ctx.options.spark_lazy_work then
+    return assert(ctx.macro_parameters.lazy_work.sources[dataset_key(name)],'Missing input '..name)
+  end
+  return 'spark.table('..M.identifier(ctx.macro_parameters,'tables',name,quoted)..')'
+end
+
 function M.output_call(profile,frame,name,macros)
   local args={frame,M.identifier(macros,'tables',name)}
+  if macros and macros.lazy_work then
+    local state=macros.lazy_work
+    local key=dataset_key(name)
+    local var=assert(state.outputs[key],'Missing output '..name)
+    local assignment=var..' = '..frame
+    local dynamic=macros.names and macros.names.tables[name:lower()]
+    if not dynamic and not key:find('.',1,true) then
+      state.work[key]=var
+      return assignment
+    end
+    if dynamic then state.dynamic=true end
+    return assignment..'\n'..M.call('io.write',{var,args[2]})
+  end
   if profile=='minio-delta' then
     args[3]='mode="replace"'
     return M.call('sas.write',args)
@@ -110,6 +174,7 @@ function M.write(ctx,frame,name,quoted)
 end
 
 function M.emit(steps,clean,runtime,profile,macros,helpers,functions,patterns,temporary_views,native_columns)
+  local lazy=macros and macros.lazy_work
   local deployment=profile=='minio-hive' or profile=='minio-delta'
   local delta=profile=='minio-delta'
   local lines={'from pyspark.sql import functions as F', '', '',
@@ -155,7 +220,14 @@ function M.emit(steps,clean,runtime,profile,macros,helpers,functions,patterns,te
     table.concat(defaults,'\n')..'\n\n\n' or ''
   if macros and macros.lets then block=table.concat(defaults,'\n')..'\n\n\n' end
   if (clean or macros and macros.lets) and #defaults>0 then block='# %% SAS macro defaults\n'..block end
-  if not deployment then
+  if lazy then
+    lines={[=[from pyspark.sql import Window, functions as F
+from sas_runtime import create_delta_session as create_session
+from sas_runtime import functions as SAS
+from sas_runtime.session import JobIO]=]..(block~='' and '\n\n'..block:gsub('\n+$','') or ''),
+      '', '', '    """Build lazy WORK DataFrames and return (work, query_results)."""',
+      '    io = JobIO(spark, inputs, outputs, partitions)', '    queries = []'}
+  elseif not deployment then
     lines[2]=block~='' and '\n'..block:gsub('\n+$','') or ''
   else
     local preamble=delta and ([=[
@@ -247,6 +319,11 @@ def create_session() -> SparkSession:
       table.concat(signature,',\n    ')..',\n) -> List[DataFrame]:'
     end
   end
+  if lazy then
+    local args='spark, inputs=None, outputs=None, partitions=None'
+    if #signature>0 then args='\n    '..args..',\n    *,\n    '..table.concat(signature,',\n    ')..',\n' end
+    lines[3]='def run('..args..'):'
+  end
   if clean and deployment then lines[3]='# %% SAS job\n'..lines[3] end
   if macros and macros.fixed_text then
     table.insert(lines,3,[=[def fit_sas_text(text: str, width: int) -> str:
@@ -265,6 +342,7 @@ def create_session() -> SparkSession:
     for _,name in ipairs(names) do table.insert(lines,3,helpers[name]) end
   end
   if runtime then
+    if lazy then table.insert(lines,1,'from typing import Optional') end
     table.insert(lines,1,'import math')
     if native_columns then lines[#lines+1]='    macro_numbers = {}' end
     lines[#lines+1]='    macro_values = {}'
@@ -296,18 +374,38 @@ def create_session() -> SparkSession:
     lines[#lines+1]=indent(M.call('SAS.register_sql',args),4)
   end
   if temporary_views then table.insert(lines,1,'from uuid import uuid4') end
+  if lazy and #lazy.reads>0 then
+    lines[#lines+1]=''
+    for _,read in ipairs(lazy.reads) do lines[#lines+1]='    '..read end
+    lines[#lines+1]=''
+  end
   for i,step in ipairs(steps) do
     if clean and i>1 then lines[#lines+1]='' end
     for _,line in ipairs(step) do lines[#lines+1]=indent(line,4) end
   end
-  lines[#lines+1]='    return queries'
+  if lazy then
+    local results={}
+    for key,var in pairs(lazy.work) do results[#results+1]=M.literal(key)..': '..var end
+    table.sort(results)
+    if lazy.dynamic then results[#results+1]='**io.work' end
+    local items=table.concat(results,', ')
+    if #items>70 then items='\n        '..table.concat(results,',\n        ')..',\n    ' end
+    lines[#lines+1]='    return {'..items..'}, queries'
+  else
+    lines[#lines+1]='    return queries'
+  end
   if deployment then
     lines[#lines+1]='\n\n'..(clean and '# %% Command-line entry point (skip this cell in notebooks)\n' or '')..
       'if __name__ == "__main__":'
     local arguments='session'
-    if #parameters>0 then
+    if #parameters>0 or lazy then
       table.insert(lines,1,'import argparse')
+      if lazy then table.insert(lines,1,'import json') end
       lines[#lines+1]='    parser = argparse.ArgumentParser(description="Run the generated SAS job")'
+      if lazy then
+        lines[#lines+1]='    parser.add_argument("--inputs", type=json.loads, help="JSON mapping of SAS inputs to Delta tables")'
+        lines[#lines+1]='    parser.add_argument("--outputs", type=json.loads, help="JSON mapping of permanent outputs to Delta tables")'
+      end
       for _,parameter in ipairs(parameters) do
         local name,typ=parameter.name,parameter.type
         local flag='--'..name:gsub('_','-')

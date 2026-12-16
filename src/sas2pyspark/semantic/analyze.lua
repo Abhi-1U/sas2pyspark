@@ -2578,6 +2578,20 @@ local function spark_sql_statement(st,ctx,noprint)
     end
     local sources, qualified, lookup, aliases={}, {}, {}, {}
     local qualify=#q.joins>0
+    -- Resolve SAS references through their original aliases, but let Spark
+    -- qualify joined columns by member name when that name is unambiguous.
+    local use_members=qualify and ctx.options.spark_fidelity=='idiomatic'
+    if use_members then
+      local seen={}
+      local function check(src)
+        local parts=src and src.name and src.name.parts
+        local key=parts and parts[#parts].key
+        if not key or seen[key] then use_members=false; return end
+        seen[key]=true
+      end
+      check(q.from[1])
+      for _,join in ipairs(q.joins) do check(join.table) end
+    end
     local function relation(src)
       if src.kind~='TableReference' or #src.dataset_options>0 then
         reject(src,'SEM-SQL-SOURCE','Expected a named table without dataset options')
@@ -2590,19 +2604,20 @@ local function spark_sql_statement(st,ctx,noprint)
       local alias=src.alias and spelling(src.alias,ctx.options) or spelling(member,ctx.options)
       local key=alias:lower()
       if qualified[key] then reject(src,'SEM-SQL-SOURCE','Duplicate table alias '..alias) end
+      local qualifier=use_members and name:match('[^.]+$') or alias
       local binding={by_name={},columns={}}
       qualified[key]=binding
       for _,col in ipairs(columns_for(name,src,ctx)) do
         local colkey=col.name:lower()
         local entry={kind='identifier',identifier={identifier={name=col.source_name or col.name},
-          qualifier=(src.alias or qualify) and alias or nil},span=src.span,type=col.type,
+          qualifier=(src.alias or qualify) and qualifier or nil},span=src.span,type=col.type,
           column_id=key..'.'..colkey,output_name=col.name,attributes=col.attributes}
         sources[#sources+1]=entry
         binding.by_name[colkey]=entry
         binding.columns[#binding.columns+1]=entry
         lookup[colkey]=lookup[colkey]==nil and entry or false
       end
-      return {name=path(name),alias=src.alias and alias or nil}
+      return {name=path(name),alias=not use_members and src.alias and alias or nil}
     end
     local expr
     local projecting,projection_references=false,{}

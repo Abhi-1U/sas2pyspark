@@ -24,3 +24,7 @@ WORK,ORDERS,discount_amount,numeric,8,22
 WORK,ORDERS,tax_amount,numeric,8,23
 WORK,ORDERS,shipping_fee,numeric,8,24
 WORK,ORDERS,unit_cost,numeric,8,25
+WORK,CUSTOMERS,id,numeric,8,1
+WORK,CUSTOMERS,col,character,32,2
+WORK,STORES,id,numeric,8,1
+WORK,STORES,col,character,32,2

@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 
 from pyspark.sql import SparkSession
 
+import joins
 import macro_types
 import macros
 import native
@@ -14,7 +15,7 @@ import standard
 
 def check(spark):
     with Path(__file__).with_name("inputs.csv").open() as source:
-        fields = list(csv.DictReader(source))
+        fields = [r for r in csv.DictReader(source) if r["memname"] == "ORDERS"]
     types = {"numeric": "double", "character": "string"}
     schema = [(f["name"], types[f["type"]]) for f in fields]
     assert len(schema) == 25
@@ -36,6 +37,27 @@ def check(spark):
     spark.sql("CREATE DATABASE work")
     spark.createDataFrame(rows, ddl).write.saveAsTable("work.orders")
     assert spark.table("work.orders").dtypes == schema
+    lookup = "id double, col string"
+    spark.createDataFrame([(101., "A"), (101., "A"), (201., "B")], lookup).write.saveAsTable("work.customers")
+    spark.createDataFrame([(103., "East"), (303., "West")], lookup).write.saveAsTable("work.stores")
+    joins.run(spark)
+    extra = [("A", "East"), ("B", None), (None, "West"), (None, None)]
+    # The second PROC SQL uses T3 for orders and swaps the lookup aliases.
+    reordered = spark.table("work.reordered")
+    assert reordered.dtypes == schema + [("customer_name", "string"), ("store_name", "string")]
+    joined = [row + fields for row, fields in zip(rows, extra)]
+    assert reordered.orderBy("order_id").collect() == [joined[0], *joined]
+    print("reordered PASS 5 rows 27 columns")
+    for table, last in [("enriched", ("gross", "double")), ("formatted", ("quantity_code", "string"))]:
+        result = spark.table("work." + table)
+        assert result.dtypes == schema + [("customer_name", "string"), ("store_name", "string"), last]
+        gross = [500., 510., 600., None]
+        wanted = [row + extra[i] + (gross[i] if table == "enriched" else "00002",)
+                  for i, row in enumerate(rows)]
+        if table == "formatted":
+            wanted.insert(0, wanted[0])  # Only the first SELECT is DISTINCT.
+        assert result.orderBy("order_id").collect() == wanted
+        print(table, "PASS", len(wanted), "rows", len(result.columns), "columns")
     assert (macros.SAS_NOTE, macros.SAS_NOTE_2) == ("first", "second")
     assert macros.SAS_ENABLED == "1" and macros.SAS_CUTOFF == 500
     assert macros.SAS_FUTURE_RATE == 0.075 and macros.SAS_FUTURE_START == date(2026, 1, 1)

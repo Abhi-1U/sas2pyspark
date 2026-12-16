@@ -110,10 +110,43 @@ local function shared_step(alternative,bundle,profile,write_query)
   return lines
 end
 
+-- Restrict SQL substitutions to the validated sources of this step.
+local function input_relations(graph,dialect)
+  local names,seen={},{}
+  local function add(name)
+    local parts={}
+    for part in name:gmatch('[^.]+') do parts[#parts+1]=dialect.quote_identifier(part) end
+    names[table.concat(parts,'.'):lower()]=name
+  end
+  local function query(plan)
+    if plan.kind=='set_operation' then query(plan.left);query(plan.right);return end
+    local function source(t)
+      if t and t.name then add(table.concat(t.name.parts,'.')) end
+    end
+    source(plan.from)
+    for _,join in ipairs(plan.joins or {}) do source(join.source) end
+  end
+  local function visit(node)
+    if not node or seen[node] then return end
+    seen[node]=true
+    if node.kind=='Scan' then add(node.dataset)
+    elseif node.kind=='RelationalQuery' then query(node.plan)
+    elseif node.kind=='Procedure' and type(node.plan.source)=='string' then add(node.plan.source)
+    else
+      visit(node.input)
+      for _,input in ipairs(node.inputs or {}) do visit(input) end
+    end
+  end
+  for _,root in ipairs(graph.roots) do visit(root) end
+  return names
+end
+
 local function emit_python(steps,bundle,clean,profile)
   local rendered={}
+  local lazy=bundle.macro_parameters and bundle.macro_parameters.lazy_work
+  local bound_reads={}
   local function add_step(lines,step,ordinal)
-    if not clean or profile~='minio-delta' then rendered[#rendered+1]=lines;return end
+    if lazy or not clean or profile~='minio-delta' then rendered[#rendered+1]=lines;return end
     local name='build_'..(step.target or 'step'):lower():gsub('[^%w_]','_')..'_'..ordinal
     local definition={}
     if step.label then definition[#definition+1]=step.label end
@@ -149,6 +182,9 @@ local function emit_python(steps,bundle,clean,profile)
     if bundle.macro_parameters and (dynamic or last>i or not step.native) then
       bundle.macro_parameters.needs_date_components=true
     end
+    -- Keep static joined inputs in run() so Delta build functions can share
+    -- them too. Rebind after non-join steps and any potentially changing write.
+    if dynamic or last>i or not step.reads then bound_reads={} end
     if dynamic then
       rendered[#rendered+1]=dynamic
       i=finish+1
@@ -170,10 +206,15 @@ local function emit_python(steps,bundle,clean,profile)
             assert(target,'Expected generated Parquet table query')
             source=query
           end
+          local bindings={}
+          if lazy then source,bindings=spark_layout.frame_relations(source,step.inputs) end
           local argument=python.sql_string(source,clean,true)
           local args={argument}
           if statement.parameter_sql then
             args[2]='args=sql_parameters'
+          end
+          for _,var in ipairs(bindings) do
+            args[#args+1]=var..'='..var
           end
           local call=python.call('spark.sql',args)
           if not clean and #args==1 then call='spark.sql('..argument..')' end
@@ -181,8 +222,12 @@ local function emit_python(steps,bundle,clean,profile)
           if target then
             local name=target
             local frame='df_'..name:lower():gsub('[^%w_]','_')..'_result'
-            lines[#lines+1]=frame..' = '..call
-            call=python.output_call(profile,frame,name)
+            if lazy then
+              call=python.output_call(profile,call,name,bundle.macro_parameters)
+            else
+              lines[#lines+1]=frame..' = '..call
+              call=python.output_call(profile,frame,name)
+            end
           elseif root and root.macro_capture then
             if clean and (root.macro_capture_name or bundle.native_columns) then
               local macro=root.macro_capture_name or 'value'
@@ -201,6 +246,24 @@ local function emit_python(steps,bundle,clean,profile)
         end
       end
       if clean and step.label then table.insert(lines,1,step.label) end
+      if step.reads then
+        local inputs={}
+        for var,read in pairs(step.reads) do
+          if not bound_reads[var] or bound_reads[var].name~=read.name then
+            inputs[#inputs+1]=var..' = '..read.expr
+            bound_reads[var]=read
+          end
+        end
+        table.sort(inputs)
+        if #inputs>0 then rendered[#rendered+1]=inputs end
+        if step.target then
+          local member=step.target:lower():match('[^.]+$')
+          local dynamic_target=step.names and step.names.tables[step.target:lower()]
+          for var,read in pairs(bound_reads) do
+            if dynamic_target or read.member==member then bound_reads[var]=nil end
+          end
+        end
+      end
       add_step(lines,step,i)
       i=i+1
     end
@@ -237,6 +300,9 @@ function M.emit(ir, ctx)
   if profile=='minio-hive' or profile=='minio-delta' or ctx.options.retain_macros then
     bundle.macro_parameters=macro_parameters.new()
     bundle.macro_parameters.lets=ir.lets
+    if ctx.options.spark_lazy_work then
+      bundle.macro_parameters.lazy_work={used={},inputs={},outputs={},reads={},work={}}
+    end
   end
   local manifest_positions={}
   if ctx.dialect.name=='pyspark' then
@@ -308,7 +374,7 @@ function M.emit(ir, ctx)
       if record then return delta_targets[record.target],record.query end
     end
     local group
-    if clean and python_steps and (profile=='minio-hive' or profile=='minio-delta') and #graph.roots==1 and
+    if clean and python_steps and not ctx.options.spark_lazy_work and (profile=='minio-hive' or profile=='minio-delta') and #graph.roots==1 and
         #result.statements==1 and type(result.statements[1])=='string' then
       local eligible=sql.group_filter(root,emission_context)
       if eligible then
@@ -372,13 +438,15 @@ function M.emit(ir, ctx)
         for _,t in ipairs(tables) do names[#names+1]=table.concat(t.name_parts,'.') end
         label=(label or '# SAS step')..' -> '..table.concat(names,', ')
       end
-      local native,frame,target
-      local delta_builder=clean and profile=='minio-delta'
+      local inputs=ctx.options.spark_lazy_work and input_relations(graph,ctx.dialect)
+      if inputs then python.bind_inputs(bundle.macro_parameters,inputs,tables) end
+      local native,frame,target,reads
+      local delta_builder=clean and profile=='minio-delta' and not ctx.options.spark_lazy_work
       local columns=delta_builder or bundle.native_columns
       if graph.source_kind=='data_step' and tables and (not bound or columns) then
         if ctx.options.spark_fidelity=='idiomatic' and not ctx.options.spark_stage_run_id and
             ctx.options.spark_output_policy~='replace' then
-          native=list_macro.stack(graph,bundle,tables,emission_context)
+          native=(not ctx.options.spark_lazy_work and list_macro.stack(graph,bundle,tables,emission_context))
             or require('sas2pyspark.transpilers.idiomatic').emit(graph,emission_context,tables)
         end
         if not native then
@@ -391,7 +459,7 @@ function M.emit(ir, ctx)
       elseif columns and root and ctx.options.spark_output_policy~='replace' then
         local query=root.kind=='RelationalQuery' and root or root.input
         if query and query.kind=='RelationalQuery' then
-          native,frame=dataframe_query.emit(query.plan,emission_context,tables and tables[1])
+          native,frame,reads=dataframe_query.emit(query.plan,emission_context,tables and tables[1])
           if native then
             if root.kind=='Emit' then
               target=table.concat(tables[1].name_parts,'.')
@@ -413,7 +481,7 @@ function M.emit(ir, ctx)
           end
         end
       end
-      if not native and clean and (profile=='minio-hive' or profile=='minio-delta') and graph.source_kind=='data_step' and #graph.roots>1 and
+      if not native and clean and not ctx.options.spark_lazy_work and (profile=='minio-hive' or profile=='minio-delta') and graph.source_kind=='data_step' and #graph.roots>1 and
           bundle.macro_parameters and not ctx.options.spark_stage_run_id then
         local staged={}
         for key,value in pairs(emission_context) do staged[key]=value end
@@ -426,12 +494,12 @@ function M.emit(ir, ctx)
       end
       if is_sort and root.input.plan.dupout then
         if profile=='minio-delta' or profile=='minio-hive' or ctx.options.spark_output_policy~='replace' then
-          native=sort.split_dataframe(root.input.plan,result.ranked,tables,emission_context)
+          native=sort.split_dataframe(root.input.plan,result.ranked,tables,emission_context,inputs)
         end
       elseif (bundle.macro_parameters or bundle.native_columns and ctx.options.spark_output_policy~='replace') and is_sort and (graph.origin.span.macro_call or columns) and tables then
         local helper,name
         native,helper,name=sort.macro_dataframe(root.input.plan,
-          graph.origin.span.macro_call or 'sort_'..index,tables[1],ctx)
+          graph.origin.span.macro_call or 'sort_'..index,tables[1],ctx.options.spark_lazy_work and emission_context or ctx)
         if helper then
           bundle.macro_helpers=bundle.macro_helpers or {}
           bundle.macro_helpers[name]=helper
@@ -451,7 +519,7 @@ function M.emit(ir, ctx)
         end
       end
       python_steps[index]={first=first,last=#bundle.statements,root=root,label=label,names=names,
-        native=native,group=group,frame=frame,target=target}
+        native=native,group=group,frame=frame,target=target,reads=reads,inputs=inputs}
     end
   end
   local used={}

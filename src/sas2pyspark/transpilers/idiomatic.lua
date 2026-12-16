@@ -59,7 +59,7 @@ local function merge(node,ctx,lines,refs,live)
       projection[#projection+1]=column(name)
       fields[c.version_id]=side..'['..lit(name)..']'
     end
-    lines[#lines+1]=side..' = '..py.call('spark.table('..lit(table_name(ctx,scan.dataset))..').select',projection)
+    lines[#lines+1]=side..' = '..py.call(py.input(ctx,scan.dataset,table_name(ctx,scan.dataset))..'.select',projection)
   end
   local tests={}
   for i,key in ipairs(plan.keys) do
@@ -125,6 +125,7 @@ function M.emit(graph,context,tables)
   local ctx=setmetatable({nonnull={},predicates={}},{__index=context})
   local lines,refs,seen,names={},{},{},{}
   local source=plan.source
+  local rows='rows'
   if source.kind=='Scan' then
     local metadata=ctx.options.observation_order
     local facts=type(metadata)=='table' and (metadata[symbols.dataset_key(source.dataset)]
@@ -136,7 +137,8 @@ function M.emit(graph,context,tables)
     if facts.key and facts.stable and facts.unique and facts.source=='metadata' then
       known[facts.key:lower()]=true
     end
-    lines[1]='rows = spark.table('..py.identifier(ctx.macro_parameters,'tables',source.dataset,table_name(ctx,source.dataset))..')'
+    local input=py.input(ctx,source.dataset,table_name(ctx,source.dataset))
+    if ctx.options.spark_lazy_work then rows=input else lines[1]='rows = '..input end
     for _,c in ipairs(source.columns) do
       local name=c.source_name or c.name
       refs[c.version_id]=column(name,ctx.macro_parameters)
@@ -173,7 +175,11 @@ function M.emit(graph,context,tables)
     if step.filter then
       local test=expr.predicate(step.filter,ctx,resolve)
       if not test then return end
-      lines[#lines+1]='rows = '..py.call('rows.filter',{test})
+      if ctx.options.spark_lazy_work then
+        rows=py.call(rows..'.filter',{test})
+      else
+        lines[#lines+1]='rows = '..py.call('rows.filter',{test})
+      end
     elseif step.used and not bind(step) then return end
   end
   local shared=#graph.roots>1
@@ -212,23 +218,27 @@ function M.emit(graph,context,tables)
     projections[i]=fields
   end
   if shared then
-    lines[#lines+1]='shared = '..py.call('rows.select',outputs)..'.persist()'
-    lines[#lines+1]='try:'
+    lines[#lines+1]='shared = '..py.call(rows..'.select',outputs)..(ctx.options.spark_lazy_work and '' or '.persist()')
+    if not ctx.options.spark_lazy_work then lines[#lines+1]='try:' end
   end
   local function add(line)
-    lines[#lines+1]=shared and ('    '..line:gsub('\n','\n    ')) or line
+    lines[#lines+1]=shared and not ctx.options.spark_lazy_work and ('    '..line:gsub('\n','\n    ')) or line
   end
   for i,root in ipairs(graph.roots) do
     local name=root.target.name
-    local frame=shared and 'shared' or 'rows'
+    local frame=shared and 'shared' or rows
     if guards[i] then frame=py.call(frame..'.filter',{guards[i]}) end
     local result='df_'..name:lower():gsub('[^%w_]','_')
     local projection=native and native_projection(frame,source,root.input.columns,tables[i].columns,refs,ctx.macro_parameters)
       or py.call(frame..'.select',projections[i])
-    add(result..' = '..projection)
-    add(py.write(ctx,result,name,table_name(ctx,name)))
+    if ctx.options.spark_lazy_work then
+      add(py.write(ctx,projection,name,table_name(ctx,name)))
+    else
+      add(result..' = '..projection)
+      add(py.write(ctx,result,name,table_name(ctx,name)))
+    end
   end
-  if shared then lines[#lines+1]='finally:\n    shared.unpersist()' end
+  if shared and not ctx.options.spark_lazy_work then lines[#lines+1]='finally:\n    shared.unpersist()' end
   return lines
 end
 return M
