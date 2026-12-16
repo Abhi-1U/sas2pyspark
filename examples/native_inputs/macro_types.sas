@@ -1,0 +1,15 @@
+%let rate=0.0750;
+%let mixed=0.0750;
+%let start_expr=mdy(01,01,2026);
+%let fixed_expr=mdy(01,01,2026);
+%let start_day=%sysfunc(mdy(01,01,2026));
+data work.macro_types;
+  set work.orders;
+  fee = unit_price * &rate;
+  mixed_fee = unit_price * &mixed;
+  rate_label = "rate=&mixed";
+  from_expr = &start_expr;
+  from_day = &start_day;
+  calendar_year = year(&fixed_expr);
+  expr_text = "&start_expr";
+run;

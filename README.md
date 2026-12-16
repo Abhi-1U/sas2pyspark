@@ -4,6 +4,8 @@ A Lua library for translating SAS DATA steps and procedures into SQL or a PySpar
 
 [Step-by-step guide with a runnable local and Docker example](docs/getting-started.md)
 
+For input data, the standalone [sas2parquet CLI and Python library](sas2parquet/README.md) converts SAS7BDAT files, CSVs and pandas DataFrames to chunked Parquet locally or on MinIO.
+
 ## Install and run
 
 The compiler requires only Lua 5.3 or 5.4 and LPeg 1.0 or later. From the unpacked package directory, install with LuaRocks.
@@ -984,8 +986,23 @@ Use idiomatic PySpark for runtime table and column names in eligible DATA
 step and PROC SQL DataFrame plans. Ambiguous references and SQL fallback
 plans can require recompilation. Values controlling macro expansion such as
 `enabled` are checked against their compiled values. Change them in the SAS
-source and recompile to select another branch. Unused values are visible
-for reference only.
+source and recompile to select another branch.
+
+Unused assignments also get keyword arguments and, on Hive and Delta,
+CLI flags. Their overrides have no effect until the job uses them. Numeric
+literals become integers or floats. Zero-padded integer codes, arbitrary
+expressions and other text stay strings. After adding a reference, recompile
+and check the signature because actual usage takes precedence.
+
+With `--retain-macros`, a valid literal `%let start=mdy(01,01,2026);`
+gets a Python `date(2026, 1, 1)` default even if unused. Pass
+`sas_start=date(2026, 1, 2)` to `run` or `--sas-start 2026-01-02` on the
+Hive and Delta command line. Eligible idiomatic expressions call
+`SAS.mdy(sas_start.month, sas_start.day, sas_start.year)` after Spark starts.
+Quoted references use the same date with the original MDY formatting.
+Spark output retains SAS numeric day semantics. The distinct
+`%sysfunc(mdy(1,1,2026))` form evaluates during macro expansion and
+keeps its numeric day argument, with a readable date calculation for the default.
 
 #### Default macro handling
 

@@ -146,6 +146,9 @@ local function emit_python(steps,bundle,clean,profile)
         targets[candidate.target:lower()]=true
       end
     end
+    if bundle.macro_parameters and (dynamic or last>i or not step.native) then
+      bundle.macro_parameters.needs_date_components=true
+    end
     if dynamic then
       rendered[#rendered+1]=dynamic
       i=finish+1
@@ -416,7 +419,10 @@ function M.emit(ir, ctx)
         for key,value in pairs(emission_context) do staged[key]=value end
         staged.python_stage_name='__sas_clean_input_'..index
         local alternative=data.emit(graph,staged)
-        if alternative then native=shared_step(alternative,bundle,profile,write_query) or native end
+        if alternative then
+          native=shared_step(alternative,bundle,profile,write_query)
+          if native then bundle.macro_parameters.needs_date_components=true end
+        end
       end
       if is_sort and root.input.plan.dupout then
         if profile=='minio-delta' or profile=='minio-hive' or ctx.options.spark_output_policy~='replace' then

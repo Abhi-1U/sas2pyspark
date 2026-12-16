@@ -140,13 +140,9 @@ function M.emit(steps,clean,runtime,profile,macros,helpers,functions,patterns,te
         checks[#checks+1]='    if '..name..' != '..active[name].default..':'
         checks[#checks+1]='        raise ValueError("Recompile SAS after changing '..constant..'")'
       elseif not active[name] then
-        local fixed=item.structural or item.referenced
-        local suffix=fixed and '  # Compiled into the plan. Recompile to change.' or '  # Unused'
-        defaults[#defaults+1]=constant..': str = '..value..suffix
-        if fixed then
-          checks[#checks+1]='    if '..constant..' != '..value..':'
-          checks[#checks+1]='        raise ValueError("Recompile SAS after changing '..constant..'")'
-        end
+        defaults[#defaults+1]=constant..': str = '..value..'  # Compiled into the plan. Recompile to change.'
+        checks[#checks+1]='    if '..constant..' != '..value..':'
+        checks[#checks+1]='        raise ValueError("Recompile SAS after changing '..constant..'")'
       end
     end
   end
@@ -225,12 +221,19 @@ def create_session() -> SparkSession:
         '    queries = []'}
     end
   end
+  for _,parameter in ipairs(parameters) do
+    if parameter.needs_date then lines[1]='from datetime import date\n'..lines[1]; break end
+  end
   if macros and macros.identifiers then lines[1]='import re\n'..lines[1] end
   for _,check in ipairs(checks) do lines[#lines+1]=check end
   if #parameters>0 then
     local bindings=macros.parameters
     local names={}
-    for name in pairs(bindings) do names[#names+1]=name end
+    -- Native MDY reads the date argument directly. Only SQL fallback and
+    -- parameterized helper plans need separate component bindings.
+    for name,binding in pairs(bindings) do
+      if not binding.component or macros.needs_date_components then names[#names+1]=name end
+    end
     table.sort(names)
     if #names>0 then lines[#lines+1]='    sql_parameters = {' end
     for _,name in ipairs(names) do
@@ -308,6 +311,7 @@ def create_session() -> SparkSession:
       for _,parameter in ipairs(parameters) do
         local name,typ=parameter.name,parameter.type
         local flag='--'..name:gsub('_','-')
+        if typ=='date' then typ='date.fromisoformat' end
         local spec=parameter.list and 'nargs="+", type=str' or 'type='..typ
         lines[#lines+1]='    parser.add_argument("'..flag..'", '..spec..', default=argparse.SUPPRESS)'
       end

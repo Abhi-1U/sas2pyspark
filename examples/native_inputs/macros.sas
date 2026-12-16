@@ -1,0 +1,15 @@
+%let future_rate=0.0750;
+%let future_start=mdy(01,01,2026);
+%let cutoff=500;
+%let enabled=1;
+%let note=first;
+%let note=second;
+%if 0 %then %let skipped=never;
+%if &enabled %then %do;
+  data work.priced_orders;
+    set work.orders;
+    net_amount = quantity * unit_price - discount_amount;
+    if net_amount >= &cutoff then priority = 'HIGH';
+    else priority = 'BASE';
+  run;
+%end;

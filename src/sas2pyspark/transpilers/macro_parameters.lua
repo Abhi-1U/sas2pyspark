@@ -29,7 +29,7 @@ function M.new()
 end
 
 function M.register(state,expr,dialect)
-  local pieces,base={},nil
+  local pieces,base,component={},nil,nil
   local numeric=expr.type.kind=='numeric'
   for _,part in ipairs(expr.macro_parts) do
     if type(part)=='string' then
@@ -44,7 +44,20 @@ function M.register(state,expr,dialect)
         state.ordered[#state.ordered+1]=field
       end
       if numeric then field.numeric=true else field.as_text=true end
-      pieces[#pieces+1]=(numeric and 'float(' or 'str(')..name..')'
+      if part.component then
+        component=part.component
+        pieces[#pieces+1]=name..'.'..component
+      elseif part.mdy then
+        -- Recreate the SAS text with its original case, spacing and padding.
+        local i=0
+        local template=part.text:gsub('%d+',function(digits)
+          i=i+1
+          return '{0.'..({'month','day','year'})[i]..':0'..#digits..'d}'
+        end)
+        pieces[#pieces+1]=python.literal(template)..'.format('..name..')'
+      else
+        pieces[#pieces+1]=(numeric and 'float(' or 'str(')..name..')'
+      end
     end
   end
   local value=table.concat(pieces,' + ')
@@ -55,11 +68,11 @@ function M.register(state,expr,dialect)
   end
   local key=state.by_expression[value]
   if not key then
-    key=base
+    key=component and base..'_'..component or base
     if #pieces>1 or expr.macro_width then key=key..'_text' end
     local stem,i=key,1
     while state.parameters[key] do i=i+1;key=stem..'_'..i end
-    state.parameters[key]={python=value,sql=dialect.render_literal(expr.value,expr.type)}
+    state.parameters[key]={python=value,component=component,sql=dialect.render_literal(expr.value,expr.type)}
     state.by_expression[value]=key
   end
   return key
@@ -89,6 +102,23 @@ function M.expression(node,ctx)
   return copy or node
 end
 
+-- No expression provides type information yet. Recognize literal values
+-- only, leaving zero-padded codes and arbitrary SAS expressions intact.
+local function unused(item)
+  local text=item.text
+  local typ,default='str',python.literal(text)
+  local number=tonumber(text)
+  if number and math.abs(number)<math.huge and not text:find('[^%d.Ee+%-]') then
+    if text:match('^[+-]?%d+$') then
+      if not text:match('^[+-]?0%d+$') then typ,default='int',text end
+    else
+      -- Decimal and exponent forms are valid Python float literals too.
+      typ,default='float',text
+    end
+  end
+  return {name='sas_'..item.name,type=typ,default=default}
+end
+
 function M.describe(state)
   local args={}
   for _,field in ipairs(state.ordered) do
@@ -107,6 +137,30 @@ function M.describe(state)
       args[#args+1]={name=field.name,type='Sequence[str]',default=field.items,list=true}
     elseif state.fields[field.name] then
       args[#args+1]={name=field.name,type=typ,default=default}
+    end
+  end
+  if state.lets then
+    local active={}
+    for _,arg in ipairs(args) do active[arg.name]=arg end
+    for _,item in ipairs(state.lets.values) do
+      local name='sas_'..item.name
+      local arg=active[name]
+      if not arg and not item.referenced and not item.structural then
+        arg=unused(item)
+        args[#args+1]=arg
+      end
+      local date=item.mdy or item.sys_mdy
+      if arg and date then
+        local value=('date(%d, %d, %d)'):format(date.year,date.month,date.day)
+        if item.sys_mdy then
+          -- %SYSFUNC has already evaluated to a scalar, including in quoted text.
+          arg.default='('..value..' - date(1960, 1, 1)).days'
+          if arg.type=='str' then arg.default='str('..arg.default..')' end
+        else
+          arg.type,arg.default='date',value
+        end
+        arg.needs_date=true
+      end
     end
   end
   return args

@@ -216,6 +216,19 @@ emit=function(node,ctx,resolve)
       if args then return python.call('SAS.'..id:lower():gsub('^sas_',''),args) end
     elseif ctx.options.native_columns and id=='SAS_RUNTIME_NUMBER' and node.args[1].kind=='literal' then
       return 'F.lit(macro_numbers['..node.args[1].value..']).cast("double")'
+    elseif id=='MDY' then
+      local first=node.args[1].macro_parts
+      if first and first[1].component=='month' and not ctx.parameter_names then
+        local name='sas_'..first[1].name
+        macro_parameters.register(ctx.macro_parameters,node.args[1],ctx.dialect)
+        return python.call('SAS.mdy',{name..'.month',name..'.day',name..'.year'})
+      end
+      local args=args_of(node.args,ctx,resolve)
+      if args and ctx.options.yearcutoff then args[#args+1]='yearcutoff='..ctx.options.yearcutoff end
+      if args then return python.call('SAS.mdy',args) end
+    elseif id=='YEAR' then
+      local args=args_of(node.args,ctx,resolve)
+      if args then return python.call('SAS.year',args) end
     elseif id=='INTNX' then
       local interval,date,step,alignment=table.unpack(node.args)
       if interval.kind~='literal' or interval.macro_parts or interval.value:lower()~='month' or

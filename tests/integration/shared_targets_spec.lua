@@ -81,7 +81,7 @@ proc sql; select x3 from &destination.; quit;
         schema_provider={orders={{name='amount',type='numeric'}}}})
       assert.is_true(r.ok,r.diagnostics[1] and r.diagnostics[1].message)
       local job=r.sql.python
-      for _,text in ipairs{'SAS_UNUSED: str = "archive"  # Unused','SAS_SRC: str = "orders"',
+      for _,text in ipairs{'SAS_UNUSED: str = "archive"','sas_unused: str = SAS_UNUSED','SAS_SRC: str = "orders"',
           'sas_measure: str = SAS_MEASURE','sas_rate: int = SAS_RATE','"work." + sas_dest',
           'spark.table(sas_src)','F.col(sas_measure)', '.alias(sas_new)',
           'Recompile SAS after changing SAS_ENABLED','Invalid SAS identifier for sas_dest',
@@ -90,6 +90,49 @@ proc sql; select x3 from &destination.; quit;
       end
     end)
   end
+
+  for _,profile in ipairs{'generic','minio-hive','minio-delta'} do
+    it('exposes typed unused LET defaults in '..profile,function()
+      local result=compile([[
+        %let rate=0.0750;
+        %let count=12;
+        %let offset=-5;
+        %let start=MDY(01, 01, 2026);
+        %let day=%sysfunc(mdy(01,01,2026));
+        %let code=00123;
+        %let invalid=mdy(2,29,2025);
+        %let blank=;
+        %let formula=1+2;
+        data x; a=1; run;
+      ]],{spark_profile=profile,retain_macros=true})
+      assert.is_true(result.ok,result.diagnostics[1] and result.diagnostics[1].message)
+      local job=result.sql.python
+      for _,expected in ipairs{'SAS_RATE: float = 0.0750','SAS_COUNT: int = 12','SAS_OFFSET: int = -5',
+          'SAS_START: date = date(2026, 1, 1)','SAS_DAY: int = (date(2026, 1, 1) - date(1960, 1, 1)).days','SAS_CODE: str = "00123"',
+          'SAS_INVALID: str = "mdy(2,29,2025)"','SAS_BLANK: str = ""','SAS_FORMULA: str = "1+2"',
+          'sas_rate: float = SAS_RATE','sas_start: date = SAS_START','sas_code: str = SAS_CODE'} do
+        assert.matches(expected,job,1,true)
+      end
+      if profile~='generic' then
+        assert.matches('--sas-rate", type=float',job,1,true)
+        assert.matches('--sas-start", type=date.fromisoformat',job,1,true)
+      end
+    end)
+  end
+
+  it('shares one retained MDY date across Spark expressions and quoted text',function()
+    local r=compile([[
+      %let start=mdy(01,01,2026);
+      data work.out; set orders; dt=&start; yr=year(&start); msg="&start"; run;
+    ]],{spark_profile='generic',spark_fidelity='idiomatic',retain_macros=true,
+      schema_provider={orders={{name='amount',type='numeric'}}}})
+    assert.is_true(r.ok,r.diagnostics[1] and r.diagnostics[1].message)
+    for _,expected in ipairs{'from datetime import date','SAS_START: date = date(2026, 1, 1)',
+        'SAS.mdy(sas_start.month, sas_start.day, sas_start.year)','SAS.year(',
+        'mdy({0.month:02d},{0.day:02d},{0.year:04d})'} do
+      assert.matches(expected,r.sql.python,1,true)
+    end
+  end)
 
   it('retains executed assignments in scope without changing normal output',function()
     local source=[[

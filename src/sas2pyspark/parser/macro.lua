@@ -35,6 +35,13 @@ local scan_delimiters = ' !$%&()*+,-./;<^|'
 local months={'JAN','FEB','MAR','APR','MAY','JUN','JUL','AUG','SEP','OCT','NOV','DEC'}
 
 local function trim(s) return (s:gsub('^%s+',''):gsub('%s+$','')) end
+-- Keep the original spelling for quoted references and the component offsets
+-- for numeric references. Only literal, valid four-digit dates are typed.
+local function literal_mdy(text)
+  local a,m,b,d,c,y=text:lower():match('^mdy%s*%(%s*()(%d%d?)%s*,%s*()(%d%d?)%s*,%s*()(%d%d%d%d)%s*%)$')
+  if not y or tonumber(y)<1000 or not literals.sas_date_to_days(tonumber(y),tonumber(m),tonumber(d)) then return end
+  return {month=tonumber(m),day=tonumber(d),year=tonumber(y),offsets={a,b,c}}
+end
 local function space(s,p) return s:match('^%s*()',p) end
 local function command(s,p) return s:match('^%%('..identifier..')()',p) end
 local function integer(s)
@@ -489,6 +496,9 @@ function M.expand(source,preserve_values,preserve_lists,retain)
           retained_size=retained_size+#item.text
           if retained_size>math.max(8*1024*1024,n) then fail(p,'Retained macro values exceed the output size limit') end
           item.declared=true
+          item.mdy=literal_mdy(item.text)
+          local inner=value:lower():match('^%%sysfunc%s*%(%s*(mdy%s*%b())%s*%)$')
+          if inner then item.sys_mdy=literal_mdy(inner) end
           map.lets[#map.lets+1]=item
         end
         if preserve_lists and active_loop and active_call then
@@ -664,10 +674,19 @@ function M.bind_values(ast,map,expanded)
     local calls=complete_calls[at.start_offset]
     if calls then at.macro_call=calls[at.end_offset] end
   end
-  local refs,scans={},{}
+  local refs,scans,components={},{},{}
   for _,part in ipairs(map) do
     if part.scan then scans[part.expanded_end]=part end
-    if part.macro_value then refs[#refs+1]=part end
+    local item=part.macro_value
+    if item then
+      refs[#refs+1]=part
+      if item.mdy then
+        for i,key in ipairs{'month','day','year'} do
+          components[part.expanded_start+item.mdy.offsets[i]-1]={
+            name=item.name,text=item.text,mdy=item.mdy,component=key}
+        end
+      end
+    end
   end
   if next(scans) then
     for _,step in ipairs(ast.steps or {}) do
@@ -707,6 +726,10 @@ function M.bind_values(ast,map,expanded)
   end
   local function annotate(node)
     local first,last=node.span.start_offset,node.span.end_offset
+    if components[first] and (node.kind=='number' or node.kind=='NumericLiteral') then
+      node.macro_parts={components[first]}
+      return
+    end
     local lo,hi=1,#refs+1
     while lo<hi do
       local mid=(lo+hi)//2
@@ -814,7 +837,7 @@ function M.retained(ast,map,expanded)
     end
   end
   for _,item in ipairs(map.lets) do
-    result.values[#result.values+1]={name=item.name,text=item.text,structural=item.structural,referenced=item.referenced}
+    result.values[#result.values+1]={name=item.name,text=item.text,mdy=item.mdy,sys_mdy=item.sys_mdy,structural=item.structural,referenced=item.referenced}
   end
   return result
 end

@@ -1,0 +1,8 @@
+order_id,customer,region,postal_code,amount
+1,Asha,South,00123,100.25
+2,Jules,West,04400,200.50
+3,Ravi,North,01010,99.25
+4,Mira,East,10001,
+5,Noah,West,90210,50.00
+6,Zoë,North,75001,75.00
+7,Anu,South,60001,125.00
