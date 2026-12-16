@@ -2224,7 +2224,7 @@ function M.dataframe(graph, ctx, tables)
         fields[i]=clean and quote(d,physical) or quote(d,physical)..' AS '..quote(d,alias)
         bindings[c.version_id]=alias
       end
-      select(fields)
+      if not (clean and ctx.options.spark_native_inputs and n.full_width) then select(fields) end
       return {bindings=bindings}
     elseif n.kind=='Values' and ctx.datalines and ctx.datalines[n.id] then
       local artifact=ctx.datalines[n.id]

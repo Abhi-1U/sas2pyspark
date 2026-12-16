@@ -314,7 +314,7 @@ local function scan_inputs(step,ctx)
   end
   local function scan(input,idx)
     local s=node(ctx,'Scan',input,{dataset=assert(input.name),columns=copy(input.columns),
-      order=copy(input.order), sequence_index=idx})
+      full_width=input.full_width,order=copy(input.order), sequence_index=idx})
     if input.where then
       s=node(ctx,'Filter',input.where,{input=s,condition=lower_expr(input.where,ctx),
         phase='input_where'})

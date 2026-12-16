@@ -432,6 +432,18 @@ keys uses a null-safe join and checks undeclared lookup uniqueness. Other
 shapes can use the existing DataFrame and Spark SQL paths. SQL fallbacks
 retain their stricter expression semantics. See the [SHOP examples](examples/shop_idiomatic/README.md).
 
+When an upstream Spark job supplies tables matching the schema CSV exactly,
+use `--spark-fidelity idiomatic --spark-native-inputs` (Lua option
+`spark_native_inputs=true`). The compiler still needs ordered metadata.
+Spark must supply the same column names, order and types, including DOUBLE
+for SAS numeric and STRING for character. This contract is unchecked.
+Unexpected columns can flow through to outputs.
+
+Simple DATA steps reuse the input DataFrame or apply `withColumn` or
+`withColumns` for changed fields. Explicit subsets and renames keep a
+projection. Eligible PROC SQL queries preserve wildcards such as `t1.*`.
+Computed fields and more complex plans can still require casts.
+
 For direct SET inputs the schema CSV can include `nullable=false` on known
 non-null columns. Alternatively supply `--observation-order order.csv` with
 pipe-separated column names. For example, the following declares a unique

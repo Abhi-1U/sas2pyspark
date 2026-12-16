@@ -88,6 +88,37 @@ local function merge(node,ctx,lines,refs,live)
   return true
 end
 
+-- withColumns evaluates all replacements against the same original row.
+-- Retain explicit projections for subsets, reordered fields and renames.
+local function native_projection(frame,source,columns,outputs,refs,macros)
+  local inputs,fields,updates={},{},{}
+  local preserve=source.full_width and #outputs>=#source.columns
+  for i,c in ipairs(source.columns) do
+    local name=c.source_name or c.name
+    inputs[c.version_id]=name
+    if not outputs[i] or outputs[i].name~=name then preserve=false end
+  end
+  for i,c in ipairs(columns) do
+    local output=outputs[i]
+    local name=py.identifier(macros,'columns',output.name)
+    local original=inputs[c.version_id]
+    local value=refs[c.version_id]
+    if original==output.name then
+      fields[i]=value
+    else
+      if not original then value=value..'.cast('..lit(output.spark_type:lower())..')' end
+      fields[i]=value..'.alias('..name..')'
+      updates[#updates+1]={name,value}
+    end
+  end
+  if not preserve then return py.call(frame..'.select',fields) end
+  if #updates==0 then return frame end
+  if #updates==1 then return py.call(frame..'.withColumn',updates[1]) end
+  local entries={}
+  for i,pair in ipairs(updates) do entries[i]=table.concat(pair,': ') end
+  return frame..'.withColumns({\n    '..table.concat(entries,',\n    ')..',\n})'
+end
+
 function M.emit(graph,context,tables)
   local plan=ir.plan(graph,tables)
   if not plan then return end
@@ -146,6 +177,7 @@ function M.emit(graph,context,tables)
     elseif step.used and not bind(step) then return end
   end
   local shared=#graph.roots>1
+  local native=ctx.options.spark_native_inputs and not shared and source.kind=='Scan'
   local projections,guards,outputs,aliases,reserved={},{},{},{},{}
   for i in ipairs(graph.roots) do reserved['emit_'..i]=true end
   for i,root in ipairs(graph.roots) do
@@ -165,7 +197,7 @@ function M.emit(graph,context,tables)
         end
         value=aliases[key]
       end
-      fields[j]=value..'.cast('..lit(output.spark_type:lower())..').alias('..py.identifier(ctx.macro_parameters,'columns',output.name)..')'
+      if not native then fields[j]=value..'.cast('..lit(output.spark_type:lower())..').alias('..py.identifier(ctx.macro_parameters,'columns',output.name)..')' end
     end
     if root.guard then
       local test=expr.predicate(root.guard,ctx,resolve)
@@ -191,7 +223,9 @@ function M.emit(graph,context,tables)
     local frame=shared and 'shared' or 'rows'
     if guards[i] then frame=py.call(frame..'.filter',{guards[i]}) end
     local result='df_'..name:lower():gsub('[^%w_]','_')
-    add(result..' = '..py.call(frame..'.select',projections[i]))
+    local projection=native and native_projection(frame,source,root.input.columns,tables[i].columns,refs,ctx.macro_parameters)
+      or py.call(frame..'.select',projections[i])
+    add(result..' = '..projection)
     add(py.write(ctx,result,name,table_name(ctx,name)))
   end
   if shared then lines[#lines+1]='finally:\n    shared.unpersist()' end

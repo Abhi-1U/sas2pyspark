@@ -2089,6 +2089,7 @@ local function spark_data_step(ast,ctx)
           if options.rename then reject(ref,'SEM-WHERE','Combined input WHERE and RENAME is unsupported') end
           input.where=test(options.where,scope)
         end
+        input.full_width=#input.columns==#schema
         step.inputs[#step.inputs+1]=input
       end
     elseif st.kind=='ByStatement' then
@@ -2799,7 +2800,12 @@ local function spark_sql_statement(st,ctx,noprint)
         end
       end
       if wildcard then
+        local first=#plan.columns+1
         for _,value in ipairs(wildcard) do project(value,nil,item) end
+        if ctx.options.spark_native_inputs and #wildcard>0 then
+          plan.columns[first].wildcard_width=#wildcard
+          plan.columns[first].qualified_star=node.kind~='Star'
+        end
       else project(expr(node,true),item.alias,item) end
     end
     projecting=false

@@ -48,6 +48,28 @@ data report;
 run;]]
 
 describe('PySpark fidelity',function()
+  it('preserves native input columns while respecting SET projections',function()
+    local job=generate([[
+      data copied; set orders; run;
+      data changed; set orders; old=amount; amount=amount+1; run;
+      data subset; set orders(keep=id); run;
+    ]],'idiomatic',{spark_native_inputs=true})
+    assert.matches('df_copied = rows\n',job,1,true)
+    assert.matches('df_changed = rows.withColumns({',job,1,true)
+    assert.matches('df_subset = rows.select(F.col("id"))',job,1,true)
+    assert.is_nil(job:find('F.col("id").cast',1,true))
+  end)
+
+  it('keeps qualified SQL stars for trusted Spark tables',function()
+    local job=generate([[
+      proc sql;
+      create table joined as select a.*, b.amount as other
+      from orders a left join orders b on a.id=b.id;
+      quit;
+    ]],'idiomatic',{spark_native_inputs=true})
+    assert.matches('.select("a.*", F.col("b.amount").alias("other"))',job,1,true)
+  end)
+
   it('leaves strict defaults unchanged for every profile',function()
     for _,profile in ipairs({'generic','minio-hive','minio-delta'}) do
       assert.equals(generate(source,nil,{spark_profile=profile}),generate(source,'strict',{spark_profile=profile}))

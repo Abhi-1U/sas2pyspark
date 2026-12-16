@@ -154,9 +154,23 @@ function M.emit(query,ctx,table_schema,options)
       group_names[name:lower()]=true
     end
     if #groups>0 and next(dependencies) then return end
+    local native=ctx.options.spark_native_inputs and q==query and (fuse or not table_schema)
+      and not options.list_filter and #groups==0 and not next(dependencies)
     local fields,stats={},{}
+    local skip_until=0
     for i,field in ipairs(q.columns) do
+      if i<=skip_until then goto continue end
       local node=field.expr
+      if native and field.wildcard_width then
+        local _,alias=identifier(node)
+        local star='*'
+        if field.qualified_star and alias then
+          star=(alias:match('^[%a_][%w_]*$') and alias or quote(alias))..'.*'
+        end
+        fields[#fields+1]=py.literal(star)
+        skip_until=i+field.wildcard_width-1
+        goto continue
+      end
       local key_name=node.kind=='identifier' and group_keys[node.column_id or (identifier(node) or ''):lower()]
       local value=expressions.emit(node,ctx,resolve)
       if not value then return end
@@ -174,7 +188,10 @@ function M.emit(query,ctx,table_schema,options)
         if not key_name then stats[#stats+1]='('..value..').alias('..field_name(names[i])..')' end
         value=column(key_name or names[i])
       end
-      if q==query and fuse then
+      if native and node.kind=='identifier' and node.column_id then
+        if identifier(node)~=names[i] then value=value..'.alias('..field_name(names[i])..')' end
+        fields[#fields+1]=value
+      elseif q==query and fuse then
         local output=table_schema.columns[i]
         if not output then return end
         local alias={field_name(output.name)}
@@ -186,18 +203,21 @@ function M.emit(query,ctx,table_schema,options)
             alias[2]='metadata={"sas_format": '..py.literal(output.sas.format)..'}'
           end
         end
-        fields[i]=value..'.cast('..py.literal(output.spark_type:lower())..').alias('..table.concat(alias,', ')..')'
+        fields[#fields+1]=value..'.cast('..py.literal(output.spark_type:lower())..').alias('..table.concat(alias,', ')..')'
       elseif ctx.options.native_columns and node.kind=='identifier' and identifier(node)==names[i] then
-        fields[i]=value
+        fields[#fields+1]=value
       else
-        fields[i]='('..value..').alias('..field_name(names[i])..')'
+        fields[#fields+1]='('..value..').alias('..field_name(names[i])..')'
       end
+      ::continue::
     end
     if #groups>0 then
       if #stats==0 then return end
       current=frame('summary',call(call(current..'.groupBy',groups)..'.agg',stats))
     end
-    current=frame('selected',call(current..'.select',fields))
+    if #fields~=1 or fields[1]~=py.literal('*') then
+      current=frame('selected',call(current..'.select',fields))
+    end
     if q.distinct then current=frame('distinct_rows',current..'.distinct()') end
     local skip_sort=q==query and table_schema and ctx.options.spark_write_order=='skip'
     if not skip_sort and #(q.order_by or {})>0 then
