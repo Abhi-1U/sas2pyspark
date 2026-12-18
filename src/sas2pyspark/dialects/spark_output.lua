@@ -41,7 +41,7 @@ local function format_kind(format)
   return name and format_kinds[name]
 end
 
-local function map_column(column)
+function M.map_column(column)
   local sas={type=column.type,length=column.length,label=column.label,format=column.format,informat=column.informat}
   if column.type=='numeric' then
     local kind=column.semantic_kind or format_kind(column.format) or format_kind(column.informat)
@@ -67,7 +67,7 @@ function M.bind(dialect,outputs,clean)
       parts[#parts+1]=part
     end
     for i,column in ipairs(output.columns) do
-      local mapped=map_column(column)
+      local mapped=M.map_column(column)
       columns[i]=mapped
       fields[i]=M.field(dialect,'`__sas_output`.'..quote(mapped.name),mapped)
     end

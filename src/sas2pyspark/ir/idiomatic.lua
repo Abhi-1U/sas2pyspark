@@ -28,9 +28,52 @@ local function constant(node,value)
   return node.kind=='literal' and not node.macro_parts and node.value==value
 end
 
+-- In a later ELSE IF, earlier writes were skipped. Within a DO arm,
+-- a read of an earlier assignment in that arm sees its selected value.
+-- Substitute only guards proven by the chain, without modifying the SQL IR.
+local function in_branch(node,definitions,taken)
+  if node.kind=='variable' then
+    local current=node
+    while current.kind=='variable' do
+      local assignment=definitions[current.version_id]
+      local expr=assignment and assignment.expression
+      if not expr or expr.kind~='conditional' or expr.test.kind~='variable' then break end
+      local selected=taken[expr.test.version_id]
+      if selected==nil then break end
+      if selected then
+        -- Inline a direct conversion or literal, not an arbitrary expression
+        -- that may be shared or rely on earlier writes within this arm.
+        local value=expr.if_true
+        if value.kind=='literal' or value.kind=='missing' or value.kind=='variable' or
+            (value.function_id=='INPUT' or value.function_id=='PUT') and value.args[1].kind=='variable' then
+          return value
+        end
+        break
+      end
+      current=expr.if_false
+    end
+    return current
+  end
+  local result
+  for key,child in pairs(node) do
+    if type(child)=='table' and key~='origin' and key~='span' and key~='type' and
+        key~='attributes' and key~='resolved_signature' and key~='macro_parts' then
+      local value=in_branch(child,definitions,taken)
+      if child~=value then
+        if not result then
+          result={}
+          for k,v in pairs(node) do result[k]=v end
+        end
+        result[key]=value
+      end
+    end
+  end
+  return result or node
+end
+
 -- ELSE guards contain the ordered negation of all preceding flag versions.
 -- Only fold when both this guard and each flag's own prefix match exactly.
-local function ladder(expr,definitions)
+local function ladder(expr,definitions,open)
   if expr.kind~='conditional' then return end
   local flags,outer={}
   local function unpack_guard(node)
@@ -44,14 +87,25 @@ local function ladder(expr,definitions)
       return true
     end
   end
-  if not unpack_guard(expr.test) or #flags==0 then return end
+  if open then
+    -- Without a final ELSE, the last assignment is itself a guarded arm.
+    local id=expr.test.kind=='variable' and expr.test.version_id
+    local last=definitions[id]
+    if not last or last.name~='IF condition' or last.expression.kind~='conditional' or
+        not unpack_guard(last.expression.test) or #flags==0 then return end
+    flags[#flags+1]=id
+  elseif not unpack_guard(expr.test) or #flags==0 then return end
   local branches,prior={},expr.if_false
   for i=#flags,1,-1 do
-    local assign=prior.kind=='variable' and definitions[prior.version_id]
-    local step=assign and assign.expression
+    local step
+    if open and i==#flags then step=expr
+    elseif prior.kind=='variable' then
+      local assign=definitions[prior.version_id]
+      step=assign and assign.expression
+    end
     local flag=definitions[flags[i]]
     if not step or step.kind~='conditional' or step.test.kind~='variable' or
-        step.test.version_id~=flags[i] or not flag then return end
+        step.test.version_id~=flags[i] or not flag or flag.name~='IF condition' then return end
     local test=flag.expression
     if i>1 or outer then
       if test.kind~='conditional' or not constant(test.if_false,0) then return end
@@ -72,7 +126,15 @@ local function ladder(expr,definitions)
     branches[i]={when=test.test,then_expr=step.if_true}
     prior=step.if_false
   end
-  local result={kind='case',branches=branches,else_expr=expr.if_true,type=expr.type}
+  local taken={}
+  for i,branch in ipairs(branches) do
+    branch.when=in_branch(branch.when,definitions,taken)
+    taken[flags[i]]=true
+    branch.then_expr=in_branch(branch.then_expr,definitions,taken)
+    taken[flags[i]]=false
+  end
+  local other=open and prior or in_branch(expr.if_true,definitions,taken)
+  local result={kind='case',branches=branches,else_expr=other,type=expr.type}
   if outer then
     return {kind='conditional',test=outer,if_true=result,if_false=prior,type=expr.type}
   end
@@ -105,8 +167,9 @@ function M.plan(graph,tables)
       visit(n.input)
       if n.kind=='Filter' then steps[#steps+1]={filter=n.condition} end
       for _,a in ipairs(n.assignments or {}) do
-        definitions[a.version_id]=a
-        steps[#steps+1]={id=a.version_id,name=a.name,expr=ladder(a.expression,definitions) or a.expression}
+        local expr=ladder(a.expression,definitions) or a.expression
+        definitions[a.version_id]={name=a.name,expression=expr}
+        steps[#steps+1]={id=a.version_id,name=a.name,expr=expr}
       end
     else source=n end
   end
@@ -115,6 +178,8 @@ function M.plan(graph,tables)
     local step=steps[i]
     if step.filter or live[step.id] then
       step.used=true
+      -- Only try an open chain for a live result, not every prefix.
+      if step.expr then step.expr=ladder(step.expr,definitions,true) or step.expr end
       need(step.filter or step.expr)
     end
   end

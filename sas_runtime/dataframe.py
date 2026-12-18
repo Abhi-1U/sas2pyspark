@@ -27,7 +27,83 @@ import sys
 from pyspark.sql import Window, functions as F
 from pyspark.sql.types import ArrayType, DoubleType, StructField, StructType
 
-from ._columns import number
+from ._columns import char_pad, number
+
+
+def align_column_schema(frames, *, character=None, numeric=(), dates=(), datetimes=(), resize=None):
+    """Align and stack SET inputs by name, retaining duplicates and first-seen column order.
+
+    Character widths are in bytes. Only inputs listed in resize (by zero-based
+    position) need width conversion. Spark dates and timestamps use SAS units
+    in the resulting DOUBLE columns. Already aligned frames need no projection.
+    """
+    frames = list(frames)
+    if not frames:
+        raise ValueError("SET requires at least one input")
+    character = character or {}
+    resize = resize or {}
+    targets = {}
+    for kind, names in (("string", character), ("double", numeric),
+                        ("date", dates), ("datetime", datetimes)):
+        for name in names:
+            key = name.lower()
+            if key in targets:
+                raise ValueError(f"Duplicate SET column: {name}")
+            targets[key] = (name, kind)
+
+    order = {}
+    schemas = []
+    for frame in frames:
+        fields = {}
+        for field in frame.schema:
+            key = field.name.lower()
+            if key in fields:
+                raise ValueError(f"Ambiguous SET column: {field.name}")
+            fields[key] = field
+            if key in targets:
+                order[key] = targets[key]
+        schemas.append(fields)
+    if not targets or len(order) != len(targets):
+        raise ValueError("SET requires each declared column in at least one input")
+
+    def ref(name):
+        return F.col("`" + name.replace("`", "``") + "`")
+
+    def align(frame, fields, widths):
+        changes = {}
+        for key, (name, kind) in order.items():
+            field = fields.get(key)
+            target = "string" if kind == "string" else "double"
+            if field is None:
+                missing = F.lit(" " * character[name]) if kind == "string" else F.lit(None).cast("double")
+                changes[key] = missing.alias(name)
+                continue
+            actual = field.dataType.typeName()
+            if actual == target and field.name == name and name not in widths:
+                continue
+            value = ref(field.name)
+            if name in widths:
+                value = char_pad(value, character[name])
+            elif kind == "date" and actual == "date":
+                value = F.datediff(value, F.lit("1960-01-01")).cast("double")
+            elif kind == "datetime" and actual in ("timestamp", "timestamp_ntz"):
+                # Use local wall-clock time, as in SAS, including fractional seconds.
+                days = F.datediff(value.cast("date"), F.lit("1960-01-01"))
+                value = (days * 86400.0 + F.hour(value) * 3600 + F.minute(value) * 60
+                         + F.date_part(F.lit("SECOND"), value).cast("double"))
+            elif actual != target:
+                value = value.cast(target)
+            changes[key] = value.alias(name)
+        if not changes and len(fields) == len(order):
+            return frame
+        return frame.select(*(changes[key] if key in changes else ref(name)
+                              for key, (name, _) in order.items()))
+
+    result = None
+    for i, (frame, fields) in enumerate(zip(frames, schemas)):
+        rows = align(frame, fields, set(resize.get(i, ())))
+        result = rows if result is None else result.unionByName(rows)
+    return result
 
 
 def finite(value):

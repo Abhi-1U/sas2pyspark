@@ -1153,7 +1153,7 @@ local function spark_data_step(ast,ctx)
   local step={kind='data_step',span=ast.span,inputs={},statements={},output_targets={},input_schema={}}
   local targets,bindings,keys,positions,declared,initials={}, {}, {}, {}, {}, {}
   local sums,skip,merge_flags,formats,informats,retained={},{},{},{},{},{}
-  local labels={}
+  local labels,format_widths={},{}
   ctx.labels,ctx.step_formats=labels,formats
   local step_arrays,hidden={},{}
   bindings[array_scope]=step_arrays
@@ -1638,12 +1638,18 @@ local function spark_data_step(ast,ctx)
       end
     end
     local typ=old and old.type or expr.type
+    -- A preceding FORMAT $w. establishes the width of a new character
+    -- variable before either IF branch is fitted to its destination.
+    if not old and typ.kind=='character' and format_widths[key] then
+      typ={kind='character',length=format_widths[key]}
+    end
     local attributes=old and old.attributes
-    -- A direct INPUT overwrite in idiomatic PySpark replaces the column's
+    -- A direct INPUT or PUT overwrite in idiomatic PySpark replaces the column's
     -- type. Earlier reads keep the original version and its descriptors.
     if ctx.options.spark_fidelity=='idiomatic' and single_set_schema and old and
-        not (guard or body or carry or declared[key]) and typ.kind=='character' and
-        expr.kind=='call' and expr.function_id=='INPUT' and expr.type.kind=='numeric' and
+        not (guard or body or carry or declared[key]) and expr.kind=='call' and
+        ((expr.function_id=='INPUT' and typ.kind=='character' and expr.type.kind=='numeric') or
+         (expr.function_id=='PUT' and typ.kind=='numeric' and expr.type.kind=='character')) and
         expr.args[1].version_id==old.version_id then
       typ=expr.type
       attributes={label=attributes and attributes.label}
@@ -2313,8 +2319,19 @@ local function spark_data_step(ast,ctx)
       elseif mode=='LENGTH' then
         declare_lengths(st)
       elseif mode=='FORMAT' then
+        local names={}
         for _,entry in ipairs(entries) do
-          if entry.kind=='Identifier' then reserve(entry.value.key) end
+          if entry.kind=='Identifier' then
+            reserve(entry.value.key)
+            names[#names+1]=entry.value.key
+          else
+            local width=tonumber(entry.value:match('^%$(%d+)%.$'))
+            if width and ctx.options.spark_fidelity=='idiomatic' then
+              if width<1 or width>32767 then reject(st,'SEM-FORMAT','Invalid character format width') end
+              for _,key in ipairs(names) do format_widths[key]=format_widths[key] or width end
+            end
+            names={}
+          end
         end
       elseif mode=='INFORMAT' then
         local attributes=informats

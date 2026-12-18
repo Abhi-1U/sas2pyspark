@@ -489,6 +489,22 @@ keys uses a null-safe join and checks undeclared lookup uniqueness. Other
 shapes can use the existing DataFrame and Spark SQL paths. SQL fallbacks
 retain their stricter expression semantics. See the [SHOP examples](examples/shop_idiomatic/README.md).
 
+In idiomatic DATA steps, conditions such as
+`UPCASE(status) NOT IN ("CANCELLED","FAILED")` use `SAS.upcase`,
+`SAS.trimn` and PySpark `.isin()` with negation. Character comparisons
+ignore trailing blanks and treat null as blank. A preceding
+`FORMAT checkout_flag $100.;` gives a new character flag room for both
+IF/ELSE results. The generated code pads the selected value once.
+If a later IF/ELSE replaces the flag on every row before anything reads
+it, the compiler can omit the earlier assignment.
+
+Idiomatic DATA steps and PROC SQL can combine `INPUT` and `PUT` in
+`F.when(...).when(...).otherwise(...)` chains. The first matching condition
+wins. A DATA step without a final ELSE keeps the column's previous value
+on unmatched rows. A SQL CASE inside ELSE continues the chain, while a
+CASE inside THEN remains nested. The compiler keeps separate expressions
+when other statements need intermediate results.
+
 #### Use one schema for permanent tables
 
 Pass `--spark-schema analytics` (Lua option `spark_schema='analytics'`) to
@@ -590,13 +606,36 @@ See the [generated job](examples/native_inputs/lazy.py) and
 schema CSV. Use `--no-spark-native-inputs` (Lua option `spark_native_inputs=false`)
 to restore explicit projections and casts. The compiler still needs ordered metadata.
 Spark must supply the same column names, order and types, including DOUBLE
-for SAS numeric and STRING for character. This contract is unchecked.
+for SAS numeric and STRING for character. Single-input steps trust this contract without checking it.
 Unexpected columns can flow through to outputs.
 
 Simple DATA steps reuse the input DataFrame or apply `withColumn` or
 `withColumns` for changed fields. Explicit subsets and renames keep a
 projection. Eligible PROC SQL queries preserve wildcards such as `t1.*`.
 Computed fields and more complex plans can still require casts.
+
+For a multi-input SET, idiomatic native mode emits one schema alignment
+call. For example, with lazy WORK and three columns, the generated code for
+`SET ORDER.NORTH ORDER.SOUTH ORDER.EAST ORDER.WEST;` looks like this.
+
+```python
+df_append = SAS.align_column_schema(
+    [df_order_north, df_order_south, df_order_east, df_order_west],
+    character={"NAME": 12},
+    numeric=["ID"],
+    dates=["START"],
+)
+```
+
+Deploy the matching `sas_runtime` with generated jobs. The helper inspects
+Spark schemas, reuses matching DataFrames, and casts only fields that need
+conversion. It fills absent fields with blanks or numeric NULLs, adjusts
+declared character width differences, and calls `unionByName` while keeping
+duplicates. Output columns follow first appearance across the inputs.
+Spark DATE and TIMESTAMP fields in the `dates` and `datetimes` groups are
+converted to SAS days and seconds using the Spark session time zone.
+Input options such as WHERE run before alignment. Use SAS numeric time units
+when a filter depends on those units.
 
 For a single SET input, idiomatic mode treats an unconditional
 `ID = INPUT(ID,8.);` as a replacement of the character column with a
@@ -609,7 +648,14 @@ df_order = df_data_order.withColumn("ID", SAS.input(F.col("ID"), "8."))
 
 The informat reads the first eight characters. Invalid numbers become
 null, and subsequent steps see a DOUBLE. Use a wider informat for longer
-IDs. Strict mode keeps the SAS variable type fixed. Explicit KEEP, DROP
+IDs. The reverse assignment `ID = PUT(ID,8.);` changes a numeric ID to an
+eight-character string, including leading spaces for shorter values.
+
+```python
+df_order = df_data_order.withColumn("ID", SAS.put(F.col("ID"), "8."))
+```
+
+Strict mode keeps the SAS variable type fixed. Explicit KEEP, DROP
 and RENAME options can still require a projection.
 
 In idiomatic mode, unknown names in DROP lists produce a `SEM-PROJECTION`
@@ -1731,7 +1777,8 @@ NMISS, SUM, AVG, MEAN, MIN, MAX and RANGE.
 | Time | Numeric seconds since midnight, including fractional seconds |
 | Ordinary missing | SQL NULL |
 
-Load external temporal columns in these numeric SAS units. Temporal arithmetic
+Outside the multi-input SET conversion described above, load external
+temporal columns in these numeric SAS units. Temporal arithmetic
 uses the SAS units, so adding one to a date adds a day and adding one to a
 datetime adds a second. Simple DATA-step FORMAT statements are accepted as SAS
 display declarations. To display a stored SAS date with a Spark DATE type, use

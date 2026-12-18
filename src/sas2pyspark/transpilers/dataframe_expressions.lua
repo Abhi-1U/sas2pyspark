@@ -99,6 +99,41 @@ local function parameter_value(ctx,node)
   return 'sql_parameters['..literal(key)..']'
 end
 
+local function text_literal(node)
+  if node.kind=='literal' and not node.macro_parts and type(node.value)=='string' then
+    return literal(node.value:gsub(' +$',''),true)
+  end
+end
+
+-- SAS character missing equals blank, and trailing blanks do not affect IN.
+-- Keep these rules on both sides of isin, including runtime parameters.
+local function membership(node,ctx,resolve)
+  local value=emit(node.value,ctx,resolve)
+  if not value then return end
+  local character=node.value.type.kind=='character'
+  if character then value='SAS.trimn('..value..')' end
+  local items={}
+  for i,item in ipairs(node.values) do
+    if character then
+      items[i]=text_literal(item)
+      if not items[i] then
+        local other=emit(item,ctx,resolve)
+        if not other then return end
+        items[i]='SAS.trimn('..other..')'
+      end
+    elseif item.kind=='literal' and not item.macro_parts and type(item.value)=='number' then
+      items[i]=numeric_literal(item.value)
+    else
+      -- A missing numeric list member needs null-safe equality.
+      return
+    end
+  end
+  local receiver=character and value or '('..value..')'
+  local test=python.call(receiver..'.isin',items)
+  if not character then test='F.coalesce('..test..', F.lit(False))' end
+  return node.negated and '(~'..test..')' or test
+end
+
 emit=function(node,ctx,resolve)
   if not node then return end
   local kind=node.kind
@@ -120,29 +155,66 @@ emit=function(node,ctx,resolve)
     if value then return '('..value..').cast("double")' end
   elseif kind=='case' then
     local lines={}
-    for i,branch in ipairs(node.branches) do
-      local test=predicate(branch.when,ctx,resolve)
-      local value=emit(branch.then_expr,ctx,resolve)
-      if not test or not value then return end
-      lines[i]=python.call(i==1 and 'F.when' or '.when',{test,value})
+    local function branch_value(value)
+      -- PySpark when/otherwise accept scalar literals. Keep SAS padding
+      -- visible as a width instead of embedding long runs of blanks.
+      if ctx.options.spark_fidelity=='idiomatic' and value.kind=='literal' and not value.macro_parts then
+        if type(value.value)=='number' then return numeric_literal(value.value) end
+        if type(value.value)=='string' then
+          if value.value:match('  +$') and not value.value:find('[\128-\255]') then
+            return text_literal(value)..'.ljust('..#value.value..')'
+          end
+          return literal(value.value,true)
+        end
+      end
+      return emit(value,ctx,resolve)
     end
-    if node.else_expr then
-      local other=emit(node.else_expr,ctx,resolve)
+    -- A CASE in the ELSE position continues the same first-match chain.
+    -- CASE inside a THEN value remains scoped to that arm.
+    local current=node
+    while current and current.kind=='case' do
+      for _,branch in ipairs(current.branches) do
+        local test=predicate(branch.when,ctx,resolve)
+        local value=branch_value(branch.then_expr)
+        if not test or not value then return end
+        lines[#lines+1]=python.call(#lines==0 and 'F.when' or '.when',{test,value})
+      end
+      current=current.else_expr
+    end
+    if current then
+      local other=branch_value(current)
       if not other then return end
-      lines[#lines+1]='.otherwise('..other..')'
+      lines[#lines+1]=python.call('.otherwise',{other})
     end
     if #lines>0 then
       return '(\n    '..table.concat(lines,'\n'):gsub('\n','\n    ')..'\n)'
     end
+  elseif kind=='in_list' and ctx.options.spark_fidelity=='idiomatic' then
+    return membership(node,ctx,resolve)
   elseif kind=='conditional' then
     local test=predicate(node.test,ctx,resolve)
+    if test and ctx.data_step and node.type.kind=='character' then
+      local yes,no=text_literal(node.if_true),text_literal(node.if_false)
+      if yes and no and not (node.if_true.value..node.if_false.value):find('[\128-\255]') then
+        -- Fit the chosen value once instead of emitting two padded literals.
+        local choice=python.call('F.when',{test,yes},72)..'.otherwise('..no..')'
+        if not node.if_true.value:match(' $') and not node.if_false.value:match(' $') then return choice end
+        return python.call('SAS.char_pad',{choice,tostring(node.type.length)})
+      end
+    end
     local yes,no=emit(node.if_true,ctx,resolve),emit(node.if_false,ctx,resolve)
     if test and yes and no then return python.call('F.when',{test,yes})..'.otherwise('..no..')' end
   elseif kind=='binary' then
     local op=node.operator:lower()
     if op=='and' or op=='or' then
       local left,right=predicate(node.left,ctx,resolve),predicate(node.right,ctx,resolve)
-      if left and right then return '('..left..(op=='and' and ' & ' or ' | ')..right..')' end
+      if left and right then
+        local join=op=='and' and '&' or '|'
+        if ctx.data_step and #left+#right>80 then
+          return '(\n    '..left..'\n    '..join..' '..right..'\n)'
+        end
+        return '('..left..' '..join..' '..right..')'
+      end
       return
     end
     local left,right=emit(node.left,ctx,resolve),emit(node.right,ctx,resolve)
@@ -151,8 +223,13 @@ emit=function(node,ctx,resolve)
       local lhs=node.left.type and node.left.type.kind
       local rhs=node.right.type and node.right.type.kind
       if lhs~=rhs or lhs~='numeric' and lhs~='character' then return end
-      if ctx.options.native_columns and lhs=='character' and op=='=' then
-        return python.call('SAS.text_eq',{left,right})
+      if ctx.options.native_columns and lhs=='character' then
+        local ne=op=='<>' or op=='^=' or op=='~=' or op=='!='
+        if ctx.options.spark_fidelity=='idiomatic' and (op=='=' or ne) then
+          local equal=python.call('SAS.text_eq',{text_literal(node.left) or left,text_literal(node.right) or right})
+          return ne and '(~'..equal..')' or equal
+        end
+        if op=='=' then return python.call('SAS.text_eq',{left,right}) end
       end
       if ctx.options.native_columns and lhs=='numeric' then
         if op=='=' and node.left.kind=='identifier' and node.right.kind=='identifier' then
@@ -194,14 +271,16 @@ emit=function(node,ctx,resolve)
   elseif kind=='call' then
     local id=node.function_id
     local spec=node.resolved_signature
-    if id=='INPUT' and ctx.options.spark_fidelity=='idiomatic' and spec and spec.family then
+    if ctx.options.spark_fidelity=='idiomatic' and spec and spec.family and
+        (id=='INPUT' or id=='PUT' and spec.family~='HEX' and spec.family~='$HEX') then
       local value=emit(node.args[1],ctx,resolve)
       if not value then return end
       local fmt=spec.family..spec.width..'.'..(spec.decimals>0 and spec.decimals or '')
       local args={value,literal(fmt)}
       if spec.datestyle and spec.datestyle~='MDY' then args[#args+1]='datestyle='..literal(spec.datestyle) end
       if spec.yearcutoff and spec.yearcutoff~=1926 then args[#args+1]='yearcutoff='..spec.yearcutoff end
-      return python.call('SAS.input',args)
+      if spec.locale and spec.locale~='en_US' then args[#args+1]='locale='..literal(spec.locale) end
+      return python.call('SAS.'..id:lower(),args)
     elseif id=='SAS_RESIZE' and spec and spec.binary then
       local value=emit(node.args[1],ctx,resolve)
       if value then return python.call('SAS.fixed_bytes',{value,tostring(spec.length)}) end
@@ -217,6 +296,17 @@ emit=function(node,ctx,resolve)
     elseif ctx.options.native_columns and (id=='CATX' or id=='CATS' or id=='CATT' or id=='CAT'
         or id=='SAS_CHAR_FIT' or id=='SAS_CHAR_PAD') then
       local args=args_of(node.args,ctx,resolve)
+      if args and id=='SAS_CHAR_PAD' and ctx.data_step then
+        -- Numeric formats below produce non-null ASCII text. RPAD fits
+        -- their width without repeating the conversion in UTF-8 checks.
+        local input,width=node.args[1],node.args[2]
+        local family=input.resolved_signature and input.resolved_signature.family
+        if input.function_id=='PUT' and family and width.kind=='literal' and
+            (family=='' or family=='Z' or family=='COMMA' or family=='COMMAX' or
+             family=='DOLLAR' or family=='PERCENT') then
+          return python.call('F.rpad',{args[1],tostring(width.value),literal(' ')})
+        end
+      end
       if args and id:match('^CAT') then
         local character_only=true
         for _,arg in ipairs(node.args) do

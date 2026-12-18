@@ -156,26 +156,29 @@ function M.stack(graph,bundle,tables,ctx)
   end
   if bundle.macro_parameters.fields['sas_'..info.scan.list] then return end
   local list=M.parameter(bundle,info.scan,info.items)
-  local fields={}
-  for i,c in ipairs(tables[1].columns) do
-    local ref=py.literal(ctx.dialect.quote_identifier(c.name))
-    fields[i]='F.col('..ref..').cast('..py.literal(c.spark_type:lower())..').alias('..py.literal(c.name)..')'
+  local aligned=ctx.options.spark_native_inputs and
+    require('sas2pyspark.transpilers.idiomatic').align_columns(
+      '[spark.table(source) for source in sources]',tables[1].columns)
+  local body
+  if aligned then
+    body='return '..aligned
+  else
+    local fields={}
+    for i,c in ipairs(tables[1].columns) do
+      local ref=py.literal(ctx.dialect.quote_identifier(c.name))
+      fields[i]='F.col('..ref..').cast('..py.literal(c.spark_type:lower())..').alias('..py.literal(c.name)..')'
+    end
+    local select=py.call('spark.table(source).select',fields)
+    body='result = None\nfor source in sources:\n    rows = '..select:gsub('\n','\n    ')..
+      '\n    result = rows if result is None else result.unionByName(rows)\nreturn result'
   end
-  local select=py.call('spark.table(source).select',fields)
   local definition=[=[(spark, items, *, target):
     """Stack matching input tables in SAS list order."""
     items = SAS.macro_items(items)
     if not items:
         raise ValueError("SET requires at least one source table")
     sources = SAS.macro_tables(items, ]=]..py.literal(info.prefix)..[=[, "", exclude=target)
-    result = None
-    for source in sources:
-        rows = ]=]..select:gsub('\n','\n        ')..'\n'..[=[
-        result = rows if result is None else result.unionByName(rows)
-    return result
-
-
-]=]
+    ]=]..body:gsub('\n','\n    ')..'\n\n\n'
   local name=M.helper(bundle,info.scan.macro,definition)
   local lines={'stacked = '..py.call(name,{'spark',list,'target='..py.literal(root.target.name)})}
   lines[2]=py.output_call(ctx.options.spark_profile,'stacked',root.target.name)

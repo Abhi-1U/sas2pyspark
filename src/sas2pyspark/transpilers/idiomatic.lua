@@ -26,6 +26,7 @@ local ir=require('sas2pyspark.ir.idiomatic')
 local py=require('sas2pyspark.transpilers.python')
 local expr=require('sas2pyspark.transpilers.dataframe_expressions')
 local symbols=require('sas2pyspark.semantic.symbols')
+local spark_output=require('sas2pyspark.dialects.spark_output')
 local M={}
 local lit=py.literal
 
@@ -41,6 +42,89 @@ local function table_name(ctx,name)
   local parts={}
   for part in name:gmatch('[^.]+') do parts[#parts+1]=ctx.dialect.quote_identifier(part) end
   return table.concat(parts,'.')
+end
+
+local function collection(items,dict)
+  local left,right=dict and '{' or '[',dict and '}' or ']'
+  local text=table.concat(items,', ')
+  if #text<=80 and not text:find('\n',1,true) then return left..text..right end
+  local lines,line={},''
+  for _,item in ipairs(items) do
+    if line~='' and #line+#item>76 then lines[#lines+1]=line;line='' end
+    line=line..(line=='' and '' or ' ')..item..','
+  end
+  lines[#lines+1]=line
+  return left..'\n    '..table.concat(lines,'\n'):gsub('\n','\n    ')..'\n'..right
+end
+
+-- Emit each column once, independent of the number of input tables.
+function M.align_columns(frames,columns,resize)
+  local groups={character={},numeric={},dates={},datetimes={}}
+  for _,field in ipairs(columns) do
+    if field.spark_type=='BINARY' then return end
+    local sas=field.sas
+    local temporal=sas.temporal and sas.temporal.kind
+    local value=lit(field.name)
+    local group=groups.numeric
+    if sas.type=='character' then
+      group=groups.character
+      value=value..': '..sas.length
+    elseif temporal=='date' then group=groups.dates
+    elseif temporal=='datetime' then group=groups.datetimes end
+    group[#group+1]=value
+  end
+  local args={frames}
+  for _,key in ipairs{'character','numeric','dates','datetimes'} do
+    if #groups[key]>0 then args[#args+1]=key..'='..collection(groups[key],key=='character') end
+  end
+  if resize and #resize>0 then args[#args+1]='resize='..collection(resize,true) end
+  return py.call('SAS.align_column_schema',args)
+end
+
+local function stack(node,ctx,refs)
+  if node.alignment or #node.inputs<2 then return end
+  local frames,fields,resize={},{},{}
+  for j,c in ipairs(node.schema) do
+    local attr=c.attributes or {}
+    fields[j]=spark_output.map_column({name=c.name,type=c.type.kind,length=c.type.length,
+      semantic_kind=c.type.semantic_kind,format=attr.format,informat=attr.informat})
+    refs[c.version_id]=column(c.name,ctx.macro_parameters)
+  end
+  for i,project in ipairs(node.inputs) do
+    if project.kind~='Project' or project.phase~='set_alignment' or #project.columns~=#fields then return end
+    local scan=project.input
+    local filter=scan.kind=='Filter' and scan.condition
+    if filter then scan=scan.input end
+    if scan.kind~='Scan' then return end
+    local frame=py.input(ctx,scan.dataset,table_name(ctx,scan.dataset))
+    local input,selected,widths={},{},{}
+    local project_input=not scan.full_width
+    for j,c in ipairs(scan.columns) do
+      local name=c.source_name or c.name
+      local value=column(name,ctx.macro_parameters)
+      input[c.version_id]=value
+      if name~=c.name then
+        project_input=true
+        value=value..'.alias('..lit(c.name)..')'
+      end
+      selected[j]=value
+    end
+    if filter then
+      local test=expr.predicate(filter,ctx,function(c) return input[c.version_id] end)
+      if not test then return end
+      frame=py.call(frame..'.filter',{test})
+    end
+    if project_input then frame=py.call(frame..'.select',selected) end
+    for j,c in ipairs(project.columns) do
+      local e=c.expression
+      if e.kind=='call' and e.function_id=='SAS_CHAR_PAD' and e.args[1].kind=='variable' then
+        widths[#widths+1]=lit(fields[j].name)
+      elseif e.kind~='variable' and e.kind~='missing' then return end
+    end
+    if #widths>0 then resize[#resize+1]=(i-1)..': '..collection(widths) end
+    frames[i]=frame
+  end
+  return M.align_columns(collection(frames),fields,resize)
 end
 
 -- Only a proven left match on numeric keys can use the direct join template.
@@ -124,11 +208,13 @@ end
 function M.emit(graph,context,tables)
   local plan=ir.plan(graph,tables)
   if not plan then return end
-  local ctx=setmetatable({nonnull={},predicates={}},{__index=context})
+  local ctx=setmetatable({data_step=true,nonnull={},predicates={}},{__index=context})
   local lines,refs,seen,names,typed={},{},{},{},{}
   local source=plan.source
+  local native_source
   local rows='rows'
   if source.kind=='Scan' then
+    native_source=source
     local metadata=ctx.options.observation_order
     local facts=type(metadata)=='table' and (metadata[symbols.dataset_key(source.dataset)]
       or metadata[source.dataset:lower()] or metadata) or {}
@@ -146,6 +232,12 @@ function M.emit(graph,context,tables)
       refs[c.version_id]=column(name,ctx.macro_parameters)
       ctx.nonnull[c.version_id]=known[name:lower()] or (c.attributes and c.attributes.nonnull)
     end
+  elseif source.kind=='UnionAll' and ctx.options.spark_native_inputs then
+    local aligned=stack(source,ctx,refs)
+    if not aligned then return end
+    native_source={columns=source.schema,full_width=true}
+    if #graph.roots==1 then rows=aligned
+    else lines[1]='rows = '..aligned end
   elseif source.kind=='OneRow' then
     lines[1]='rows = spark.range(1)'
   elseif source.kind~='MatchMerge' or not merge(source,ctx,lines,refs,plan.live) then return end
@@ -154,9 +246,11 @@ function M.emit(graph,context,tables)
     local flag=step.name=='IF condition' and step.expr.kind=='conditional'
     local value=(flag and expr.predicate or expr.emit)(step.expr,ctx,resolve)
     if not value then return end
-    -- SAS.input builds an already typed Spark Column. Keep a single
+    if (step.expr.kind=='conditional' or step.expr.kind=='case') and step.expr.type.kind=='character' and
+        step.expr.type.semantic_kind~='digest' then typed[step.id]=true end
+    -- SAS.input and SAS.put return typed Spark Columns. Keep a single
     -- conversion inline, and share named expressions in dependent steps.
-    if step.expr.function_id=='INPUT' then
+    if step.expr.function_id=='INPUT' or step.expr.function_id=='PUT' then
       typed[step.id]=true
       if #plan.steps==1 and #graph.roots==1 then refs[step.id]=value;return true end
     end
@@ -191,7 +285,7 @@ function M.emit(graph,context,tables)
     elseif step.used and not bind(step) then return end
   end
   local shared=#graph.roots>1
-  local native=ctx.options.spark_native_inputs and not shared and source.kind=='Scan'
+  local native=ctx.options.spark_native_inputs and not shared and native_source
   local projections,guards,outputs,aliases,reserved={},{},{},{},{}
   for i in ipairs(graph.roots) do reserved['emit_'..i]=true end
   for i,root in ipairs(graph.roots) do
@@ -237,7 +331,7 @@ function M.emit(graph,context,tables)
     local frame=shared and 'shared' or rows
     if guards[i] then frame=py.call(frame..'.filter',{guards[i]}) end
     local result='df_'..name:lower():gsub('[^%w_]','_')
-    local projection=native and native_projection(frame,source,root.input.columns,tables[i].columns,refs,ctx.macro_parameters,typed)
+    local projection=native and native_projection(frame,native_source,root.input.columns,tables[i].columns,refs,ctx.macro_parameters,typed)
       or py.call(frame..'.select',projections[i])
     if ctx.options.spark_lazy_work then
       add(py.write(ctx,projection,name,table_name(ctx,name)))

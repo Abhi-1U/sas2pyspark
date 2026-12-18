@@ -94,7 +94,7 @@ describe('PySpark fidelity',function()
       assert.equals(2,reads)
       assert.matches('df_work_orders.join(df_work_prices',job,1,true)
       assert.matches('"orders.*", F.col("prices.amount").alias("other")',job,1,true)
-      assert.matches('`orders`.*',job,1,true)
+      assert.matches('SAS.put(F.col("prices.amount"), "Z5.")',job,1,true)
       assert.is_nil(job:find('.alias("T',1,true))
       assert.is_nil(job:find('T3.',1,true))
     end
@@ -128,7 +128,7 @@ describe('PySpark fidelity',function()
       ..joins..'; quit;'
     local ordered='proc sql; create table joined as select T1.*, T2.amount as second, T3.amount+1 as third '
       ..joins..' order by second; quit;'
-    local fallback='proc sql; create table joined as select T1.*, T2.amount as second, put(T3.amount,z5.) as third '
+    local fallback='proc sql; create table joined as select T1.*, T2.amount as second, put(intnx("year",T3.amount,1),date9.) as third '
       ..joins..'; quit;'
     for _,profile in ipairs{'generic','minio-hive','minio-delta'} do
       local function trusted(sql)
@@ -157,7 +157,7 @@ describe('PySpark fidelity',function()
       data priced; set work.orders; net=amount*2; run;
       proc sql;
         create table work.formatted as
-        select a.*, put(a.net,z5.) as code from priced a;
+        select a.*, put(intnx("year",a.net,1),date9.) as code from priced a;
         select * from work.formatted;
       quit;
       data reports.sales; set formatted; run;
@@ -592,12 +592,12 @@ describe('Shared PySpark schema',function()
   end)
 end)
 
-describe('Idiomatic INPUT conversions',function()
+describe('Idiomatic INPUT and PUT conversions',function()
   local function convert(body,opts)
     opts=opts or {}
     opts.dialect='pyspark'
     opts.spark_fidelity=opts.spark_fidelity or 'idiomatic'
-    opts.schema_provider={['data.order']={
+    opts.schema_provider=opts.schema_provider or {['data.order']={
       {name='ID',type='character',length=15,format='$15.',informat='$15.',label='Order ID'},
       {name='AMOUNT',type='numeric'},{name='STATE',type='character',length=2}}}
     return compiler.transpile('data work.order; set data.order; '..body..' run;',opts)
@@ -616,6 +616,37 @@ describe('Idiomatic INPUT conversions',function()
     assert.same({name='ID',type='numeric',length=8,varnum=1,label='Order ID'},out[1])
     assert.equals('AMOUNT',out[2].name)
     assert.equals('STATE',out[3].name)
+  end)
+
+  it('replaces a numeric ID with fixed-width text without projecting other columns',function()
+    local r=convert('ID = PUT(ID,8.);',{spark_lazy_work=true,spark_native_inputs=true,
+      schema_provider={['data.order']={
+        {name='ID',type='numeric',length=8,format='BEST12.',label='Order ID'},
+        {name='AMOUNT',type='numeric'},{name='STATE',type='character',length=2}}}})
+    assert.is_true(r.ok,r.diagnostics[1] and r.diagnostics[1].message)
+    local job=r.sql.python
+    assert.matches('df_order = df_data_order.withColumn("ID", SAS.put(F.col("ID"), "8."))',job,1,true)
+    for _,text in ipairs{'.select','AMOUNT','STATE','F.expr','.cast('} do
+      assert.is_nil(job:find(text,1,true),text)
+    end
+    local out=r.semantic.output_schema['work.order']
+    assert.same({name='ID',type='character',length=8,varnum=1,label='Order ID'},out[1])
+    assert.equals('AMOUNT',out[2].name)
+    assert.equals('STATE',out[3].name)
+  end)
+
+  it('uses the PUT width and retains numeric reads before the conversion',function()
+    local r=convert('before=amount; amount=put(amount,comma12.2); after=input(amount,comma12.2);')
+    assert.is_true(r.ok,r.diagnostics[1] and r.diagnostics[1].message)
+    local job=r.sql.python
+    assert.matches('SAS.put(F.col("AMOUNT"), "COMMA12.2")',job,1,true)
+    assert.matches('SAS.input(col_amount, "COMMA12.2")',job,1,true)
+    assert.is_nil(job:find('.select',1,true))
+    local out=r.semantic.output_schema['work.order']
+    assert.equals(12,out[2].length)
+    assert.equals('character',out[2].type)
+    assert.equals('numeric',out[4].type)
+    assert.equals('numeric',out[5].type)
   end)
 
   it('keeps previous reads as text and later expressions numeric',function()
@@ -641,8 +672,192 @@ describe('Idiomatic INPUT conversions',function()
 
   it('keeps strict typing and rejects ambiguous type changes',function()
     assert.is_false(convert('ID=input(ID,8.);',{spark_fidelity='strict'}).ok)
-    for _,body in ipairs{'if amount then ID=input(ID,8.);','ID=42;','ID=input(STATE,8.);','ID=input(ID,99.);'} do
+    assert.is_false(convert('amount=put(amount,8.);',{spark_fidelity='strict'}).ok)
+    for _,body in ipairs{'if amount then amount=put(amount,8.);','amount=put(amount,99.);',
+        'if amount then ID=input(ID,8.);','ID=42;','ID=input(STATE,8.);','ID=input(ID,99.);'} do
       assert.is_false(convert(body).ok,body)
+    end
+  end)
+end)
+
+describe('Idiomatic DATA step conditions',function()
+  local first=[[
+    if upcase(STATUS) not in ("CANCELLED", "FAILED") then CHECKOUT_FLAG="COMPLETE";
+    else CHECKOUT_FLAG="NOT COMPLETE";
+  ]]
+  local second=[[
+    if PAYMENT_STATUS ne "FAILED" or upcase(STATUS) in ("PASS", "COMPLETE") then CHECKOUT_FLAG="COMPLETE";
+    else CHECKOUT_FLAG="NOT COMPLETE";
+  ]]
+  local function compile(body)
+    local result=compiler.transpile('data WORK.ORDERS; set DATA.ORDERS; format CHECKOUT_FLAG $100.; '..body..' run;',{
+      dialect='pyspark',spark_lazy_work=true,spark_fidelity='idiomatic',
+      schema_provider={['data.orders']={
+        {name='STATUS',type='character',length=20},{name='PAYMENT_STATUS',type='character',length=20},
+        {name='ID',type='numeric'}}}})
+    assert.is_true(result.ok,result.diagnostics[1] and result.diagnostics[1].message)
+    local job=result.sql.python
+    for _,fragment in ipairs{'F.expr(', 'CASE WHEN', '.select', 'spark.sql(', 'NOT COMP"', string.rep(' ',80)} do
+      assert.is_nil(job:find(fragment,1,true),fragment)
+    end
+    return job,result.semantic.output_schema['work.orders']
+  end
+
+  it('uses the last unconditional IF/ELSE and preserves the full formatted result',function()
+    local job,out=compile(first..second)
+    assert.is_nil(job:find('CANCELLED',1,true))
+    assert.matches('~SAS.text_eq(F.col("PAYMENT_STATUS"), "FAILED")',job,1,true)
+    assert.matches('| SAS.trimn(SAS.upcase(F.col("STATUS"))).isin("PASS", "COMPLETE")',job,1,true)
+    assert.matches('F.when(',job,1,true)
+    assert.matches('.otherwise("NOT COMPLETE")',job,1,true)
+    assert.matches('SAS.char_pad(',job,1,true)
+    assert.matches('.withColumn("CHECKOUT_FLAG", col_checkout_flag)',job,1,true)
+    assert.equals(100,out[4].length)
+    assert.equals('$100.',out[4].format)
+  end)
+
+  it('emits negated membership when the first assignment is observed',function()
+    local job=compile(first..' original=CHECKOUT_FLAG; '..second)
+    assert.matches('~SAS.trimn(SAS.upcase(F.col("STATUS"))).isin("CANCELLED", "FAILED")',job,1,true)
+    assert.matches('.isin("PASS", "COMPLETE")',job,1,true)
+    assert.matches('.withColumns({',job,1,true)
+  end)
+
+  it('handles trailing blanks, numeric lists, and nested functions',function()
+    local job=compile([[
+      if lowcase(strip(STATUS)) in ("pass  ", "done") and ID not in (1,2)
+        then CHECKOUT_FLAG="OK"; else CHECKOUT_FLAG="REVIEW";
+    ]])
+    assert.matches('SAS.lowcase(SAS.strip(F.col("STATUS")))',job,1,true)
+    assert.matches('.isin("pass", "done")',job,1,true)
+    assert.matches('~F.coalesce(',job,1,true)
+    assert.matches('.isin(1.0, 2.0)',job,1,true)
+  end)
+end)
+
+describe('Idiomatic conditional conversion chains',function()
+  local function job(source)
+    local result=compiler.transpile(source,{dialect='pyspark',spark_lazy_work=true,
+      schema_provider={['work.raw']={{name='id',type='numeric'},
+        {name='code',type='character',length=12},{name='status',type='character',length=8}}}})
+    assert.is_true(result.ok,result.diagnostics[1] and result.diagnostics[1].message)
+    local python=result.sql.python
+    for _,fragment in ipairs{'col_if_condition','spark.sql(', 'F.expr(', '.selectExpr(', 'CASE WHEN'} do
+      assert.is_nil(python:find(fragment,1,true),python)
+    end
+    return python
+  end
+
+  it('keeps the original column when an ELSE IF chain has no final ELSE',function()
+    local python=job([[
+      data parsed; set raw;
+        if status='A' then id=input(code,8.);
+        else if status='B' then id=input(code,comma12.);
+        else if id>0 then id=id+1;
+      run;]])
+    assert.matches('.otherwise(F.col("id"))',python,1,true)
+    assert.matches('SAS.input(F.col("code"), "COMMA12.")',python,1,true)
+    assert.equals(3,select(2,python:gsub('%.when%(','')))
+    assert.is_nil(python:find('col_id_2',1,true))
+  end)
+
+  it('reads the entry value when earlier assignments did not run',function()
+    local python=job([[
+      data parsed; set raw;
+        if status='A' then id=input(code,8.);
+        else if id>10 then id=id+1;
+        else id=id-1;
+      run;]])
+    assert.matches('F.col("id") > F.lit(10.0)',python,1,true)
+    assert.matches('.otherwise((F.col("id") - F.lit(1.0)))',python,1,true)
+    assert.equals(1,select(2,python:gsub('F%.when%(','')))
+  end)
+
+  it('uses the current DO branch value for a dependent PUT',function()
+    local python=job([[
+      data parsed; set raw;
+        if status='A' then do; n=input(code,8.); flag=put(n,z8.); end;
+        else if status='B' then do; n=0; flag=put(n,z8.); end;
+        else do; n=id; flag=put(n,8.); end;
+      run;]])
+    assert.matches('SAS.put(SAS.input(F.col("code"), "8."), "Z8.")',python,1,true)
+    assert.matches('.withColumns({',python,1,true)
+    assert.equals(2,select(2,python:gsub('F%.when%(','')))
+    assert.is_nil(python:find('col_n_2',1,true))
+  end)
+
+  it('fits numeric PUT results to a wider flag without expanding the input expression',function()
+    local python=job([[
+      data parsed; set raw;
+        format flag $100.;
+        if input(code,8.)>100 then flag=put(id,z8.);
+        else if status='A' then flag=put(input(code,comma8.),8.);
+        else flag='OTHER';
+      run;]])
+    assert.matches('F.rpad(SAS.put(SAS.input(F.col("code"), "COMMA8."), "8."), 100, " ")',python,1,true)
+    assert.matches('.otherwise("OTHER".ljust(100))',python,1,true)
+    assert.is_nil(python:find('SAS.char_pad',1,true))
+  end)
+
+  it('flattens SQL ELSE CASE with conversions in predicates and results',function()
+    local python=job([[
+      proc sql;
+        create table parsed as
+        select *, case when input(code,8.)>100 then put(id,z8.)
+          else case upcase(status)
+            when 'A' then put(input(code,8.),8.)
+            when 'B' then 'B' else 'OTHER'
+          end
+        end as flag from raw;
+      quit;]])
+    assert.matches('SAS.input(F.col("code"), "8.") >',python,1,true)
+    assert.matches('SAS.put(SAS.input(F.col("code"), "8."), "8.")',python,1,true)
+    assert.matches('.otherwise("OTHER")',python,1,true)
+    assert.equals(1,select(2,python:gsub('F%.when%(','')))
+    assert.equals(3,select(2,python:gsub('%.when%(','')))
+    assert.is_nil(python:find('.withColumn(',1,true))
+  end)
+end)
+
+describe('Idiomatic multi-input SET',function()
+  local source='data work.append; set order.north order.south order.east order.west; run;'
+  local id={name='ID',type='numeric'}
+  local name={name='NAME',type='character',length=5}
+  local schemas={
+    ['order.north']={id,name},
+    ['order.south']={id,{name='NAME',type='character',length=12},
+                     {name='START',type='numeric',format='DATE9.'}},
+    ['order.east']={id},
+    ['order.west']={id,{name='DT',type='numeric',semantic_kind='datetime'}},
+  }
+  local function job(opts)
+    opts.dialect='pyspark'
+    opts.spark_fidelity=opts.spark_fidelity or 'idiomatic'
+    opts.schema_provider=schemas
+    local r=compiler.transpile(source,opts)
+    assert.is_true(r.ok,r.diagnostics[1] and r.diagnostics[1].message)
+    return r.sql.python
+  end
+
+  it('groups the schema once and delegates width adjustments to the runtime',function()
+    for _,profile in ipairs{'generic','minio-hive','minio-delta'} do
+      local code=job{spark_profile=profile}
+      assert.equals(1,select(2,code:gsub('SAS%.align_column_schema%(','')))
+      for _,arg in ipairs{'character={"NAME": 5}', 'numeric=["ID"]', 'dates=["START"]',
+                          'datetimes=["DT"]', 'resize={1: ["NAME"]}'} do
+        assert.matches(arg,code,1,true)
+      end
+      for _,unneeded in ipairs{'.cast(','.selectExpr(','.unionByName(','.select('} do
+        assert.is_nil(code:find(unneeded,1,true))
+      end
+    end
+  end)
+
+  it('uses lazy input frames and respects explicit projection mode',function()
+    local code=job{spark_lazy_work=true}
+    assert.matches('[df_order_north, df_order_south, df_order_east, df_order_west]',code,1,true)
+    for _,opts in ipairs{{spark_native_inputs=false},{spark_fidelity='strict'}} do
+      assert.is_nil(job(opts):find('SAS.align_column_schema(',1,true))
     end
   end)
 end)
