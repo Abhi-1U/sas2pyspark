@@ -27,6 +27,7 @@ local lpeg = require('lpeg')
 local raw_region = require('sas2pyspark.lexer.tokens').raw_region * lpeg.Cp()
 local M = {}
 local identifier = '[%a_][%w_]*'
+local libname = '[Ll][Ii][Bb][Nn][Aa][Mm][Ee]%f[^%w_]()'
 local directives = {LET=true,LOCAL=true,MACRO=true,MEND=true,DO=true,END=true,IF=true,ELSE=true}
 local reserved = {THEN=true,TO=true,BY=true}
 local functions = {EVAL=true,LENGTH=true,SCAN=true,SYSFUNC=true}
@@ -101,8 +102,9 @@ local function arithmetic(s,p,fail)
   return value
 end
 
-function M.expand(source,preserve_values,preserve_lists,retain)
-  if not source:find('[&%%][%a_&]') and not source:find(':',1,true) then return source,{} end
+function M.expand(source,preserve_values,preserve_lists,retain,skip_libname)
+  if not source:find('[&%%][%a_&]') and not source:find(':',1,true)
+      and not (skip_libname and source:find(libname)) then return source,{} end
   local locate=span.index(source)
   local n=#source
   local function fail(pos,message)
@@ -142,6 +144,17 @@ function M.expand(source,preserve_values,preserve_lists,retain)
   end
   local function semicolon(p,origin)
     return locate_delimiter(source,p,function(_,c) return c==';' end) or fail(origin,'Expected a macro statement semicolon')
+  end
+  -- PySpark reads catalog tables directly. Skip library configuration before
+  -- substitution, including unresolved paths and engine-specific macro calls.
+  local function library_statement(p)
+    local after=source:match('^'..libname,p)
+    if not after then return end
+    local arg=space(source,after)
+    while source:sub(arg,arg+1)=='/*' do arg=space(source,opaque(source,arg)) end
+    -- LIBNAME may also be a DATA step variable, e.g. libname = "WORK".
+    if not source:match('^[%a_&%%]',arg) then return end
+    return semicolon(arg,p)+1
   end
   local function arguments(s,p,origin)
     local fields={}
@@ -212,7 +225,13 @@ function M.expand(source,preserve_values,preserve_lists,retain)
         raw=after
       end
       local q=opaque(source,p)
-      if raw then protect(raw)
+      local library_end=skip_libname and beginning and not sql and (c=='l' or c=='L')
+        and library_statement(p)
+      if library_end then
+        copy(p)
+        if single then return nodes,library_end end
+        p,mark=library_end,library_end
+      elseif raw then protect(raw)
       elseif sql and source:sub(p,p+1)=='--' then protect(source:find('[\r\n]',p+2) or n+1)
       elseif q then
         if c=='"' then p=q; beginning=false
@@ -766,7 +785,7 @@ end
 -- Capture name templates before remapping offsets to the original SAS.
 -- A spelling shared by literal and macro references stays fixed: the Spark
 -- plan no longer distinguishes those references after column resolution.
-function M.retained(ast,map,expanded)
+function M.retained(ast,map,expanded,schema)
   local result={values={},steps={}}
   local names
   local refs={}
@@ -777,9 +796,19 @@ function M.retained(ast,map,expanded)
       refs[#refs+1]=part
     end
   end
-  local function record(names,name,first)
+  local function record(names,name,first,table_name)
     if not name or not name:match('^[%w_%.]+$') then return end
     local last=first+#name
+    local prefix=''
+    if table_name and schema then
+      -- Only the member can be dynamic. The original library determines
+      -- temporary versus permanent storage at compile time.
+      local member=name:match('[^.]+$')
+      if not member then return end
+      first=last-#member
+      name=require('sas2pyspark.semantic.symbols').spark_dataset(name,schema)
+      prefix=name:sub(1,#name-#member)
+    end
     local lo,hi=1,#refs+1
     while lo<hi do
       local mid=(lo+hi)//2
@@ -798,6 +827,7 @@ function M.retained(ast,map,expanded)
       lo=lo+1
     end
     parts[#parts+1]=expanded:sub(pos,last-1)
+    parts[1]=prefix..parts[1]
     local key=name:lower()
     local previous=names[key]
     if #parts==1 or previous==false or previous and table.concat(previous,'\0')~=table.concat(parts,'\0') then
@@ -814,7 +844,7 @@ function M.retained(ast,map,expanded)
     if span and names then
       local first,last=span.start_offset,span.end_offset
       if node.kind=='DatasetRef' or node.kind=='QualifiedName' then
-        record(names.tables,expanded:sub(first,last-1):match('^[%w_%.]+'),first)
+        record(names.tables,expanded:sub(first,last-1):match('^[%w_%.]+'),first,true)
       elseif node.tag=='VariableRef' or node.kind=='ColumnReference' then
         local name=expanded:sub(first,last-1):match('([%w_]+)$')
         if name then record(names.columns,name,last-#name) end

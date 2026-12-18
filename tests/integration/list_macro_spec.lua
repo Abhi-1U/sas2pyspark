@@ -104,3 +104,49 @@ describe('list-driven Python macros',function()
     assert.is_nil(strict:find('sas_zones',1,true))
   end)
 end)
+
+describe('PySpark LIBNAME handling',function()
+  it('skips library configuration before expanding paths or engine options',function()
+    for _,mode in ipairs{'strict','idiomatic'} do
+      local job=compile([[
+        %let lib=work;
+        LiBnAmE &lib. "&root./sales;archive" /* ; */ access=readonly;
+        libname other oracle path=%unknown(&connection);
+        data out; set &lib..sales; run;
+      ]],'generic',mode)
+      assert.matches('sales',job,1,true)
+      assert.is_nil(job:find('archive',1,true))
+    end
+  end)
+
+  it('ignores LIBNAME in a macro branch without consuming subsequent statements',function()
+    local job=compile([[
+      %macro load();
+        %if 1 %then libname work "&unavailable.";
+        %else libname work clear;
+        data out; set work.sales; run;
+      %mend;
+      %load();
+    ]])
+    assert.matches('sales',job,1,true)
+  end)
+
+  it('preserves ordinary variables, quoted text and original line numbers',function()
+    local result=compiler.transpile([[libname work '/tmp/sas';
+data out;
+  libname = "libname demo;"; libname2=1;
+run;]],{dialect='pyspark'})
+    assert.is_true(result.ok)
+    assert.equals(2,result.ast.units[1].span.start_line)
+    assert.matches('libname demo;',result.sql.python,1,true)
+    assert.matches('libname2',result.sql.python,1,true)
+  end)
+
+  it('still diagnoses an unresolved reference outside LIBNAME',function()
+    local result=compiler.transpile([[libname work "&path.";
+data out; set &missing..sales; run;]],{dialect='pyspark'})
+    assert.is_false(result.ok)
+    assert.equals('MACRO-SUBSET',result.diagnostics[1].code)
+    assert.equals(2,result.diagnostics[1].span.start_line)
+  end)
+end)

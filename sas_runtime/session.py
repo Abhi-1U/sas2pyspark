@@ -181,11 +181,14 @@ def macro_tables(items, prefix, suffix, *, exclude):
 class JobIO:
     """Resolve external inputs and publish outputs at the job boundaries."""
 
-    @staticmethod
-    def _key(name):
+    def _key(self, name):
         if not isinstance(name, str) or not name or not all(name.split(".")):
             raise ValueError(f"Invalid SAS dataset name: {name!r}")
-        return (name if "." in name else "work." + name).lower()
+        key = (name if "." in name else "work." + name).lower()
+        if self._schema:
+            library, member = key.split(".")
+            return ("work" if library in ("work", "temp") else self._schema) + "." + member
+        return key
 
     def _mapping(self, items):
         if items is None:
@@ -200,7 +203,12 @@ class JobIO:
             result[key] = value
         return result
 
-    def __init__(self, spark, inputs=None, outputs=None, partitions=None):
+    def __init__(self, spark, inputs=None, outputs=None, partitions=None, *, schema=None):
+        if schema is not None:
+            _identifier(schema)
+            if schema.lower() in ("work", "temp"):
+                raise ValueError("The permanent schema cannot be WORK or TEMP")
+        self._schema = schema.lower() if schema else None
         self._spark = spark
         self._inputs = self._mapping(inputs)
         self._outputs = self._mapping(outputs)
@@ -213,6 +221,8 @@ class JobIO:
 
     def read(self, name):
         key = self._key(name)
+        if key not in self._inputs and self._schema and not key.startswith("work."):
+            return self._delta.read(key)
         if key not in self._inputs:
             raise KeyError(f"Supply inputs[{key!r}] as a Spark DataFrame or Delta table name")
         source = self._inputs[key]
@@ -224,4 +234,4 @@ class JobIO:
         if key.startswith("work."):
             self.work[key.split(".", 1)[1]] = frame
             return
-        self._delta.write(frame, self._outputs.get(key, name), mode="replace")
+        self._delta.write(frame, self._outputs.get(key, key if self._schema else name), mode="replace")

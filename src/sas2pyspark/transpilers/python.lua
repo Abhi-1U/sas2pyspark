@@ -226,7 +226,8 @@ from sas_runtime import create_delta_session as create_session
 from sas_runtime import functions as SAS
 from sas_runtime.session import JobIO]=]..(block~='' and '\n\n'..block:gsub('\n+$','') or ''),
       '', '', '    """Build lazy WORK DataFrames and return (work, query_results)."""',
-      '    io = JobIO(spark, inputs, outputs, partitions)', '    queries = []'}
+      '    io = JobIO(spark, inputs, outputs, partitions'..
+        (lazy.schema and ', schema='..M.literal(lazy.schema) or '')..')', '    queries = []'}
   elseif not deployment then
     lines[2]=block~='' and '\n'..block:gsub('\n+$','') or ''
   else

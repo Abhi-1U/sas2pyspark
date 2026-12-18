@@ -53,6 +53,7 @@
 
 ---@class Sas2PySparkOptions
 ---@field dialect? string @Registry key; default is explicitly 'postgres'.
+---@field spark_schema? string @Map permanent libraries to this schema and temporary libraries to WORK.
 ---@field spark_profile? 'minio-delta'|'minio-hive'|'generic' @PySpark deployment profile.
 ---@field spark_table_provider? 'parquet'|'iceberg' @Data source for Spark CTAS.
 ---@field spark_loop_strategy? 'fold'|'auto' @Enable independent loop expansion with auto.
@@ -120,7 +121,7 @@ local OPTION_KEYS = {
   observation_order=true, transpose_domains=true, check_merge_uniqueness=true, support_level_max=true, preserve_source_names=true,
   best_effort=true, stop_after=true, on_phase=true, clock=true, modules=true,
   locale=true, datestyle=true, yearcutoff=true, spark_profile=true, spark_table_provider=true, spark_loop_strategy=true, spark_code_style=true,
-  spark_fidelity=true, spark_rounding=true, spark_arithmetic=true, spark_write_order=true,
+  spark_schema=true, spark_fidelity=true, spark_rounding=true, spark_arithmetic=true, spark_write_order=true,
   spark_native_inputs=true, spark_lazy_work=true, retain_macros=true, spark_datalines_uri=true,
   spark_stage_run_id=true, spark_output_policy=true,
 }
@@ -150,6 +151,13 @@ local function normalize(base, overrides)
   assert(not options.datestyle or ({MDY=true,DMY=true,YMD=true})[options.datestyle],'invalid datestyle')
   assert(not options.yearcutoff or math.type(options.yearcutoff)=='integer' and options.yearcutoff>=1000 and options.yearcutoff<=9900,'invalid yearcutoff')
   assert(type(options.dialect) == 'string' and options.dialect ~= '', 'dialect must be a nonempty string')
+  if options.spark_schema~=nil then
+    local schema=options.spark_schema
+    assert(options.dialect=='pyspark','spark_schema requires PySpark')
+    assert(type(schema)=='string' and schema:match('^[a-zA-Z_][a-zA-Z_0-9]*$')
+      and schema:lower()~='work' and schema:lower()~='temp',
+      'spark_schema requires a single permanent schema name other than WORK or TEMP')
+  end
   if options.spark_lazy_work then
     assert(options.spark_lazy_work==true and options.dialect=='pyspark' and
       (not options.spark_profile or options.spark_profile=='generic' or options.spark_profile=='minio-delta'),
@@ -174,6 +182,7 @@ local function normalize(base, overrides)
     local order=options.spark_write_order
     assert(order==nil or order=='preserve' or order=='skip','invalid spark_write_order')
     local mode=options.spark_fidelity or 'strict'
+    if mode=='idiomatic' and options.spark_native_inputs==nil then options.spark_native_inputs=true end
     options.spark_rounding=options.spark_rounding or mode
     options.spark_arithmetic=options.spark_arithmetic or mode
     options.spark_write_order=order or (mode=='idiomatic' and 'skip' or 'preserve')

@@ -87,7 +87,7 @@ local function dataset(node, ctx, allow_options)
       reject(node,'SEM-DATASET','Empty dataset names and embedded dots or NUL are unsupported')
     end
   end
-  local name=table.concat(names,'.')
+  local name=symbols.spark_dataset(table.concat(names,'.'),ctx.options.spark_schema)
   local existing=ctx.outputs[symbols.dataset_key(name)]
   return existing and existing.name or name
 end
@@ -704,12 +704,18 @@ local function dataset_options(ref, ctx, output)
   return result
 end
 
-local function projection(columns, options, node)
+local function projection(columns, options, node, ctx)
   local known, kept, dropped, result, seen={}, {}, {}, {}, {}
   for _,col in ipairs(columns) do known[col.name:lower()]=true end
   for _,entry in ipairs{{options.keep,kept},{options.drop,dropped}} do
     for _,key in ipairs(entry[1] or {}) do
-      if not known[key] then reject(node,'SEM-PROJECTION','Unknown column '..key) end
+      if not known[key] then
+        if entry[2]~=dropped or ctx.options.spark_fidelity~='idiomatic' then
+          reject(node,'SEM-PROJECTION','Unknown column '..key)
+        end
+        ctx.report({code='SEM-PROJECTION',severity='warning',span=node.span,
+          message='Ignoring DROP of unknown column '..key})
+      end
       entry[2][key]=true
     end
   end
@@ -884,7 +890,7 @@ local function sort_statement(ast,ctx)
   local input_options=dataset_options(refs.DATA,ctx,false)
   if input_options.where then reject(refs.DATA,'SEM-SORT-OPTION','PROC SORT input WHERE is unsupported') end
   local source_columns=columns_for(source,refs.DATA,ctx)
-  local input=projection(source_columns,input_options,refs.DATA)
+  local input=projection(source_columns,input_options,refs.DATA,ctx)
   local scope={}
   for i,col in ipairs(input) do
     col.version_id='v'..i
@@ -966,7 +972,7 @@ local function sort_statement(ast,ctx)
       character_length=col.type.kind=='character' and col.type.length or nil}
   end
   local function output(ref,branch)
-    local columns=projection(input,dataset_options(ref,ctx,true),ref)
+    local columns=projection(input,dataset_options(ref,ctx,true),ref,ctx)
     local output_names={}
     for _,col in ipairs(columns) do
       branch.columns[#branch.columns+1]={raw=col.source_name,alias=col.name}
@@ -1043,11 +1049,12 @@ local function sort_statement(ast,ctx)
     columns=input},output_target=target,logical_sort=outputs[1].logical_sort},nil,nil,outputs
 end
 
-local function source_order(input,scope,node,ctx)
+local function source_order(input,scope,node,ctx,sort_keys)
   local meta=order_metadata(input.name,node,ctx)
-  if meta.sequence then
+  local sequence=meta.sequence or sort_keys
+  if sequence then
     local order={guarantee='derived',provenance='proc_sort',keys={}}
-    for _,term in ipairs(meta.sequence) do
+    for _,term in ipairs(sequence) do
       local col=scope[term.name:lower()]
       if not col then reject(node,'SEM-ORDER-REQUIRED','Keep the inherited sequence columns from '..input.name) end
       order.keys[#order.keys+1]={version_id=col.version_id,type=col.type,descending=term.descending}
@@ -1154,6 +1161,7 @@ local function spark_data_step(ast,ctx)
     ctx.options.spark_profile=='minio-delta' and ast.statements[#ast.statements] and
     ast.statements[#ast.statements].kind=='PutVarying'
   local has_input=false
+  local by_statement,by_position
   local self_updates={}
   local function reads_target(expr,key)
     if type(expr)~='table' then return false end
@@ -1163,8 +1171,11 @@ local function spark_data_step(ast,ctx)
     end
     return false
   end
-  for _,st in ipairs(ast.statements) do
-    if st.kind=='AttributeStatement' and st.attribute=='LABEL' then
+  for position,st in ipairs(ast.statements) do
+    if st.kind=='ByStatement' then
+      if by_statement then reject(st,'SEM-BY-SOURCE','Expected only one BY statement') end
+      by_statement,by_position=st,position
+    elseif st.kind=='AttributeStatement' and st.attribute=='LABEL' then
       local entries=st.entries
       for i=1,#entries,3 do
         local a,eq,b=entries[i],entries[i+1],entries[i+2]
@@ -1437,7 +1448,7 @@ local function spark_data_step(ast,ctx)
     step.by_plan={span=st.span,prefix=prefix,candidates=flags}
   end
   local single_set_schema
-  local function require_order(st,full_merge)
+  local function require_order(st,full_merge,sort_keys)
     if step.inline then return step.inline.order end
     local first=step.inputs[1]
     if not first or #step.inputs~=1 and not step.merge then
@@ -1450,8 +1461,8 @@ local function spark_data_step(ast,ctx)
         local input=first
         local meta=order_metadata(input.name,input,ctx)
         local needed={}
-        if meta.sequence then
-          for _,term in ipairs(meta.sequence) do needed[term.name:lower()]=true end
+        if meta.sequence or sort_keys then
+          for _,term in ipairs(meta.sequence or sort_keys) do needed[term.name:lower()]=true end
         elseif type(meta.key)=='string' and meta.stable and meta.unique then needed[meta.key:lower()]=true end
         local present=column_index(step.input_schema,true)
         local helper_name='__sas_iteration_order'
@@ -1468,7 +1479,7 @@ local function spark_data_step(ast,ctx)
           end
         end
       end
-      return source_order(first,column_index(step.input_schema,true),st,ctx)
+      return source_order(first,column_index(step.input_schema,true),st,ctx,sort_keys)
     end
     local left={}
     for _,field in ipairs(step.merge.fields) do
@@ -1627,6 +1638,16 @@ local function spark_data_step(ast,ctx)
       end
     end
     local typ=old and old.type or expr.type
+    local attributes=old and old.attributes
+    -- A direct INPUT overwrite in idiomatic PySpark replaces the column's
+    -- type. Earlier reads keep the original version and its descriptors.
+    if ctx.options.spark_fidelity=='idiomatic' and single_set_schema and old and
+        not (guard or body or carry or declared[key]) and typ.kind=='character' and
+        expr.kind=='call' and expr.function_id=='INPUT' and expr.type.kind=='numeric' and
+        expr.args[1].version_id==old.version_id then
+      typ=expr.type
+      attributes={label=attributes and attributes.label}
+    end
     if expr.type.semantic_kind=='digest' and typ.kind=='character' then
       typ={kind='character',length=typ.length,semantic_kind='digest'}
     end
@@ -1673,7 +1694,7 @@ local function spark_data_step(ast,ctx)
       expr={kind='conditional',test=guard,if_true=expr,if_false=no,type=typ,span=st.span}
     end
     if typ.kind=='numeric' then typ=expr.type end
-    local col=version(old and old.name or spelling(st.target,ctx.options),typ,old and old.attributes)
+    local col=version(old and old.name or spelling(st.target,ctx.options),typ,attributes)
     bind(col,st)
     local statements=body or step.statements
     statements[#statements+1]={kind='assign',span=st.span,target=col,expr=expr}
@@ -1692,6 +1713,7 @@ local function spark_data_step(ast,ctx)
     for _,ref in ipairs(st.datasets) do
       local name=spelling(ref,ctx.options)
       if ref.member then name=name..'.'..spelling(ref.member,ctx.options) end
+      name=symbols.spark_dataset(name,ctx.options.spark_schema)
       local target=targets[symbols.dataset_key(name)]
       if not target then reject(st,'SEM-OUTPUT','OUTPUT target must appear in the DATA statement') end
       names[#names+1]=target.name
@@ -1887,9 +1909,9 @@ local function spark_data_step(ast,ctx)
     if #step.inputs>0 or #step.statements>0 or #st.sources~=2 or #st.controls>0 then
       reject(st,'SEM-MERGE-SHAPE','Expected one MERGE with exactly two input datasets')
     end
-    local by,by_position=next_statement(position)
-    if not by or by.kind~='ByStatement' or by.notsorted then
-      reject(st,'SEM-MERGE-BY','MERGE requires an ordinary BY statement immediately after its inputs')
+    local by=by_statement
+    if not by or by_position<=position or by.notsorted then
+      reject(st,'SEM-MERGE-BY','MERGE requires an ordinary BY statement after its inputs')
     end
     local scopes,flags={},{}
     for i,ref in ipairs(st.sources) do
@@ -1906,7 +1928,7 @@ local function spark_data_step(ast,ctx)
       end
       options=dataset_options({options=options,span=ref.span},ctx,false)
       local input={name=name,span=ref.span,columns={}}
-      for _,col in ipairs(projection(columns_for(name,ref,ctx),options,ref)) do
+      for _,col in ipairs(projection(columns_for(name,ref,ctx),options,ref,ctx)) do
         input.columns[#input.columns+1]=version(col.name,col.type,col.attributes,col.source_name)
       end
       local scope=column_index(input.columns)
@@ -1930,7 +1952,8 @@ local function spark_data_step(ast,ctx)
       end
     end
     if flags[1] then
-      local filter=next_statement(by_position)
+      local filter=next_statement(position)
+      if filter==by then filter=next_statement(by_position) end
       local condition=filter and filter.kind=='SubsettingIf' and filter.condition
       while condition and condition.tag=='ParenthesizedExpr' do condition=condition.expression end
       if condition and condition.tag=='VariableRef' and condition.name.key==flags[1].key then
@@ -1941,23 +1964,48 @@ local function spark_data_step(ast,ctx)
     for _,key in ipairs(by.variables) do
       local name=key.name.key
       local a,b=left[name],right[name]
-      if joined[name] or not a or not b or a.type.kind~=b.type.kind or
-          a.type.kind=='character' and a.type.length~=b.type.length then
-        reject(by,'SEM-MERGE-KEY','Each BY column must appear once with matching types and lengths on both inputs')
+      if joined[name] or not a or not b or a.type.kind~=b.type.kind then
+        reject(by,'SEM-MERGE-KEY','Each BY column must appear once with matching types on both inputs')
       end
-      joined[name]=true
-      plan.keys[#plan.keys+1]={left=a.version_id,right=b.version_id,type=a.type}
+      local typ=a.type
+      if typ.kind=='character' and typ.length~=b.type.length then
+        if ctx.options.spark_fidelity~='idiomatic' then
+          reject(by,'SEM-MERGE-KEY','Character BY lengths must match on both inputs')
+        end
+        -- Avoid truncating distinct right keys during comparison or output.
+        if b.type.length>typ.length then typ=b.type end
+        ctx.report({code='SEM-MERGE-KEY',severity='warning',span=key.name.span,
+          message='Different lengths for BY column '..name..' ('..a.type.length..' and '..b.type.length..
+            '). Using '..typ.length..' to preserve both keys. SAS may truncate to the first length.'})
+      end
+      joined[name]=typ
+      plan.keys[#plan.keys+1]={left=a.version_id,right=b.version_id,type=typ}
     end
-    if not merge_key_is_unique(step.inputs[2],by,right,ctx) then
+    -- An ungrouped SQL summary without remerge has at most one row.
+    -- Every existing key is therefore both sorted and unique.
+    local function singleton(input)
+      local output=ctx.outputs[symbols.dataset_key(input.name)]
+      return output and output.singleton
+    end
+    if not singleton(step.inputs[2]) and not merge_key_is_unique(step.inputs[2],by,right,ctx) then
       if not ctx.options.check_merge_uniqueness then
         reject(by,'SEM-MERGE-UNIQUE','Supply a unique BY key for right MERGE input '..step.inputs[2].name..
           ' in observation_order.unique_by or enable check_merge_uniqueness')
       end
       plan.check_right_unique=step.inputs[2].name
     end
-    for i,input in ipairs(step.inputs) do verify_by_sort(input,by,scopes[i],ctx) end
+    for i,input in ipairs(step.inputs) do
+      if not singleton(input) then verify_by_sort(input,by,scopes[i],ctx) end
+    end
     local function add(col,a,b)
-      local result=version(col.name,col.type,col.attributes,col.source_name)
+      local typ=joined[col.name:lower()] or col.type
+      local attrs=col.attributes
+      if typ~=col.type and attrs then
+        attrs={}
+        for k,v in pairs(col.attributes) do attrs[k]=v end
+        attrs.length=typ.length
+      end
+      local result=version(col.name,typ,attrs,col.source_name)
       bind_input(result,st)
       step.input_schema[#step.input_schema+1]=result
       plan.fields[#plan.fields+1]={target=result,left=a and a.version_id,right=b and b.version_id}
@@ -2050,7 +2098,7 @@ local function spark_data_step(ast,ctx)
         local scope={}
         local schema=columns_for(name,ref,ctx)
         if #st.sources==1 then single_set_schema=schema end
-        for _,source in ipairs(projection(schema,options,ref)) do
+        for _,source in ipairs(projection(schema,options,ref,ctx)) do
           local key=source.name:lower()
           local col=version(source.name,source.type,source.attributes,source.source_name)
           input.columns[#input.columns+1]=col
@@ -2092,14 +2140,18 @@ local function spark_data_step(ast,ctx)
         input.full_width=#input.columns==#schema
         step.inputs[#step.inputs+1]=input
       end
-    elseif st.kind=='ByStatement' then
-      if step.by_plan or #step.inputs~=1 or #step.statements>0 then
-        reject(st,'SEM-BY-SOURCE','Expected BY after one unconditional SET and before executable statements')
+      -- BY is declarative. Bind its flags before resolving executable statements.
+      if by_statement then
+        local by=by_statement
+        if #step.inputs~=1 then reject(by,'SEM-BY-SOURCE','Expected BY with one unconditional SET') end
+        local input=step.inputs[1]
+        local scope=column_index(input.columns)
+        by_plan(by,scope)
+        if by.notsorted then require_order(by) else verify_by_sort(input,by,scope,ctx) end
+        skip[by]=true
       end
-      local input=step.inputs[1]
-      local scope=column_index(input.columns)
-      by_plan(st,scope)
-      if st.notsorted then require_order(st) else verify_by_sort(input,st,scope,ctx) end
+    elseif st.kind=='ByStatement' then
+      reject(st,'SEM-BY-SOURCE','Expected BY after SET or MERGE')
     elseif st.kind=='SumStatement' then
       local key=st.target.key
       local old=bindings[key]
@@ -2326,7 +2378,23 @@ local function spark_data_step(ast,ctx)
       -- be at either boundary of a wider BY prefix.
       local full_merge=step.merge and step.merge.left_only and (include_right_only or step.merge.left_marker~=nil)
       if full_merge then step.merge.left_marker=step.merge.markers[1] end
-      plan.order=require_order(plan,full_merge)
+      local meta=order_metadata(step.inputs[1].name,plan,ctx)
+      if ctx.options.spark_fidelity=='idiomatic' and not step.merge and not by_statement.notsorted
+          and not meta.sequence and not meta.key then
+        -- Only boundary flags can use this partial order. LAG, sums and
+        -- retained state still require a verified observation sequence.
+        local keys={}
+        for _,term in ipairs(meta.sorted_by) do
+          local key=type(term)=='table' and term or {name=term}
+          if type(key.name)~='string' then reject(plan,'SEM-BY-SORT','Expected named sort columns') end
+          keys[#keys+1]=key
+        end
+        plan.order=require_order(plan,false,keys)
+        ctx.report({code='SEM-BY-TIES',severity='warning',span=plan.span,
+          message='FIRST./LAST. use sort keys alone. Spark may choose different rows for ties. Supply a unique observation sequence for stable results.'})
+      else
+        plan.order=require_order(plan,full_merge)
+      end
     end
   end
   if where then
@@ -2368,7 +2436,7 @@ local function spark_data_step(ast,ctx)
       target[key]=effective[key]
     end
     if effective.keep and effective.drop then reject(ast,'SEM-PROJECTION','Combined KEEP and DROP is unsupported') end
-    visible[#visible+1]={name=target.name,columns=projection(order,effective,ast)}
+    visible[#visible+1]={name=target.name,columns=projection(order,effective,target,ctx)}
   end
   -- A variable first assigned after an OUTPUT needs an initialized PDV value.
   -- The current SSA model requires it to exist at each reachable output.
@@ -2939,13 +3007,39 @@ local function spark_sql_statement(st,ctx,noprint)
       end
       plan.group_by={}
     end
-    return plan,cols
+    return plan,cols,has_aggregate and not ungrouped and #q.group_by==0
   end
-  local plan,cols=query(target and st.query or st)
+  local plan,cols,singleton=query(target and st.query or st)
   local capture=st.into and st.into.runtime_binding
   if capture then ctx.runtime_bindings[capture]=cols[1].type end
   return {kind='proc',proc_kind='sql',plan=plan,span=st.span,output_target=target and path(target),
-    macro_capture=capture,macro_capture_name=st.into and st.into.name.key,noprint=noprint},target,cols
+    macro_capture=capture,macro_capture_name=st.into and st.into.name.key,noprint=noprint},target,cols,
+    target and {{name=target,columns=cols,singleton=singleton}} or nil
+end
+
+-- Metadata files can still use the SAS libraries they were exported from.
+-- Build fresh indexes per compilation, leaving caller-owned maps untouched.
+local function map_metadata(options,report,span)
+  for _,field in ipairs{'schema_provider','observation_order','transpose_domains','expected_schema'} do
+    local source=options[field]
+    if type(source)=='table' and not source.get_schema then
+      local index,origins={},{}
+      for key,value in pairs(source) do
+        local name=key
+        -- Observation order also accepts a single global set of facts.
+        local global=field=='observation_order' and not tostring(key):find('.',1,true)
+        if type(key)=='string' and not global then
+          name=symbols.spark_dataset(key,options.spark_schema):lower()
+        end
+        if origins[name] then
+          report({code='SEM-SCHEMA-COLLISION',severity='error',span=span,
+            message=field..' has multiple entries for '..name..' ('..origins[name]..' and '..key..'). Supply one definition per table.'})
+        end
+        index[name],origins[name]=value,key
+      end
+      options[field]=index
+    end
+  end
 end
 
 function M.analyze(ast,context)
@@ -2955,6 +3049,7 @@ function M.analyze(ast,context)
   local facts={{kind='program',span=ast.span}}
   local diagnostics={}
   ctx.report=function(d) diagnostics[#diagnostics+1]=d end
+  if ctx.options.spark_schema then map_metadata(ctx.options,ctx.report,ast.span) end
   local function add(node,build)
     ctx.labels,ctx.step_formats=nil,nil
     ctx.step=node

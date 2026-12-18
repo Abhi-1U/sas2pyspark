@@ -90,7 +90,7 @@ end
 
 -- withColumns evaluates all replacements against the same original row.
 -- Retain explicit projections for subsets, reordered fields and renames.
-local function native_projection(frame,source,columns,outputs,refs,macros)
+local function native_projection(frame,source,columns,outputs,refs,macros,typed)
   local inputs,fields,updates={},{},{}
   local preserve=source.full_width and #outputs>=#source.columns
   for i,c in ipairs(source.columns) do
@@ -106,7 +106,9 @@ local function native_projection(frame,source,columns,outputs,refs,macros)
     if original==output.name then
       fields[i]=value
     else
-      if not original then value=value..'.cast('..lit(output.spark_type:lower())..')' end
+      if not original and not typed[c.version_id] then
+        value=value..'.cast('..lit(output.spark_type:lower())..')'
+      end
       fields[i]=value..'.alias('..name..')'
       updates[#updates+1]={name,value}
     end
@@ -123,7 +125,7 @@ function M.emit(graph,context,tables)
   local plan=ir.plan(graph,tables)
   if not plan then return end
   local ctx=setmetatable({nonnull={},predicates={}},{__index=context})
-  local lines,refs,seen,names={},{},{},{}
+  local lines,refs,seen,names,typed={},{},{},{},{}
   local source=plan.source
   local rows='rows'
   if source.kind=='Scan' then
@@ -152,6 +154,12 @@ function M.emit(graph,context,tables)
     local flag=step.name=='IF condition' and step.expr.kind=='conditional'
     local value=(flag and expr.predicate or expr.emit)(step.expr,ctx,resolve)
     if not value then return end
+    -- SAS.input builds an already typed Spark Column. Keep a single
+    -- conversion inline, and share named expressions in dependent steps.
+    if step.expr.function_id=='INPUT' then
+      typed[step.id]=true
+      if #plan.steps==1 and #graph.roots==1 then refs[step.id]=value;return true end
+    end
     local ref=seen[value]
     if not ref and (step.expr.kind=='variable' or step.expr.kind=='missing') then ref=value end
     if not ref then
@@ -229,7 +237,7 @@ function M.emit(graph,context,tables)
     local frame=shared and 'shared' or rows
     if guards[i] then frame=py.call(frame..'.filter',{guards[i]}) end
     local result='df_'..name:lower():gsub('[^%w_]','_')
-    local projection=native and native_projection(frame,source,root.input.columns,tables[i].columns,refs,ctx.macro_parameters)
+    local projection=native and native_projection(frame,source,root.input.columns,tables[i].columns,refs,ctx.macro_parameters,typed)
       or py.call(frame..'.select',projections[i])
     if ctx.options.spark_lazy_work then
       add(py.write(ctx,projection,name,table_name(ctx,name)))

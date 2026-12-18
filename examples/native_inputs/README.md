@@ -4,8 +4,8 @@
 the discount from quantity times unit price, and assigns HIGH priority at 500
 or more. Dates are character fields in this example.
 
-Both jobs use the generic profile and idiomatic fidelity. Only
-`--spark-native-inputs` changes.
+Both jobs use the generic profile and idiomatic fidelity. The native job uses
+the default settings. The standard job adds `--no-spark-native-inputs`.
 
 | Generated file | Lines including blanks | Casts | Aliases |
 | --- | ---: | ---: | ---: |

@@ -6,8 +6,8 @@ generate() {
   lua cli/sas2pyspark --input "$d/orders.sas" --schema "$d/inputs.csv" \
     --target pyspark --spark-profile generic --spark-fidelity idiomatic "$@"
 }
-generate --output "$d/standard.py"
-generate --output "$d/native.py" --spark-native-inputs
+generate --output "$d/standard.py" --no-spark-native-inputs
+generate --output "$d/native.py"
 lua cli/sas2pyspark --input "$d/macros.sas" --schema "$d/inputs.csv" \
   --target pyspark --spark-profile generic --spark-fidelity idiomatic \
   --spark-native-inputs --retain-macros --output "$d/macros.py"

@@ -45,6 +45,7 @@ Usage: sas2pyspark --input program.sas --schema schema.csv --target pyspark --ou
       --locale NAME              NLMNY preset (en_US, en_GB, de_DE or fr_FR)
       --datestyle STYLE          Ambiguous ANYDTDTE dates (MDY, DMY or YMD)
       --yearcutoff YEAR          First year for two-digit dates (calendar default 1920, ANYDTDTE 1926)
+      --spark-schema NAME        Use one permanent PySpark schema and map TEMP to WORK
       --spark-profile PROFILE    minio-delta, minio-hive (default), or generic (embedded)
       --spark-table-provider NAME parquet (default) or iceberg
       --spark-loop-strategy MODE  fold (default) or auto (expand independent loops)
@@ -53,7 +54,8 @@ Usage: sas2pyspark --input program.sas --schema schema.csv --target pyspark --ou
       --spark-arithmetic MODE    strict or idiomatic for arithmetic
       --spark-write-order MODE   preserve or skip terminal sorts
       --spark-lazy-work          Keep WORK as DataFrames and write permanent outputs to Delta
-      --spark-native-inputs      Trust matching Spark schemas in idiomatic mode
+      --spark-native-inputs      Trust matching Spark schemas (idiomatic default)
+      --no-spark-native-inputs   Restore explicit projections and casts
       --retain-macros            Include executed %LET values in generated Python
       --spark-code-style MODE    raw (default) or clean (compact Spark code and formatted SQL)
       --spark-stage-run-id ID    Opt in to sharing eligible MERGE outputs
@@ -74,7 +76,7 @@ local flags = {
   ['--output-format']='output_format',
   ['--compiler-root']='compiler_root', ['--spark-table-provider']='spark_table_provider',
   ['--locale']='locale', ['--datestyle']='datestyle', ['--yearcutoff']='yearcutoff',
-  ['--spark-profile']='spark_profile', ['--spark-loop-strategy']='spark_loop_strategy',
+  ['--spark-schema']='spark_schema', ['--spark-profile']='spark_profile', ['--spark-loop-strategy']='spark_loop_strategy',
   ['--spark-fidelity']='spark_fidelity',
   ['--spark-rounding']='spark_rounding',
   ['--spark-arithmetic']='spark_arithmetic',
@@ -111,6 +113,8 @@ local function parse_args()
       options.spark_lazy_work=true
     elseif arg[i] == '--spark-native-inputs' then
       options.spark_native_inputs=true
+    elseif arg[i] == "--no-spark-native-inputs" then
+      options.spark_native_inputs=false
     elseif arg[i] == '--retain-macros' then
       options.retain_macros=true
     elseif arg[i] == '--collapse-special-missing' then
@@ -127,9 +131,9 @@ local function parse_args()
     for _, key in ipairs({'input', 'schema', 'observation_order', 'transpose_domains', 'target', 'output', 'output_format',
       'datalines_dir', 'datalines_uri',
       'spark_fidelity', 'spark_rounding', 'spark_arithmetic', 'spark_write_order',
-      'spark_profile', 'spark_table_provider', 'spark_loop_strategy', 'spark_code_style', 'spark_stage_run_id', 'spark_output_policy',
+      'spark_schema', 'spark_profile', 'spark_table_provider', 'spark_loop_strategy', 'spark_code_style', 'spark_stage_run_id', 'spark_output_policy',
       'spark_native_inputs','spark_lazy_work','retain_macros','collapse'}) do
-      if options[key] then fail('--actual-schema cannot be combined with compilation options') end
+      if options[key]~=nil then fail('--actual-schema cannot be combined with compilation options') end
     end
     return options
   end
@@ -150,13 +154,14 @@ local function parse_args()
     end
   end
   local python_job=options.target=='pyspark' and (not options.output_format or options.output_format=='python')
+  if options.spark_schema and options.target~='pyspark' then fail('--spark-schema requires PySpark') end
   if options.spark_lazy_work then
     if not python_job then fail('--spark-lazy-work requires PySpark Python output') end
     if options.spark_profile=='minio-hive' then fail('--spark-lazy-work requires Delta or generic output') end
     options.spark_profile=options.spark_profile or 'minio-delta'
     options.spark_fidelity=options.spark_fidelity or 'idiomatic'
   end
-  if options.spark_native_inputs and (not python_job or options.spark_fidelity~='idiomatic') then
+  if options.spark_native_inputs~=nil and (not python_job or options.spark_fidelity~='idiomatic') then
     fail('--spark-native-inputs requires PySpark Python output with --spark-fidelity idiomatic')
   end
   if options.retain_macros and not python_job then fail('--retain-macros requires PySpark Python output') end
@@ -405,6 +410,7 @@ local function run(options)
     spark_arithmetic = options.spark_arithmetic,
     spark_write_order = options.spark_write_order,
     locale = options.locale, datestyle = options.datestyle, yearcutoff = options.yearcutoff and assert(tonumber(options.yearcutoff), "Invalid YEARCUTOFF"),
+    spark_schema = options.spark_schema,
     spark_profile = options.spark_profile,
     spark_native_inputs = options.spark_native_inputs,
     spark_lazy_work = options.spark_lazy_work,

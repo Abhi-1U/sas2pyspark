@@ -108,6 +108,15 @@ local function dataset_key(ref, default_libref)
 end
 S.dataset_key = dataset_key
 
+-- Map before identity checks so every compiler phase sees the same table.
+-- A bare SAS member belongs to WORK, including when read through TEMP.
+function S.spark_dataset(name,schema)
+  if not schema then return name end
+  local lib,member=name:match('^([^.]+)%.(.*)$')
+  lib=lib and lib:lower() or 'work'
+  return ((lib=='work' or lib=='temp') and 'work' or schema)..'.'..(member or name)
+end
+
 local ATTRIBUTES = { "type", "length", "format", "informat" }
 local function same_attribute(a, b)
   if a == b then return true end

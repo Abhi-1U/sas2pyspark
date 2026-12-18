@@ -148,8 +148,8 @@ describe('PySpark fidelity',function()
       assert.is_nil(job:find('`__sas_output`',1,true))
       assert.matches('AS STRING) AS `third`',job,1,true)
     end
-    assert.is_nil(generate(distinct,'idiomatic'):find('"T1.*"',1,true))
-    assert.matches('`__sas_output`',generate(fallback,'idiomatic'),1,true)
+    assert.is_nil(generate(distinct,'idiomatic',{spark_native_inputs=false}):find('"T1.*"',1,true))
+    assert.matches('`__sas_output`',generate(fallback,'idiomatic',{spark_native_inputs=false}),1,true)
   end)
 
   it('keeps WORK lazy across DataFrames, SQL fallback and permanent outputs',function()
@@ -214,7 +214,7 @@ describe('PySpark fidelity',function()
       local job=generate(source,'idiomatic',{spark_profile=profile})
       assert.matches('col_total = F.round(',job,1,true)
       assert.matches('.when(',job,1,true)
-      assert.matches('col_total.cast("double").alias("duplicate")',job,1,true)
+      assert.matches('"duplicate": col_total.cast("double")',job,1,true)
       for _,text in ipairs({'if_condition','unused','scratch','400','SAS.finite','Spark SQL fallback'}) do
         assert.is_nil(job:find(text,1,true),text)
       end
@@ -385,6 +385,264 @@ describe('Deployment authentication',function()
       local f=assert(io.open(file))
       check(f:read('a'))
       f:close()
+    end
+  end)
+end)
+
+describe('Idiomatic SAS input and BY handling',function()
+  local function compile(source,options)
+    options=options or {}
+    options.dialect='pyspark'
+    options.spark_fidelity=options.spark_fidelity or 'idiomatic'
+    options.schema_provider=options.schema_provider or schema
+    return compiler.transpile(source,options)
+  end
+
+  local function diagnostic(result,code,severity)
+    for _,d in ipairs(result.diagnostics) do
+      if d.code==code and d.severity==severity then return end
+    end
+    error('Missing '..severity..' '..code)
+  end
+
+  it('trusts matching inputs by default and allows explicit casts',function()
+    local src='data copied; set orders; run;'
+    assert.matches('df_copied = rows\n',generate(src,'idiomatic'),1,true)
+    assert.matches('F.col("id").cast',generate(src,'idiomatic',{spark_native_inputs=false}),1,true)
+  end)
+
+  local sort='proc sort data=work.orders; by id; run; '
+  local flags=[[data flagged; set work.orders;
+    if first.id then count=1; else count=0; final=last.id; by id; run;]]
+  it('binds a late BY and warns when only the sort keys order tied rows',function()
+    local result=compile(sort..flags)
+    assert.is_true(result.ok)
+    diagnostic(result,'SEM-BY-TIES','warning')
+    local job=result.sql.python
+    assert.matches('F.lag(',job,1,true)
+    assert.matches('F.lead(',job,1,true)
+    assert.is_nil(job:find('CAST(`amount`',1,true))
+    local verified=compile(sort..flags,{observation_order={
+      key='amount',source='metadata',stable=true,unique=true}})
+    assert.is_true(verified.ok)
+    assert.equals(1,#verified.diagnostics)
+    diagnostic(verified,'SEM-SORT-LOGICAL','info')
+    diagnostic(compile(sort..flags,{spark_fidelity='strict'}),'SEM-ORDER-REQUIRED','error')
+    diagnostic(compile(flags),'SEM-BY-SORT','error')
+    diagnostic(compile(sort..flags:gsub('first%.id','first.amount',1)),'SEM-BY-REF','error')
+    diagnostic(compile(sort..'data x; set orders; total+amount; by id; run;'),'SEM-ORDER-REQUIRED','error')
+  end)
+
+  it('orders flags by secondary sort columns excluded by SET',function()
+    local result=compile([[
+      proc sort data=orders; by id descending amount; run;
+      data work.x; set orders(keep=id); flag=first.id; by id; run;]])
+    assert.is_true(result.ok)
+    assert.matches('desc_nulls_last()',result.sql.python,1,true)
+    assert.equals(2,#result.semantic.output_schema['work.x'])
+  end)
+
+  it('binds flags before a late MERGE BY with a verified sequence',function()
+    local result=compile('data x; merge orders ids; flag=first.id; by id; run;',{
+      observation_order={sorted_by={'id'},unique_by={'id'},key='id',stable=true,unique=true,source='metadata'},
+      schema_provider={['work.orders']=schema['work.orders'],['work.ids']={{name='id',type='numeric'}}}})
+    assert.is_true(result.ok)
+  end)
+
+  it('merges scalar SQL summaries without external sort or uniqueness facts',function()
+    local sql=[[
+      proc sql; create table work.check_1 as
+        select "CHECK_VALUE" as check, sum(amount) format=comma10.0 as order_sum from work.orders;
+      quit;
+      proc sql; create table work.check_2 as
+        select "CHECK_VALUE" as check, sum(amount) format=comma10.0 as paid_sum from work.orders;
+      quit;
+      data work.recon; merge work.check_1 work.check_2; by check; run;]]
+    local result=compile(sql)
+    assert.is_true(result.ok)
+    assert.matches('FULL OUTER JOIN',result.sql.python,1,true)
+    for _,extension in ipairs{' group by id',''} do
+      local multi=sql:gsub('as paid_sum from work.orders','as paid_sum from work.orders'..extension)
+      if extension=='' then multi=multi:gsub('sum%(amount%) format=comma10.0 as paid_sum','amount as paid_sum') end
+      diagnostic(compile(multi),'SEM-MERGE-UNIQUE','error')
+    end
+  end)
+
+  it('uses the wider character BY length while rejecting incompatible key types',function()
+    local src='data work.joined; merge a b; by id; run;'
+    local function run(mode,right)
+      return compile(src,{spark_fidelity=mode,observation_order={sorted_by={'id'},unique_by={'id'}},
+        schema_provider={['work.a']={{name='id',type='character',length=2}},['work.b']={right}}})
+    end
+    local wide={name='id',type='character',length=8}
+    local result=run('idiomatic',wide)
+    assert.is_true(result.ok)
+    diagnostic(result,'SEM-MERGE-KEY','warning')
+    assert.equals(8,result.semantic.output_schema['work.joined'][1].length)
+    diagnostic(run('strict',wide),'SEM-MERGE-KEY','error')
+    diagnostic(run('idiomatic',{name='id',type='numeric'}),'SEM-MERGE-KEY','error')
+  end)
+
+  it('warns on missing DROP names only and still applies valid exclusions',function()
+    local src='data work.x(drop=z); set orders(drop=amount absent); run;'
+    local result=compile(src)
+    assert.is_true(result.ok)
+    assert.equals(2,#result.diagnostics)
+    diagnostic(result,'SEM-PROJECTION','warning')
+    assert.equals(1,#result.semantic.output_schema['work.x'])
+    assert.equals('id',result.semantic.output_schema['work.x'][1].name)
+    diagnostic(compile(src,{spark_fidelity='strict'}),'SEM-PROJECTION','error')
+    for _,option in ipairs{'keep=z','rename=(z=k)','drop=id amount'} do
+      diagnostic(compile('data x; set orders('..option..'); run;'),'SEM-PROJECTION','error')
+    end
+  end)
+end)
+
+describe('Shared PySpark schema',function()
+  local columns=schema['work.orders']
+  local function compile(program,options)
+    options=options or {}
+    options.dialect='pyspark'
+    options.spark_schema='analytics'
+    options.spark_fidelity=options.spark_fidelity or 'idiomatic'
+    options.schema_provider=options.schema_provider or {['legacy.orders']=columns}
+    return compiler.transpile(program,options)
+  end
+
+  local pipeline=[[
+    data temp.orders; set sales.orders; output temp.orders; run;
+    proc sql;
+      create table reports.totals as select sum(amount) as total from work.orders;
+    quit;
+    data snapshot; set finance.totals; run;
+  ]]
+
+  it('shares permanent tables across librefs without colliding with WORK',function()
+    for _,profile in ipairs{'generic','minio-hive','minio-delta'} do
+      local result=compile(pipeline,{spark_profile=profile})
+      assert.is_true(result.ok,result.diagnostics[1] and result.diagnostics[1].message)
+      local tables=result.sql.output_manifest.tables
+      assert.same({'work','orders'},tables[1].name_parts)
+      assert.same({'analytics','totals'},tables[2].name_parts)
+      assert.same({'work','snapshot'},tables[3].name_parts)
+      local job=result.sql.python
+      assert.matches('`analytics`.`orders`',job,1,true)
+      for _,lib in ipairs{'sales','reports','finance','temp'} do
+        assert.is_nil(job:find(lib..'%.'))
+        assert.is_nil(job:find('`'..lib..'`',1,true))
+      end
+    end
+  end)
+
+  it('keeps TEMP and one-level outputs local with lazy WORK',function()
+    local result=compile(pipeline,{spark_lazy_work=true})
+    assert.is_true(result.ok,result.diagnostics[1] and result.diagnostics[1].message)
+    local job=result.sql.python
+    assert.matches('schema="analytics"',job,1,true)
+    assert.matches('io.read("analytics.orders")',job,1,true)
+    assert.matches('io.write(df_analytics_totals, "analytics.totals")',job,1,true)
+    assert.matches('df_snapshot = df_analytics_totals',job,1,true)
+    assert.matches('"orders": df_orders',job,1,true)
+    assert.equals(1,select(2,job:gsub('io%.write%(','')))
+  end)
+
+  it('maps order and schema metadata without changing the original maps',function()
+    local provider={['legacy.orders']=columns}
+    local result=compile([[
+      proc sort data=sales.orders; by id; run;
+      data mart.x; set other.orders; by id; if first.id; run;
+    ]],{schema_provider=provider,spark_fidelity='strict',
+      observation_order={['legacy.orders']={unique_by={'id'}}},
+      expected_schema={['reports.x']=columns}})
+    assert.is_true(result.ok,result.diagnostics[1] and result.diagnostics[1].message)
+    assert.is_nil(provider['analytics.orders'])
+    assert.is_table(result.semantic.output_schema['analytics.x'])
+  end)
+
+  it('retains macro members under a fixed destination schema',function()
+    local result=compile([[
+      %let lib=sales; %let src=orders; %let dest=copy;
+      data out.&dest.; set &lib..&src.; run;
+    ]],{retain_macros=true})
+    assert.is_true(result.ok)
+    assert.matches('"analytics." + sas_src',result.sql.python,1,true)
+    assert.matches('"analytics." + sas_dest',result.sql.python,1,true)
+  end)
+
+  it('rejects overwrites and conflicting metadata after mapping',function()
+    for _,src in ipairs{
+      'data dst.orders; set sales.orders; run;',
+      'data a.x; set sales.orders; run; data b.x; set sales.orders; run;',
+      'proc sql; create table a.orders as select * from b.orders; quit;'
+    } do
+      local result=compile(src)
+      assert.is_false(result.ok)
+      assert.equals('SEM-OVERWRITE',result.diagnostics[1].code)
+    end
+    local result=compile('data x; set a.orders; run;',{
+      schema_provider={['a.orders']=columns,['b.orders']={{name='other',type='numeric'}}}})
+    assert.is_false(result.ok)
+    assert.equals('SEM-SCHEMA-COLLISION',result.diagnostics[1].code)
+  end)
+
+  it('requires a single permanent schema identifier',function()
+    for _,name in ipairs{'work','TEMP','','x.y','a;drop'} do
+      assert.has_error(function() compiler.new({dialect='pyspark',spark_schema=name}) end)
+    end
+  end)
+end)
+
+describe('Idiomatic INPUT conversions',function()
+  local function convert(body,opts)
+    opts=opts or {}
+    opts.dialect='pyspark'
+    opts.spark_fidelity=opts.spark_fidelity or 'idiomatic'
+    opts.schema_provider={['data.order']={
+      {name='ID',type='character',length=15,format='$15.',informat='$15.',label='Order ID'},
+      {name='AMOUNT',type='numeric'},{name='STATE',type='character',length=2}}}
+    return compiler.transpile('data work.order; set data.order; '..body..' run;',opts)
+  end
+
+  it('replaces just the converted column in a lazy job',function()
+    local r=convert('ID = INPUT(ID,8.);',{spark_native_inputs=true,spark_lazy_work=true,
+      spark_code_style='clean',spark_rounding='idiomatic',spark_arithmetic='idiomatic'})
+    assert.is_true(r.ok)
+    local job=r.sql.python
+    assert.matches('df_order = df_data_order.withColumn("ID", SAS.input(F.col("ID"), "8."))',job,1,true)
+    for _,text in ipairs{'.select','AMOUNT','STATE','F.expr','.cast('} do
+      assert.is_nil(job:find(text,1,true),text)
+    end
+    local out=r.semantic.output_schema['work.order']
+    assert.same({name='ID',type='numeric',length=8,varnum=1,label='Order ID'},out[1])
+    assert.equals('AMOUNT',out[2].name)
+    assert.equals('STATE',out[3].name)
+  end)
+
+  it('keeps previous reads as text and later expressions numeric',function()
+    local r=convert('before=ID; ID=input(ID,comma12.2); after=ID+1;')
+    assert.is_true(r.ok,r.diagnostics[1] and r.diagnostics[1].message)
+    local job=r.sql.python
+    assert.matches('SAS.input(F.col("ID"), "COMMA12.2")',job,1,true)
+    assert.matches('.withColumns({',job,1,true)
+    assert.is_nil(job:find('.select',1,true))
+    local out=r.semantic.output_schema['work.order']
+    assert.equals('character',out[4].type)
+    assert.equals('numeric',out[5].type)
+  end)
+
+  it('uses the same helper for new columns and retains explicit subsets',function()
+    local r=convert('parsed=input(ID,anydtdte15.); keep ID parsed;',{
+      datestyle='DMY',yearcutoff=1950})
+    assert.is_true(r.ok)
+    assert.matches('.select(',r.sql.python,1,true)
+    assert.matches('SAS.input(F.col("ID"), "ANYDTDTE15.", datestyle="DMY", yearcutoff=1950)',r.sql.python,1,true)
+    assert.equals(2,#r.semantic.output_schema['work.order'])
+  end)
+
+  it('keeps strict typing and rejects ambiguous type changes',function()
+    assert.is_false(convert('ID=input(ID,8.);',{spark_fidelity='strict'}).ok)
+    for _,body in ipairs{'if amount then ID=input(ID,8.);','ID=42;','ID=input(STATE,8.);','ID=input(ID,99.);'} do
+      assert.is_false(convert(body).ok,body)
     end
   end)
 end)

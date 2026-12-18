@@ -2214,12 +2214,14 @@ function M.dataframe(graph, ctx, tables)
     end
     return names,projection,bindings
   end
+  local native_inputs={}
   local function relation(n,expected)
     if n.kind=='Scan' then
       transform('source',python.input(ctx,n.dataset,table_name(d,n.dataset)))
       local fields,bindings={},{}
       for i,c in ipairs(n.columns) do
         local physical=c.source_name or c.name
+        if ctx.options.spark_native_inputs then native_inputs[c.version_id]=true end
         local alias=clean and physical or p:alias(c.version_id)
         fields[i]=clean and quote(d,physical) or quote(d,physical)..' AS '..quote(d,alias)
         bindings[c.version_id]=alias
@@ -2382,7 +2384,13 @@ function M.dataframe(graph, ctx, tables)
   for i,c in ipairs(project.columns) do
     local expr=p:ref(state,c.version_id,project)
     if not expr then return end
-    fields[i]=spark_output.field(d,expr,tables[1].columns[i])
+    local output=tables[1].columns[i]
+    if native_inputs[c.version_id] then
+      local alias=quote(d,output.name)
+      fields[i]=expr==alias and expr or expr..' AS '..alias
+    else
+      fields[i]=spark_output.field(d,expr,output)
+    end
   end
   select(fields)
   if unsupported then return end

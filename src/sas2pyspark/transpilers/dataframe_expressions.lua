@@ -194,7 +194,15 @@ emit=function(node,ctx,resolve)
   elseif kind=='call' then
     local id=node.function_id
     local spec=node.resolved_signature
-    if id=='SAS_RESIZE' and spec and spec.binary then
+    if id=='INPUT' and ctx.options.spark_fidelity=='idiomatic' and spec and spec.family then
+      local value=emit(node.args[1],ctx,resolve)
+      if not value then return end
+      local fmt=spec.family..spec.width..'.'..(spec.decimals>0 and spec.decimals or '')
+      local args={value,literal(fmt)}
+      if spec.datestyle and spec.datestyle~='MDY' then args[#args+1]='datestyle='..literal(spec.datestyle) end
+      if spec.yearcutoff and spec.yearcutoff~=1926 then args[#args+1]='yearcutoff='..spec.yearcutoff end
+      return python.call('SAS.input',args)
+    elseif id=='SAS_RESIZE' and spec and spec.binary then
       local value=emit(node.args[1],ctx,resolve)
       if value then return python.call('SAS.fixed_bytes',{value,tostring(spec.length)}) end
     elseif digests[id] or id=='PUT' and spec and (spec.family=='HEX' or spec.family=='$HEX') then

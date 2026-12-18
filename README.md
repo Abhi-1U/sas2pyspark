@@ -489,6 +489,39 @@ keys uses a null-safe join and checks undeclared lookup uniqueness. Other
 shapes can use the existing DataFrame and Spark SQL paths. SQL fallbacks
 retain their stricter expression semantics. See the [SHOP examples](examples/shop_idiomatic/README.md).
 
+#### Use one schema for permanent tables
+
+Pass `--spark-schema analytics` (Lua option `spark_schema='analytics'`) to
+map every permanent SAS library to the same Spark schema. Without this
+option the compiler keeps the original library names.
+
+| SAS table | Spark name with this option |
+| --- | --- |
+| `sales.orders`, `finance.orders` | `analytics.orders` |
+| `reports.totals` | `analytics.totals` |
+| `work.orders`, `temp.orders`, `orders` | `work.orders` |
+
+Use both options below to keep temporary tables local and store only
+permanent tables in the catalog.
+
+```sh
+lua cli/sas2pyspark -i program.sas -s schema.csv -t pyspark \
+  --spark-schema analytics --spark-lazy-work -o job.py
+```
+
+With this combination, `run(spark)` reads permanent inputs directly from
+`analytics`. Explicit input and output mappings still take precedence.
+Supply external WORK inputs through `inputs`. Without `--spark-lazy-work`,
+the selected profile reads and writes temporary tables in the `work` schema.
+
+Schema, observation order, transpose domain and verification files can use
+the original or mapped library names. Supply one definition per mapped
+table in each file. Metadata callbacks receive mapped names. The compiler
+checks for conflicting definitions and repeated destinations after mapping.
+Configure partition layouts by the physical Spark name. With retained
+macros, the library is fixed at compile time and member substitutions
+can still be runtime parameters.
+
 #### Keep WORK datasets lazy
 
 Use `--spark-lazy-work` (Lua option `spark_lazy_work=true`) to compose DATA
@@ -533,7 +566,8 @@ spark-submit job.py \
 ```
 
 - Input keys are case-insensitive. `orders` and `WORK.ORDERS` are equivalent.
-  An unmapped external input raises an error. DataFrame inputs are used directly.
+  An unmapped external input raises an error unless it is a permanent table
+  with `--spark-schema`. DataFrame inputs are used directly.
 - One-level and WORK outputs stay local to each invocation. The return value is
   a dictionary of WORK results keyed by lowercase member name and a list of
   query DataFrames in SAS order. Spark SQL accepts DataFrames as query inputs.
@@ -552,9 +586,9 @@ See the [generated job](examples/native_inputs/lazy.py) and
 
 #### Trust matching Spark inputs
 
-When an upstream Spark job supplies tables matching the schema CSV exactly,
-use `--spark-fidelity idiomatic --spark-native-inputs` (Lua option
-`spark_native_inputs=true`). The compiler still needs ordered metadata.
+`--spark-fidelity idiomatic` now assumes upstream Spark tables match the
+schema CSV. Use `--no-spark-native-inputs` (Lua option `spark_native_inputs=false`)
+to restore explicit projections and casts. The compiler still needs ordered metadata.
 Spark must supply the same column names, order and types, including DOUBLE
 for SAS numeric and STRING for character. This contract is unchecked.
 Unexpected columns can flow through to outputs.
@@ -563,6 +597,24 @@ Simple DATA steps reuse the input DataFrame or apply `withColumn` or
 `withColumns` for changed fields. Explicit subsets and renames keep a
 projection. Eligible PROC SQL queries preserve wildcards such as `t1.*`.
 Computed fields and more complex plans can still require casts.
+
+For a single SET input, idiomatic mode treats an unconditional
+`ID = INPUT(ID,8.);` as a replacement of the character column with a
+numeric column. With native inputs and an unchanged column list, the
+generated job uses the reusable Spark Column helper in `sas_runtime.functions`.
+
+```python
+df_order = df_data_order.withColumn("ID", SAS.input(F.col("ID"), "8."))
+```
+
+The informat reads the first eight characters. Invalid numbers become
+null, and subsequent steps see a DOUBLE. Use a wider informat for longer
+IDs. Strict mode keeps the SAS variable type fixed. Explicit KEEP, DROP
+and RENAME options can still require a projection.
+
+In idiomatic mode, unknown names in DROP lists produce a `SEM-PROJECTION`
+warning. The compiler drops the known columns and ignores the missing ones.
+Unknown KEEP and RENAME columns still cause errors.
 
 In idiomatic PROC SQL joins, the generated code qualifies columns by table
 name when the member names are unique. For example, both `T1.*` and `T3.*`
@@ -972,6 +1024,12 @@ as FIRST., LAST., LAG and _N_. It emits no table write for the sort itself.
 A program containing only this sort produces no executable SQL. Independent
 Spark reads still need an explicit ORDER BY.
 
+BY can follow statements that use `FIRST.` and `LAST.` after SET or MERGE.
+In idiomatic mode, ordinary SET boundary flags can use the declared sort
+keys alone. Without a verified sequence, `SEM-BY-TIES` warns that Spark
+can choose different first and last rows among ties. BY NOTSORTED, LAG,
+running totals and other sequence-dependent operations still need order evidence.
+
 When BY keys can tie, supply a verified observation sequence for operations
 that depend on which row comes first. The compiler can also use a declared
 unique key covered by the sort keys. A single SET with implicit output can
@@ -1061,6 +1119,12 @@ from definitions in the source. Definitions and variable names are
 case-insensitive. Calls bind positional or named arguments and defaults,
 substitute references such as `&name.`, and can call other macros from
 their bodies. The expanded SAS is then compiled as one program.
+
+PySpark skips SAS `LIBNAME` statements before macro substitution, including
+those inside macro bodies. Paths and connection options in these statements
+do not need to resolve. A reference such as `set sales.orders;` still reads
+the Spark catalog table `sales.orders`. Macro references in table names and
+other executable statements must still resolve.
 
 #### Keep %LET values in generated PySpark
 
@@ -1591,7 +1655,13 @@ applies the left-side filter.
 Each input can supply a temporary numeric `IN=` flag for presence in the BY
 group. Both inputs require matching BY column types and sort metadata. An earlier
 `PROC SORT ... OUT=...` in the same program supplies its BY metadata.
-The right input must be declared unique under SAS key equality through
+An ungrouped PROC SQL aggregate without remerge produces at most one row,
+so it satisfies both sort and uniqueness requirements for any existing key.
+In idiomatic mode, unequal character BY lengths produce a `SEM-MERGE-KEY`
+warning and use the wider length. This preserves values that SAS may truncate
+to the first input's width. Numeric and character keys cannot be mixed.
+
+For other inputs, declare right-side uniqueness under SAS key equality through
 `unique_by`. PROC SORT carries declared source uniqueness through projections
 that retain every column in the unique key.
 The workspace CLI can also check right-side uniqueness at execution on Spark

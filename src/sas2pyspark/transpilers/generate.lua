@@ -301,7 +301,7 @@ function M.emit(ir, ctx)
     bundle.macro_parameters=macro_parameters.new()
     bundle.macro_parameters.lets=ir.lets
     if ctx.options.spark_lazy_work then
-      bundle.macro_parameters.lazy_work={used={},inputs={},outputs={},reads={},work={}}
+      bundle.macro_parameters.lazy_work={schema=ctx.options.spark_schema,used={},inputs={},outputs={},reads={},work={}}
     end
   end
   local manifest_positions={}
