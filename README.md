@@ -1002,7 +1002,7 @@ sorted observations uniquely.
 
 | Procedure | Spark output |
 | --- | --- |
-| SORT | `DATA=`, optional `OUT=`, ordinary `BY` or `BY _ALL_`, and stable `NODUPKEY`, `NODUP` or `NODUPRECS`. NODUPKEY keeps the first row per key. NODUP compares adjacent records in sorted order. Optional `DUPOUT=` stores removed observations. `TAGSORT` emits a warning. |
+| SORT | `DATA=`, optional `OUT=`, ordinary `BY` or `BY _ALL_`, and stable `NODUPKEY`, `NODUP` or `NODUPRECS`. With a verified sequence, NODUPKEY keeps the first row per key. NODUP compares adjacent records in sorted order. Optional `DUPOUT=` stores removed observations. `TAGSORT` emits a warning. |
 | RANK | Native Spark ranking with BY groups, multiple numeric columns, four tie policies, descending order, GROUPS=, PERCENT, FRACTION and NPLUS1. |
 | MEANS and SUMMARY | Explicit `VAR` and `OUTPUT OUT=` with optional BY, CLASS, NWAY, and MISSING. Provide output names for N, NMISS, SUM, MEAN, MIN, MAX, STD, VAR, and MEDIAN. With no explicit output statistics, the table includes default statistics under `_STAT_`. The table includes `_TYPE_` and `_FREQ_`. |
 | FREQ | One one-way or two-way `TABLES` request with `OUT=`; COUNT and PERCENT, optional MISSING and cross-tab OUTPCT. |
@@ -1095,8 +1095,29 @@ or reassigning the sequence in a materialized intermediate table loses that
 evidence. Without a deterministic order, dependent steps can raise
 `SEM-ORDER-REQUIRED`.
 
+In idiomatic PySpark, `NODUPKEY` without observation metadata warns with
+`SEM-SORT-TIES`. For ordinary native deduplication into a new target, Spark can
+select any survivor using `dropDuplicates`. SAS character keys are compared
+after trimming trailing blanks and treating nulls as blanks. For `DUPOUT=`,
+a shared window ranks rows by input values in column order. This produces
+complementary outputs, but the survivor can differ from the first SAS row.
+Supply `--observation-order` when that choice matters. Strict mode and
+adjacent-record deduplication still require a verified sequence.
+
+In idiomatic mode a conditional `DELETE` outside a counted loop filters
+observations at that point in the DATA step. When a step fails, dependent
+steps report `SEM-BLOCKED` with the original failure line.
+
+The compiler can follow unique keys through a left-preserving MERGE and
+an ordered SQL lookup with a unique right key. A counted loop with one
+OUTPUT site extends the input sequence with the loop index when both
+survive the projection. For a numeric BY key, a zero reset on FIRST.,
+a sum statement and an output on LAST. can become a grouped sum. An
+assignment from the last iteration can use `max_by` or `min_by` on the
+index. More complex cases use the existing ordered execution path.
+
 In-place `NODUPKEY`, `NODUP` and `NODUPRECS` change the rows. They require
-a verified sequence and either PySpark's `minio-delta` profile or the Iceberg
+either PySpark's `minio-delta` profile or the Iceberg
 provider with `spark_output_policy='replace'`. With `DUPOUT=`, rejected rows
 are written before the source is replaced. These are two separate writes.
 Use a distinct `OUT=` for Parquet or Hive deduplication, for dataset options
@@ -1110,7 +1131,7 @@ proc sort data=orders out=unique_orders nodupkey dupout=duplicate_orders;
 run;
 ```
 
-Supply a verified input sequence as described above. For a key with three
+With a verified input sequence as described above, for a key with three
 observations, the first goes to `unique_orders` and the other two go to
 `duplicate_orders`. With `NODUP` or `NODUPRECS`, only adjacent matching
 records in the sorted stream are removed. Both outputs support their own
@@ -1118,8 +1139,8 @@ records in the sorted stream are removed. Both outputs support their own
 from both the input and the survivor target. A duplicate table with no matches still
 has the projected schema.
 
-In a generated PySpark job, the two DataFrames share a persisted window
-result that is released after the writes. Standalone SQL and generic Iceberg
+The generated PySpark branches share a ranked DataFrame. The non-lazy
+SQL window path persists it until both writes finish. Standalone SQL and generic Iceberg
 replacement use separate statements. The writes are independent. After
 `run(spark)`, read the named output directly or reference it in a later SAS step.
 
@@ -1487,6 +1508,22 @@ The Delta comparison suite checks that both copies agree.
 | Character output | Character widths, $CHAR, $UPCASE and $HEX. |
 | Input | Numeric widths, BEST, COMMA, COMMAX, DOLLAR, PERCENT, character widths, calendar dates including MONYY, TIME, DATETIME and common ANYDTDTE forms. |
 
+Idiomatic PySpark additionally accepts `B8601DA8.` for both INPUT and PUT.
+Additional PUT formats include `YEAR2.`, `YEAR4.`, `JULIAN5.`, `JULIAN7.`,
+`JULDAY3.`, `YYMM5.`–`YYMM7.` and `MMYY5.`–`MMYY7.`.
+For example, `put(day, yymmn6.)` returns `202402` for 29 February 2024.
+The table lists the supported widths for separator suffixes.
+
+| Families | N (no separator) | B (space), C (colon), D (dash), P (period), S (slash) |
+| --- | --- | --- |
+| YYMM, MMYY | 4, 6 | 5, 7 |
+| YYMMDD, MMDDYY, DDMMYY | 6, 8 | 8, 10 |
+
+The shorter width uses a two-digit year. The additional separator formats
+are for display. Existing informats such as `DATE9.` and `YYMMDDN8.` still
+parse dates into SAS days since 1960. Deploy the matching `sas_runtime`
+for generated Python jobs.
+
 PERCENT rounds at two extra decimal places before shifting the decimal point.
 The [PERCENT informat](https://support.sas.com/documentation/cdl/en/leforinforref/64790/HTML/default/n04gd7u98i0arzn17562whq5tow2.htm)
 scales values with a percent sign. For example, `28.5%` reads as `0.285` and
@@ -1726,6 +1763,21 @@ that compare equal in SAS. Lua callers can enable this with
 `check_merge_uniqueness=true`. BY sort metadata is still required.
 Non-BY columns must have distinct names across inputs. If both tables carry
 an import sequence column, omit it from the right input projection or rename it.
+
+### Quiet INPUT conversions and PROC SQL column lengths
+
+In DATA steps and PROC SQL, `sas2pyspark` accepts `?` and `??` before an
+INPUT informat, as in `input(strip(Deposit_Txt), ?? best12.)`. Invalid
+numeric or date text produces a missing value that you can test with
+`missing()`. Spark does not maintain the SAS invalid-data log or the
+automatic `_ERROR_` flag, so both modifiers use the same conversion.
+
+For Spark and PySpark, a PROC SQL SELECT item can specify a character
+width in bytes, for example
+`coalescec(b.Region, 'Unknown') as Region length=10`. Spark clips complete
+UTF-8 characters to fit, pads with spaces, and carries the width into
+subsequent steps. You can combine `LENGTH=` with `FORMAT=` before or after
+`AS name`. Numeric columns support `LENGTH=8`.
 
 ### PROC SQL formats, computed groups, and summary remerge
 

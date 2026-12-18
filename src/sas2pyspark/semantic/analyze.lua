@@ -92,6 +92,11 @@ local function dataset(node, ctx, allow_options)
   return existing and existing.name or name
 end
 local function columns_for(name, node, ctx)
+  local failed=ctx.failed and ctx.failed[symbols.dataset_key(name)]
+  if failed then
+    ctx.blocked_by=failed
+    reject(node,'SEM-BLOCKED','Skipping step because '..name..' depends on the failed step at line '..failed)
+  end
   local cached = ctx.outputs[symbols.dataset_key(name)]
   if cached then return cached.columns end
   local provider = ctx.options.schema_provider
@@ -925,12 +930,22 @@ local function sort_statement(ast,ctx)
   local synthetic=metadata.synthetic_key or
     metadata.synthetic==true and type(metadata.key)=='string' and metadata.key
   if mode then
-    if #sequence==0 then
+    if #sequence==0 and mode=='key' and ctx.options.spark_fidelity=='idiomatic'
+        and not (metadata.sequence or metadata.key) then
+      plan.unordered_key=true
+      plan.input_width=#source_columns
+      plan.tie_columns={}
+      ctx.report({code='SEM-SORT-TIES',severity='warning',span=ast.span,
+        message='NODUPKEY on '..source..' has no observation sequence. '..(duplicates and
+          'Ranking by row values for DUPOUT' or 'Spark may keep any matching row')..
+          ' instead of the first SAS observation. Supply --observation-order for stable SAS selection.'})
+    elseif #sequence==0 then
       reject(ast,'SEM-ORDER-REQUIRED','Sort deduplication requires a verified input observation sequence for '..source..
         ' (CLI: --observation-order)')
+    else
+      plan.stable_sequence={order_by=sequence,unique=true,nonnull=true,represents_input_order=true}
+      plan.dedup_first_in_input_order=true
     end
-    plan.stable_sequence={order_by=sequence,unique=true,nonnull=true,represents_input_order=true}
-    plan.dedup_first_in_input_order=true
     plan.nodupkey=mode=='key'
     plan.nodupkey_partition_validated=plan.nodupkey
     if mode=='record' then
@@ -970,6 +985,10 @@ local function sort_statement(ast,ctx)
       direction=key.descending and 'DESC' or 'ASC',
       partition_type=col.type,
       character_length=col.type.kind=='character' and col.type.length or nil}
+  end
+  if plan.unordered_key then
+    -- Use all physical values to break DUPOUT ties, including untrimmed keys.
+    for i,col in ipairs(input) do plan.tie_columns[i]=col.source_name end
   end
   local function output(ref,branch)
     local columns=projection(input,dataset_options(ref,ctx,true),ref,ctx)
@@ -1057,7 +1076,8 @@ local function source_order(input,scope,node,ctx,sort_keys)
     for _,term in ipairs(sequence) do
       local col=scope[term.name:lower()]
       if not col then reject(node,'SEM-ORDER-REQUIRED','Keep the inherited sequence columns from '..input.name) end
-      order.keys[#order.keys+1]={version_id=col.version_id,type=col.type,descending=term.descending}
+      order.keys[#order.keys+1]={version_id=col.version_id,type=col.type,descending=term.descending,
+        loop_index=term.loop_index}
     end
     return order
   end
@@ -1147,6 +1167,83 @@ local function spark_procedure(ast,ctx)
       return {{name=col.source_name or col.name,type=col.type}}
     end,
   })
+end
+
+-- A left-preserving MERGE with a unique lookup emits at most one row per
+-- left observation per destination when each has a single OUTPUT site.
+local function inherit_merge_keys(step,outputs,ctx)
+  local fields,sites={},{}
+  for _,field in ipairs(step.merge.fields) do
+    if field.left then fields[field.target.version_id]=field.target end
+  end
+  for _,st in ipairs(step.statements) do
+    if st.kind=='counted_loop' then return end
+    if st.kind=='output' then
+      if #st.targets==0 then return end
+      for _,target in ipairs(st.targets) do
+        if sites[target] then return end
+        sites[target]=st
+      end
+    end
+  end
+  local left=step.inputs[1]
+  for _,out in ipairs(outputs) do
+    local site=sites[out.name]
+    local versions=site and column_index(site.output_versions)
+    local mapped={}
+    for _,col in ipairs(out.columns) do
+      local field=fields[col.version_id]
+      if field and (not versions or versions[field.name:lower()] and versions[field.name:lower()].version_id==field.version_id) then
+        mapped[(field.source_name or field.name):lower()]=col.name
+      end
+    end
+    local keys={}
+    for _,key in ipairs(unique_keys(order_metadata(left.name,left,ctx))) do
+      local names={}
+      for i,name in ipairs(key) do
+        if not mapped[name:lower()] then break end
+        names[i]=mapped[name:lower()]
+      end
+      if #names==#key then keys[#keys+1]=names end
+    end
+    if #keys>0 then out.inherited_order={unique_by=keys} end
+  end
+end
+
+-- A single OUTPUT inside a non-nested counted loop extends a proven input
+-- sequence by the loop index. Never infer order from a physical Spark scan.
+local function inherit_loop_order(step,outputs,ctx)
+  if #outputs~=1 then return end
+  local loop
+  for _,st in ipairs(step.statements) do
+    if st.kind=='output' then return end
+    if st.kind=='counted_loop' then
+      if loop or #st.outputs~=1 then return end
+      loop=st
+    end
+  end
+  if not loop then return end
+  local increment=loop.increment
+  local descending=increment.kind=='unary' and increment.operator=='-'
+  if descending then increment=increment.operand end
+  if increment.kind~='literal' or increment.macro_parts then return end
+  for _,op in ipairs(loop.body) do if op.kind=='counted_loop' then return end end
+  inherit_set_order(step.inputs[1],outputs,ctx)
+  local out=outputs[1]
+  local inherited=out.inherited_order
+  out.inherited_order=nil
+  if not inherited or not inherited.sequence then return end
+  for _,col in ipairs(out.columns) do
+    for _,field in ipairs(loop.fields) do
+      if field.index and field.final.version_id==col.version_id then
+        local keys,names=inherited.sequence,{}
+        keys[#keys+1]={name=col.name,descending=descending or increment.value<0,loop_index=true}
+        for i,key in ipairs(keys) do names[i]=key.name end
+        out.inherited_order={sequence=keys,sorted_by=keys,unique_by={names}}
+        return
+      end
+    end
+  end
 end
 
 local function spark_data_step(ast,ctx)
@@ -1730,9 +1827,24 @@ local function spark_data_step(ast,ctx)
   local function not_condition(guard)
     return {kind='unary',operator='not',operand=guard,type=boolean,span=guard.span}
   end
+  local function subset(st,condition)
+    for _,sum in pairs(sums) do
+      if sum.reset and not sum.done then
+        reject(st,'SEM-SUM-RESET','Subsetting IF cannot intervene between an accumulator reset and its sum statement')
+      end
+    end
+    for _,carry in pairs(retained) do
+      if carry.reset and not carry.updated then
+        reject(st,'SEM-RETAIN-UPDATE','Subsetting IF cannot intervene between a retained reset and its update')
+      end
+    end
+    step.statements[#step.statements+1]={kind='subset_if',span=st.span,test=condition}
+  end
   local conditional
   local function guarded_statement(st,guard,body)
     if st.kind=='Assignment' then assignment(st,guard,nil,body)
+    elseif not body and st.kind=='DeleteStatement' and ctx.options.spark_fidelity=='idiomatic' then
+      subset(st,not_condition(guard))
     elseif st.kind=='OutputStatement' then output(st,guard,body)
     elseif st.kind=='IfStatement' then conditional(st,body,guard)
     elseif st.kind=='DoBlock' then
@@ -1744,7 +1856,9 @@ local function spark_data_step(ast,ctx)
   conditional=function(st,body,parent)
     local yes,no=st.then_branch,st.else_branch
     local guard=test(st.condition)
-    if not parent and yes.kind=='Assignment' and not yes.subscript and
+    if not body and not parent and not no and yes.kind=='DeleteStatement' and ctx.options.spark_fidelity=='idiomatic' then
+      subset(yes,not_condition(guard))
+    elseif not parent and yes.kind=='Assignment' and not yes.subscript and
         (not no or no.kind=='Assignment' and not no.subscript and yes.target.key==no.target.key) then
       assignment(yes,guard,no,body)
     elseif not parent and yes.kind=='OutputStatement' and (not no or no.kind=='OutputStatement') then
@@ -2273,17 +2387,7 @@ local function spark_data_step(ast,ctx)
         ctx.prx_capture={handle=position.args[1],source=position.args[2]}
       end
     elseif st.kind=='SubsettingIf' then
-      for _,sum in pairs(sums) do
-        if sum.reset and not sum.done then
-          reject(st,'SEM-SUM-RESET','Subsetting IF cannot intervene between an accumulator reset and its sum statement')
-        end
-      end
-      for _,carry in pairs(retained) do
-        if carry.reset and not carry.updated then
-          reject(st,'SEM-RETAIN-UPDATE','Subsetting IF cannot intervene between a retained reset and its update')
-        end
-      end
-      step.statements[#step.statements+1]={kind='subset_if',span=st.span,test=test(st.condition)}
+      subset(st,test(st.condition))
     elseif st.kind=='WhereStatement' then
       if where then reject(st,'SEM-WHERE','Combining multiple WHERE statements is unsupported') end
       where=st
@@ -2502,6 +2606,9 @@ local function spark_data_step(ast,ctx)
   end
   if single_set_schema and not explicit then
     inherit_set_order(step.inputs[1],visible,ctx)
+  elseif ctx.options.spark_fidelity=='idiomatic' then
+    if single_set_schema then inherit_loop_order(step,visible,ctx)
+    elseif step.merge and step.merge.left_only then inherit_merge_keys(step,visible,ctx) end
   end
   step.final_versions=order
   return step,nil,nil,records and {} or visible
@@ -2538,6 +2645,7 @@ local function sql_statement(st,ctx)
     selected[#selected+1]={name=out,type=col.type,attributes=attributes}
   end
   for _,item in ipairs(q.items) do
+    if item.length then reject(item,'SEM-SQL-LENGTH','SELECT LENGTH= requires Spark or PySpark') end
     local expr=item.expression
     if expr.kind=='Star' and not item.alias and not item.format then
       for _,col in ipairs(schema) do project(col,nil,item) end
@@ -2631,6 +2739,48 @@ local function clean_calculated(plan,cols,sources,referenced)
   return {kind='select',columns=final,from={query=plan,alias='calculated_values'},order_by=order_by}
 end
 
+-- ORDER BY on a projected unique key supplies logical order even if the
+-- physical write skips sorting. Only key-preserving equijoins qualify.
+local function sql_order(plan,cols,relations,ctx)
+  if not plan.from or not relations[1] or #(plan.order_by or {})==0 then return end
+  for i,join in ipairs(plan.joins) do
+    local on,right=join.on,relations[i+1]
+    local how=join.type:lower()
+    if (how~='left' and how~='inner') or not on or on.operator~='=' or
+        not on.left.column_id or not on.right.column_id then return end
+    local a,b=on.left.column_id,on.right.column_id
+    if a:sub(1,#right.prefix)==right.prefix then a,b=b,a end
+    if a:sub(1,#right.prefix)==right.prefix then return end
+    local unique=false
+    for _,key in ipairs(unique_keys(order_metadata(right.name,join,ctx))) do
+      if #key==1 and b==right.prefix..key[1]:lower() then unique=true end
+    end
+    if not unique then return end
+  end
+  local projected,ordered,terms={},{},{}
+  for i,field in ipairs(plan.columns) do
+    if field.expr.column_id then projected[field.expr.column_id]=cols[i].name end
+  end
+  for i,item in ipairs(plan.order_by) do
+    local id=(item.semantic_expr or item.expr).column_id
+    if not projected[id] then return end
+    ordered[id]=true
+    terms[i]={name=projected[id],descending=item.direction=='desc'}
+  end
+  local left=relations[1]
+  for _,key in ipairs(unique_keys(order_metadata(left.name,plan,ctx))) do
+    local names={}
+    for i,name in ipairs(key) do
+      local id=left.prefix..name:lower()
+      if not ordered[id] then break end
+      names[i]=projected[id]
+    end
+    if #names>0 and #names==#key then
+      return {sorted_by=terms,sequence=terms,unique_by={names}}
+    end
+  end
+end
+
 local function spark_sql_statement(st,ctx,noprint)
   local target=st.kind=='CreateTableAs' and dataset(st.name,ctx) or nil
   local function path(name)
@@ -2677,6 +2827,7 @@ local function spark_sql_statement(st,ctx,noprint)
       check(q.from[1])
       for _,join in ipairs(q.joins) do check(join.table) end
     end
+    local relations={}
     local function relation(src)
       if src.kind~='TableReference' or #src.dataset_options>0 then
         reject(src,'SEM-SQL-SOURCE','Expected a named table without dataset options')
@@ -2692,6 +2843,7 @@ local function spark_sql_statement(st,ctx,noprint)
       local qualifier=use_members and name:match('[^.]+$') or alias
       local binding={by_name={},columns={}}
       qualified[key]=binding
+      relations[#relations+1]={name=name,prefix=key..'.'}
       for _,col in ipairs(columns_for(name,src,ctx)) do
         local colkey=col.name:lower()
         local entry={kind='identifier',identifier={identifier={name=col.source_name or col.name},
@@ -2879,6 +3031,16 @@ local function spark_sql_statement(st,ctx,noprint)
       local name=alias and spelling(alias,ctx.options) or value.output_name or ('_col'..(#cols+1))
       local key=name:lower()
       if name=='' or name:find('%z') or aliases[key] then reject(item,'SEM-SQL-COLUMN','Invalid or duplicate output column '..name) end
+      if item.length then
+        if value.type.kind=='character' and value.type.semantic_kind~='digest' then
+          if item.length<1 or item.length>32767 then
+            reject(item,'SEM-SQL-LENGTH','Character LENGTH must be between 1 and 32767 bytes')
+          end
+          value=character_width(item,value,item.length,'SAS_CHAR_PAD')
+        elseif value.type.kind~='numeric' or item.length~=8 then
+          reject(item,'SEM-SQL-LENGTH','Expected a character column or numeric LENGTH=8')
+        end
+      end
       aliases[key]={name=name,expr=value}
       local id=value.identifier and value.identifier.identifier
       local attributes=with_format(value.attributes,item.format)
@@ -2890,7 +3052,7 @@ local function spark_sql_statement(st,ctx,noprint)
     for _,item in ipairs(q.items) do
       local node=item.expression
       local wildcard
-      if not item.alias and not item.format then
+      if not item.alias and not item.format and not item.length then
         if node.kind=='Star' then
           wildcard=sources
         elseif node.kind=='ColumnReference' and #node.parts==2 and node.parts[2].kind=='Wildcard' then
@@ -3007,6 +3169,10 @@ local function spark_sql_statement(st,ctx,noprint)
         #q.group_by==0 and not q.having and not q.into and #q.from==1 then
       plan=clean_calculated(plan,cols,sources,projection_references)
     end
+    local ordering
+    if ctx.options.spark_fidelity=='idiomatic' and not has_aggregate and #plan.group_by==0 then
+      ordering=sql_order(plan,cols,relations,ctx)
+    end
     for _,o in ipairs(plan.order_by) do o.semantic_expr=nil end
     if not has_aggregate then
       if plan.having then reject(q,'SEM-SQL-GROUP','HAVING without a summary aggregate is unsupported') end
@@ -3024,14 +3190,14 @@ local function spark_sql_statement(st,ctx,noprint)
       end
       plan.group_by={}
     end
-    return plan,cols,has_aggregate and not ungrouped and #q.group_by==0
+    return plan,cols,has_aggregate and not ungrouped and #q.group_by==0,ordering
   end
-  local plan,cols,singleton=query(target and st.query or st)
+  local plan,cols,singleton,ordering=query(target and st.query or st)
   local capture=st.into and st.into.runtime_binding
   if capture then ctx.runtime_bindings[capture]=cols[1].type end
   return {kind='proc',proc_kind='sql',plan=plan,span=st.span,output_target=target and path(target),
     macro_capture=capture,macro_capture_name=st.into and st.into.name.key,noprint=noprint},target,cols,
-    target and {{name=target,columns=cols,singleton=singleton}} or nil
+    target and {{name=target,columns=cols,singleton=singleton,inherited_order=ordering}} or nil
 end
 
 -- Metadata files can still use the SAS libraries they were exported from.
@@ -3067,14 +3233,43 @@ function M.analyze(ast,context)
   local diagnostics={}
   ctx.report=function(d) diagnostics[#diagnostics+1]=d end
   if ctx.options.spark_schema then map_metadata(ctx.options,ctx.report,ast.span) end
+  -- Failed producers shadow stale CSV entries, including permanent outputs.
+  -- Propagate the first failing line through subsequent dependent steps.
+  if ctx.options.spark_fidelity=='idiomatic' then ctx.failed={} end
+  local function mark_failed(node,line)
+    local function mark(ref)
+      local ok,name=pcall(dataset,ref,ctx,true)
+      if ok then ctx.failed[symbols.dataset_key(name)]=line end
+    end
+    if node.kind=='DataStep' then
+      for _,ref in ipairs(node.outputs) do mark(ref) end
+    elseif node.kind=='CreateTableAs' then mark(node.name)
+    elseif node.kind=='ProcStep' then
+      local source,target
+      for _,opt in ipairs(node.options or {}) do
+        if opt.dataset and opt.name then
+          local key=opt.name.key
+          if key=='DATA' then source=opt.dataset end
+          if key=='OUT' or key=='DUPOUT' then mark(opt.dataset) end
+          if key=='OUT' then target=opt.dataset end
+        end
+      end
+      if node.procedure=='SORT' and source and not target then mark(source) end
+    end
+  end
   local function add(node,build)
     ctx.labels,ctx.step_formats=nil,nil
     ctx.step=node
+    ctx.blocked_by=nil
     local ok,step,target,cols,outputs=pcall(build,node,ctx)
     ctx.queue_call=nil
     if not ok then
       if type(step)~='table' or not step.source_error then error(step,0) end
       step.source_error=nil
+      if ctx.failed then
+        if ctx.blocked_by then step.severity='info' end
+        mark_failed(node,ctx.blocked_by or node.span.start_line or '?')
+      end
       diagnostics[#diagnostics+1]=step
       return
     end
@@ -3110,6 +3305,7 @@ function M.analyze(ast,context)
       output.columns=resolved
       output.order_invalidated=step.updates_output
       ctx.outputs[key]=output
+      if ctx.failed then ctx.failed[key]=nil end
       ctx.observation_orders[key]=nil
     end
     model.steps[#model.steps+1]=step

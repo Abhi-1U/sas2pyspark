@@ -329,7 +329,7 @@ function M.emit(ir, ctx)
           return ddl,issue
         end
       end
-      dialect,tables=spark_output.bind(dialect,graph.output_schemas,clean)
+      dialect,tables=spark_output.bind(dialect,graph.output_schemas,clean,ctx.options.spark_fidelity)
       emission_context={}
       for key,value in pairs(ctx) do emission_context[key]=value end
       emission_context.dialect=dialect
@@ -492,11 +492,14 @@ function M.emit(ir, ctx)
           if native then bundle.macro_parameters.needs_date_components=true end
         end
       end
-      if is_sort and root.input.plan.dupout then
+      if is_sort and ctx.options.spark_output_policy~='replace' then
+        native=sort.key_dataframe(root.input.plan,emission_context)
+      end
+      if is_sort and not native and root.input.plan.dupout then
         if profile=='minio-delta' or profile=='minio-hive' or ctx.options.spark_output_policy~='replace' then
           native=sort.split_dataframe(root.input.plan,result.ranked,tables,emission_context,inputs)
         end
-      elseif (bundle.macro_parameters or bundle.native_columns and ctx.options.spark_output_policy~='replace') and is_sort and (graph.origin.span.macro_call or columns) and tables then
+      elseif (bundle.macro_parameters or bundle.native_columns and ctx.options.spark_output_policy~='replace') and is_sort and not native and (graph.origin.span.macro_call or columns) and tables then
         local helper,name
         native,helper,name=sort.macro_dataframe(root.input.plan,
           graph.origin.span.macro_call or 'sort_'..index,tables[1],ctx.options.spark_lazy_work and emission_context or ctx)

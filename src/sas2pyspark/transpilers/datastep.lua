@@ -889,6 +889,8 @@ local function expansion(loop,rows,projection)
   return {steps=steps,live=live,after=after,snapshot=snapshot,requested=requested,inputs=needed}
 end
 
+M.expansion=expansion
+
 local function expand_rows(p,n,st,plan)
   local d=p.dialect
   local function q(id) return quote(d,id) end

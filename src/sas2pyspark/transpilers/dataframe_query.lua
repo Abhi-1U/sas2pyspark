@@ -190,7 +190,43 @@ function M.emit(query,ctx,table_schema,options)
     -- do not change the types of trusted pass-through columns.
     local native=ctx.options.spark_native_inputs and (arm or q==query and (fuse or has_star or not table_schema))
       and not options.list_filter and #groups==0 and not next(dependencies)
-    local fields,stats={},{}
+    -- LENGTH= decorates the SELECT result. Group on the full source key
+    -- so values with the same clipped prefix still form separate groups.
+    local function grouped_key(node)
+      local width
+      if ctx.options.spark_fidelity=='idiomatic' and not options.list_filter
+          and node.kind=='call' and node.function_id=='SAS_CHAR_PAD' then
+        width=tonumber(node.args[2].value)
+        if not width then return end
+        node=node.args[1]
+      end
+      if node.kind=='identifier' then
+        return group_keys[node.column_id or (identifier(node) or ''):lower()],width
+      end
+    end
+    -- Spark returns keys in GROUP BY order followed by the aggregates.
+    -- When that already matches SELECT, only update the formatted keys.
+    local function direct_summary()
+      if #groups==0 or q~=query or not table_schema or not ctx.options.native_columns
+          or not ctx.options.spark_native_inputs or options.list_filter or #q.columns<=#groups then
+        return false
+      end
+      for i,field in ipairs(q.columns) do
+        local node,output=field.expr,table_schema.columns[i]
+        if not output or output.name~=names[i] then return false end
+        if groups[i] then
+          if grouped_key(node)~=names[i] or identifier(q.group_by[i])~=names[i] then return false end
+        elseif node.kind~='aggregate' or output.spark_type~='DOUBLE' then
+          return false
+        elseif node.function_id~='COUNT' and not (node.args[1] and node.args[1].kind=='identifier') then
+          -- Computed arguments can change Spark's inferred result type.
+          return false
+        end
+      end
+      return true
+    end
+    local direct=direct_summary()
+    local fields,stats,updates={},{},{}
     local skip_until=0
     for i,field in ipairs(q.columns) do
       if i<=skip_until then goto continue end
@@ -205,7 +241,7 @@ function M.emit(query,ctx,table_schema,options)
         skip_until=i+field.wildcard_width-1
         goto continue
       end
-      local key_name=node.kind=='identifier' and group_keys[node.column_id or (identifier(node) or ''):lower()]
+      local key_name,width=grouped_key(node)
       local value=expressions.emit(node,ctx,resolve)
       if not value then return end
       if dependencies[i] then
@@ -219,8 +255,22 @@ function M.emit(query,ctx,table_schema,options)
       end
       if #groups>0 then
         if not key_name and group_names[names[i]:lower()] then return end
-        if not key_name then stats[#stats+1]='('..value..').alias('..field_name(names[i])..')' end
-        value=column(key_name or names[i])
+        if key_name then
+          value=column(key_name)
+          if width then
+            value=call('SAS.char_pad',{value,tostring(width)})
+            if direct then updates[#updates+1]={field_name(key_name),value} end
+          end
+        else
+          if direct and node.function_id=='COUNT' then
+            value=value..'.cast("double")'
+          elseif not direct then
+            value='('..value..')'
+          end
+          stats[#stats+1]=value..'.alias('..field_name(names[i])..')'
+          value=column(names[i])
+        end
+        if direct then goto continue end
       end
       if native and node.kind=='identifier' and node.column_id then
         if identifier(node)~=names[i] then value=value..'.alias('..field_name(names[i])..')' end
@@ -252,7 +302,9 @@ function M.emit(query,ctx,table_schema,options)
       if #stats==0 then return end
       current=frame('summary',method(method(current,'groupBy',groups),'agg',stats))
     end
-    if #fields~=1 or fields[1]~=py.literal('*') then
+    if direct then
+      for _,args in ipairs(updates) do current=frame('formatted',method(current,'withColumn',args)) end
+    elseif #fields~=1 or fields[1]~=py.literal('*') then
       current=frame('selected',method(current,'select',fields))
     end
     if q.distinct then current=frame('distinct_rows',method(current,'distinct',{})) end
@@ -274,7 +326,7 @@ function M.emit(query,ctx,table_schema,options)
       end
       current=frame('ordered',method(current,'orderBy',order))
     end
-    return current,names,native
+    return current,names,native,direct
   end
 
   local function expression(current)
@@ -303,7 +355,7 @@ function M.emit(query,ctx,table_schema,options)
           local t,attr=field.expr.type,field.attributes or {}
           if not t or (t.kind~='numeric' and t.kind~='character') then return end
           columns[i]=output.map_column({name=names[i],type=t.kind,length=t.length,
-            semantic_kind=t.semantic_kind,format=attr.format,informat=attr.informat})
+            semantic_kind=t.semantic_kind,format=attr.format,informat=attr.informat},ctx.options.spark_fidelity)
         end
       end
       frames[#frames+1]=expression(value)
@@ -315,9 +367,9 @@ function M.emit(query,ctx,table_schema,options)
     return
   end
 
-  local current,names,native=emit(query)
+  local current,names,native,direct=emit(query)
   if not current then return end
-  if table_schema and not fuse then
+  if table_schema and not fuse and not direct then
     local fields={}
     for i,output in ipairs(table_schema.columns) do
       if not names[i] then return end

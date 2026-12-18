@@ -93,7 +93,7 @@ local function lex(src, from)
           if src:sub(i,i+#op-1)==op then put('symbol',op,i,i+#op-1);i=i+#op;matched=true;break end
         end
         if not matched then
-          if ch:match('[%(%)%,%;:%.%*%+%-%/%=%<%>%!%^%~%[%]$]') then put('symbol',ch,i,i);i=i+1
+          if ch:match('[%(%)%,%;:%.%*%+%-%/%=%<%>%!%^%~%[%]$?]') then put('symbol',ch,i,i);i=i+1
           else diagnostics[#diagnostics+1]={code='LEX-103',severity='error',message='Unexpected character: '..ch,start=i,finish=i};put('unknown',ch,i,i);i=i+1 end
         end
       end
@@ -207,8 +207,11 @@ function Parser:expression(minbp)
         repeat
           local v
           if #args==1 and #parts==1 and (t.upper=='PUT' or t.upper=='INPUT') then
+            local quiet=t.upper=='INPUT' and self:accept('?')
+            if quiet and self:at().start==quiet.finish+1 then self:accept('?') end
             local start=self:at().start
             local format,after=lpeg.match(format_spec,self.src,start)
+            if quiet and not format then self:diag('PAR-SQL-INPUT','Expected an informat after INPUT modifier') end
             if format then
               while self:at().start<after do self:take() end
               v=self:node('StringLiteral',start,after,{value=format})
@@ -319,27 +322,37 @@ function Parser:join()
 end
 function Parser:select_item()
   local a=self:at().start;local expr=self:expression(0);if not expr then return nil end
-  local alias,format
-  -- A bare FORMAT can still be an implicit alias, as in SELECT x format FROM t.
+  local alias,format,length
+  -- Bare FORMAT and LENGTH can still be implicit aliases.
   local modifier=self:is('FORMAT') and
     (self:peek().raw=='=' or lpeg.match(format_spec,self.src,self:peek().start))
-  if self:accept('AS') then alias=self:name()
-  elseif not modifier and self:at().kind=='word' and not keywords[self:at().upper] then
+    or self:is('LENGTH') and self:peek().raw=='='
+  if not modifier and self:at().kind=='word' and not keywords[self:at().upper] then
     alias=self:name()
   end
-  if self:accept('FORMAT') then
-    self:accept('=')
-    local after
-    format,after=lpeg.match(format_spec,self.src,self:at().start)
-    if format then
+  while true do
+    if not alias and self:accept('AS') then
+      alias=self:name()
+    elseif self:accept('FORMAT') then
+      if format then self:diag('PAR-SQL-FORMAT','Duplicate FORMAT modifier');break end
+      self:accept('=')
+      local after
+      format,after=lpeg.match(format_spec,self.src,self:at().start)
+      if not format then
+        self:diag('PAR-SQL-FORMAT','Expected a SAS format such as DATE9. or COMMA12.2')
+        break
+      end
       while self:at().start<after do self:take() end
-      if not alias and self:accept('AS') then alias=self:name() end
-      if self:is('FORMAT') then self:diag('PAR-SQL-FORMAT','Duplicate FORMAT modifier') end
-    else
-      self:diag('PAR-SQL-FORMAT','Expected a SAS format such as DATE9. or COMMA12.2')
-    end
+    elseif self:accept('LENGTH') then
+      if length then self:diag('PAR-SQL-LENGTH','Duplicate LENGTH modifier');break end
+      if not self:accept('=') or not self:at().raw:match('^%d+$') then
+        self:diag('PAR-SQL-LENGTH','Expected LENGTH= followed by an integer')
+        break
+      end
+      length=tonumber(self:take().raw)
+    else break end
   end
-  return self:node('SelectItem',a,self.t[self.i-1].finish,{expression=expr,alias=alias,format=format})
+  return self:node('SelectItem',a,self.t[self.i-1].finish,{expression=expr,alias=alias,format=format,length=length})
 end
 function Parser:select_core()
   local open=self:expect('SELECT');if not open then return nil end

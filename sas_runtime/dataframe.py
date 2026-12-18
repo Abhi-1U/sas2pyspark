@@ -127,6 +127,22 @@ def _loop_bound(value, label, *, nonzero=False):
     )
 
 
+def _loop_items(start, stop, increment):
+    start = _loop_bound(start, "start")
+    stop = _loop_bound(stop, "stop")
+    step = _loop_bound(increment, "increment", nonzero=True)
+    in_range = ((step > 0) & (start <= stop)) | ((step < 0) & (start >= stop))
+    items = F.when(in_range, F.sequence(start, stop, step)).otherwise(F.array().cast("array<long>"))
+    return items, step
+
+
+def do_sequence(start, stop, increment):
+    """Independent counted DO indices, including the SAS exit-index check."""
+    items, step = _loop_items(start, stop, increment)
+    return F.transform(items, lambda i: F.when(F.abs(i + step) <= 2**53, i.cast("double")).otherwise(
+        F.raise_error(F.lit("SAS DO index exceeds exact integer range")).cast("double")))
+
+
 def do_rows(start, stop, increment, initial, advance, index):
     """Build one array of OUTPUT snapshots per input row.
 
@@ -134,14 +150,10 @@ def do_rows(start, stop, increment, initial, advance, index):
     driver. Spark evaluates the fold, including the carried values, in order.
     Each iteration emits one snapshot at the end of its body.
     """
-    start = _loop_bound(start, "start")
-    stop = _loop_bound(stop, "stop")
-    step = _loop_bound(increment, "increment", nonzero=True)
+    items, step = _loop_items(start, stop, increment)
     fields = tuple(initial)
     row_type = StructType([StructField(name, DoubleType()) for name in fields])
     empty_rows = F.array().cast(ArrayType(row_type))
-    in_range = ((step > 0) & (start <= stop)) | ((step < 0) & (start >= stop))
-    items = F.when(in_range, F.sequence(start, stop, step)).otherwise(F.array().cast("array<long>"))
 
     def pack(values):
         return [number(values[name]).alias(name) for name in fields]

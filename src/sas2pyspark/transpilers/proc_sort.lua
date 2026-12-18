@@ -241,11 +241,15 @@ local function parenthesized_select(ir, ctx, include_order, project)
   local sort_clause = table.concat(order, ", ")
   if ir.nodupkey or ir.record_columns then
     assert(#ir.by>0, "validated NODUPKEY requires BY keys")
-    local sequence = render_sequence(ir, ctx)
-    -- For equal keys, BY sort order does not distinguish rows. SAS EQUALS-like
-    -- semantics select the first in original input order. Sequence is essential.
-    -- In NOEQUALS cases, validation must not claim a deterministic survivor.
-    local window_order = sort_clause .. ", " .. sequence
+    local sequence
+    if ir.unordered_key then
+      local ties={}
+      for i,name in ipairs(ir.tie_columns) do ties[i]=column_sql(name,ctx)..' ASC NULLS FIRST' end
+      sequence=table.concat(ties,', ')
+    else
+      sequence=render_sequence(ir,ctx)
+    end
+    local window_order=sort_clause..', '..sequence
     local helper=ir.window_column or '__sas_sort_row_number'
     local alias=column_sql({raw=helper},ctx)
     assert(not contains_column(ir.columns,helper),"compiler helper column conflicts with output projection")
@@ -298,7 +302,9 @@ local function emit_one(ir, ctx)
   end
   if ir.nodupkey or ir.record_columns then
     local seq = ir.stable_sequence
-    if type(seq)~="table" or not (seq.column or seq.order_by) or seq.unique~=true or
+    if ir.unordered_key and ir.nodupkey and ctx.options and ctx.options.spark_fidelity=='idiomatic' then
+      if not ir.tie_columns or #ir.tie_columns==0 then return fail(ir,'SQL-SORT-004','Missing NODUPKEY tie columns') end
+    elseif type(seq)~="table" or not (seq.column or seq.order_by) or seq.unique~=true or
        seq.nonnull~=true or seq.represents_input_order~=true or
        ir.dedup_first_in_input_order~=true then
       return fail(ir, "SQL-SORT-004",
@@ -416,6 +422,62 @@ function M.emit(ir,ctx)
   result.statements=first
   result.sql=table.concat(result.statements,";\n")
   return result,issues
+end
+
+-- Unsequenced idiomatic NODUPKEY. Normalize SAS character keys privately,
+-- and keep both DUPOUT branches on the same ranking of the original values.
+function M.key_dataframe(plan,ctx)
+  if not plan.unordered_key or not ctx.options.spark_native_inputs or
+      ctx.options.spark_write_order~='skip' or plan.target.mode=='replace' then return end
+  local py=require('sas2pyspark.transpilers.python')
+  local function col(name) return 'F.col('..py.literal(ctx.dialect.quote_identifier(name))..')' end
+  local rows=py.input(ctx,plan.source.name,quote_name(plan.source.name,ctx.dialect))
+  local keys,temps,lines,used={},{},{},{}
+  for _,field in ipairs(plan.tie_columns) do used[field:lower()]=true end
+  for i,key in ipairs(plan.by) do
+    local name=key.column.raw
+    local value=col(name)
+    if key.character_length then
+      value='F.rtrim(F.coalesce('..value..', F.lit("")))'
+      if not plan.dupout then
+        local helper=plan.window_column..string.rep('_',i)
+        while used[helper] do helper=helper..'_' end
+        used[helper]=true
+        temps[#temps+1]=py.literal(helper)
+        rows=py.call(rows..'.withColumn',{py.literal(helper),value})
+        name=helper
+      end
+    end
+    keys[i]=plan.dupout and value or py.literal(name)
+  end
+  local function output(branch,frame)
+    local fields,project={},#branch.columns~=plan.input_width
+    for i,c in ipairs(branch.columns) do
+      local value=col(c.raw)
+      if c.raw~=c.alias then project=true;value=value..'.alias('..py.literal(c.alias)..')' end
+      fields[i]=value
+    end
+    if project then frame=py.call(frame..'.select',fields) end
+    local name=branch.target.name
+    lines[#lines+1]=py.write(ctx,frame,name,quote_name(name,ctx.dialect))
+  end
+  if plan.dupout then
+    local ties={}
+    for i,name in ipairs(plan.tie_columns) do ties[i]=col(name) end
+    local rank=py.literal(plan.window_column)
+    lines[1]='survivors = '..py.call(py.call('Window.partitionBy',keys)..'.orderBy',ties)
+    lines[2]='ranked_rows = '..rows..'.withColumn('..rank..', F.row_number().over(survivors))'
+    local function branch(test)
+      return 'ranked_rows.filter(F.col('..rank..') '..test..' 1).drop('..rank..')'
+    end
+    output(plan,branch('=='))
+    output(plan.dupout,branch('>'))
+  else
+    rows=rows..'.dropDuplicates(['..table.concat(keys,', ')..'])'
+    if #temps>0 then rows=py.call(rows..'.drop',temps) end
+    output(plan,rows)
+  end
+  return lines
 end
 
 -- Materialize the shared window once. Only the output projections can drop

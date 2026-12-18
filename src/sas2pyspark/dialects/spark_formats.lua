@@ -140,7 +140,7 @@ function M.resolve(node,name,arguments,resolve,ctx,reject)
   if spec then
     if value.type.kind~=spec.input_type then reject(node,'FUNC-TYPE','Input type does not match '..raw) end
     result=spec.result_type=='character' and {kind='character',length=spec.length} or numeric
-    spec={custom=spec}
+    spec={custom=spec,format_name=ctx.options.spark_fidelity=='idiomatic' and raw or nil}
   else
     local family,width,decimals=raw:match('^(.-)(%d+)%.(%d*)$')
     width,decimals=tonumber(width),tonumber(decimals) or 0
@@ -148,6 +148,7 @@ function M.resolve(node,name,arguments,resolve,ctx,reject)
     local def=registry[family]
     local reading=name=='INPUT'
     if reading then def=registry.inputs[family] or def end
+    if def and def.idiomatic and ctx.options.spark_fidelity~='idiomatic' then def=nil end
     if def and def.modes then
       width=width or (reading and family=='BEST' and 32 or def.default)
       if not def.modes:find(reading and 'i' or 'o') or width<def.min or width>def.max or
@@ -286,6 +287,7 @@ function M.functions.PUT(args,node,ctx)
   local x='CAST('..sql..' AS DOUBLE)'
   if spec.pattern then
     output="UPPER(DATE_FORMAT(DATE_ADD("..epoch..", TRY_CAST("..sql.." AS INT)), '"..spec.pattern.."'))"
+    if spec.pattern:find('#',1,true) then output="REPLACE("..output..", '#', 'M')" end
   elseif spec.family=='TIME' or spec.family=='DATETIME' then output=clock(sql,spec)
   elseif spec.family=='WORDDATE' then
     local tail=width>=12 and ' d, yyyy' or ''

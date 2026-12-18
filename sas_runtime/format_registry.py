@@ -61,8 +61,35 @@ for _name, _patterns in DATES.items():
                     {"DATE": 7, "MONYY": 5}.get(_name, max(_patterns)), 0)
 
 
+# Additional Spark date patterns supported by idiomatic compilation.
+# Keep output-only separators separate from the input parsing rules.
+EXTRA_DATES = {
+    "B8601DA": {8: "yyyyMMdd"}, "YEAR": {2: "yy", 4: "yyyy"},
+    "JULIAN": {5: "yyDDD", 7: "yyyyDDD"}, "JULDAY": {3: "DDD"},
+    # Use a punctuation placeholder for literal M in Spark date patterns.
+    "YYMM": {5: "yy#MM", 6: "yy#MM", 7: "yyyy#MM"},
+    "MMYY": {5: "MM#yy", 6: "MM#yy", 7: "MM#yyyy"},
+}
+for _suffix, _sep in {"B": " ", "C": ":", "D": "-", "N": "", "P": ".", "S": "/"}.items():
+    for _family, _parts in (("YYMM", "ym"), ("MMYY", "my"), ("YYMMDD", "ymd"),
+                            ("DDMMYY", "dmy"), ("MMDDYY", "mdy")):
+        _name = _family + _suffix
+        if _name in DATES:
+            continue
+        _patterns = {}
+        for _year in ("yy", "yyyy"):
+            _tokens = {"y": _year, "m": "MM", "d": "dd"}
+            _pattern = _sep.join(_tokens[c] for c in _parts)
+            _patterns[len(_pattern)] = _pattern
+        EXTRA_DATES[_name] = _patterns
+for _name, _patterns in EXTRA_DATES.items():
+    DATES[_name] = _patterns
+    _default = {"JULIAN": 5}.get(_name, 8 if 10 in _patterns else max(_patterns))
+    SPECS[_name] = ("io" if _name == "B8601DA" else "o", min(_patterns), max(_patterns), _default, 0)
+
+
 def parse(fmt, reading):
-    match = re.fullmatch(r"(E8601DA|[A-Z$]*)(\d*)\.(\d*)", fmt)
+    match = re.fullmatch(r"([BE]8601DA|[A-Z$]*)(\d*)\.(\d*)", fmt)
     if match and match[1] in SPECS:
         family = match[1]
         modes, lo, hi, default, maximum = INPUT_SPECS.get(family, SPECS[family]) if reading else SPECS[family]
@@ -97,7 +124,7 @@ def date_rules(family, width, style):
         return [(r"^([A-Z]{3})([0-9]{2}|[0-9]{4})$", "$2-$1-01")]
     if family == "DATE":
         return [named]
-    if family == "YYMMDDN":
+    if family in ("YYMMDDN", "B8601DA"):
         return [compact if width == 8 else short]
     if family == "YYMMDD":
         if width == 6:
@@ -121,6 +148,8 @@ def lua_source():
     for name, (modes, lo, hi, default, maximum) in SPECS.items():
         dates = ", ".join(f"[{w}]='{v}'" for w, v in DATES.get(name, {}).items())
         extra = ", dates={" + dates + "}" if dates else ""
+        if name in EXTRA_DATES:
+            extra += ", idiomatic=true"
         lines.append(f"  ['{name}']={{modes='{modes}', min={lo}, max={hi}, default={default}, decimals={maximum}{extra}}},")
     lines.extend([f"  clock='{CLOCK}', stamp='{STAMP}',", "  locales={"])
     for key, values in LOCALES.items():

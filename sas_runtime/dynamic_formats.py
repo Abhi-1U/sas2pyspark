@@ -57,7 +57,8 @@ def _read_date(text, family, width, style, cutoff):
 def _date_text(day, pattern):
     parts = {"yyyy": f"{day.year:04}", "yy": f"{day.year%100:02}", "MMM": formats._MONTHS[day.month-1],
              "MM": f"{day.month:02}", "dd": f"{day.day:02}"}
-    return re.sub("yyyy|yy|MMM|MM|dd", lambda m: parts[m[0]], pattern)
+    parts["DDD"] = f"{day.timetuple().tm_yday:03}"
+    return re.sub("yyyy|yy|MMM|MM|dd|DDD", lambda m: parts[m[0]], pattern).replace("#", "M")
 
 
 def _clock(value, family, w, d):
@@ -86,7 +87,7 @@ def _name(fmt, width, decimals, char):
         raise ValueError("Incompatible character/numeric format")
     if width is None and decimals is None:
         return fmt
-    match = re.fullmatch(r"(E8601DA|[A-Z$]*)(\d*)\.(\d*)", fmt)
+    match = re.fullmatch(r"([BE]8601DA|[A-Z$]*)(\d*)\.(\d*)", fmt)
     if not match:
         raise ValueError("Invalid format name")
     family, w, d = match.groups()

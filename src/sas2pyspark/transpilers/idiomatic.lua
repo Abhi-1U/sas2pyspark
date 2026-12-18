@@ -90,7 +90,7 @@ local function stack(node,ctx,refs)
   for j,c in ipairs(node.schema) do
     local attr=c.attributes or {}
     fields[j]=spark_output.map_column({name=c.name,type=c.type.kind,length=c.type.length,
-      semantic_kind=c.type.semantic_kind,format=attr.format,informat=attr.informat})
+      semantic_kind=c.type.semantic_kind,format=attr.format,informat=attr.informat},ctx.options.spark_fidelity)
     refs[c.version_id]=column(c.name,ctx.macro_parameters)
   end
   for i,project in ipairs(node.inputs) do
@@ -146,7 +146,8 @@ local function merge(node,ctx,lines,refs,live)
       projection[#projection+1]=column(name)
       fields[c.version_id]=side..'['..lit(name)..']'
     end
-    lines[#lines+1]=side..' = '..py.call(py.input(ctx,scan.dataset,table_name(ctx,scan.dataset))..'.select',projection)
+    local input=py.input(ctx,scan.dataset,table_name(ctx,scan.dataset))
+    lines[#lines+1]=side..' = '..py.call(input..'.select',projection)
   end
   local tests={}
   for i,key in ipairs(plan.keys) do
@@ -208,9 +209,119 @@ local function native_projection(frame,source,columns,outputs,refs,macros,typed)
   return frame..'.withColumns({\n    '..table.concat(entries,',\n    ')..',\n})'
 end
 
+local function group_summary(plan,ctx,name)
+  local scan,cols=plan.source,plan.columns
+  local refs={}
+  for _,c in ipairs(scan.columns) do refs[c.version_id]=column(c.source_name or c.name,ctx.macro_parameters) end
+  if not refs[plan.amount] or not refs[plan.key] then return end
+  local input=py.input(ctx,scan.dataset,table_name(ctx,scan.dataset))
+  local key=refs[plan.key]
+  if key~=column(cols[1].name,ctx.macro_parameters) then key=key..'.alias('..lit(cols[1].name)..')' end
+  local stats={'F.coalesce(F.sum('..refs[plan.amount]..'), F.lit(0.0)).alias('..lit(cols[2].name)..')'}
+  if plan.last then
+    local value,order=refs[plan.last],refs[plan.order.version_id]
+    if not value or not order then return end
+    local fn=plan.order.descending and 'F.min_by' or 'F.max_by'
+    stats[2]=py.call(fn,{value,order})..'.alias('..lit(cols[3].name)..')'
+  end
+  local frame=py.call(input..'.groupBy('..key..').agg',stats)
+  return {py.write(ctx,frame,name,table_name(ctx,name))}
+end
+
+-- For independent nested DO loops, each OUTPUT snapshots a prefix of
+-- the same row expansion. Reuse the SQL planner's dependency checks.
+local function loop_outputs(graph,context)
+  if #graph.roots<2 or context.options.spark_loop_strategy=='fold' then return end
+  local root=graph.roots[1]
+  local rows=root.input.input
+  if not rows or rows.kind~='LoopRows' then return end
+  local loop=rows.input
+  local node=loop.input
+  local filter=node.kind=='Filter' and node.condition
+  if filter then node=node.input end
+  while node.kind=='Compute' do
+    for _,a in ipairs(node.assignments) do if a.expression.kind~='missing' then return end end
+    node=node.input
+  end
+  if node.kind~='Scan' then return end
+  local ctx=setmetatable({data_step=true},{__index=context})
+  local refs,used,lines={},{},{}
+  local function resolve(c) return refs[c.version_id] end
+  for _,c in ipairs(node.columns) do
+    local name=c.source_name or c.name
+    refs[c.version_id]=column(name)
+    used[name:lower()]=true
+  end
+  local input=py.input(ctx,node.dataset,table_name(ctx,node.dataset))
+  if filter then
+    local condition=expr.predicate(filter,ctx,resolve)
+    if not condition then return end
+    input=py.call(input..'.filter',{condition})
+  end
+  lines[1]='rows = '..input
+  local prior,targets={},{}
+  for _,out in ipairs(graph.roots) do
+    local project,name=out.input,out.target.name
+    local site=project.input
+    if out.guard or project.kind~='Project' or site.kind~='LoopRows' or site.input~=loop or targets[name] then return end
+    targets[name]=true
+    local plan=require('sas2pyspark.transpilers.datastep').expansion(loop.plan,site,project.columns)
+    if not plan then return end
+    for i,op in ipairs(prior) do
+      local current=plan.steps[i]
+      if not current or (op~=current and (not op.bounds or op.bounds~=current.bounds)) then return end
+    end
+    for i=#prior+1,#plan.steps do
+      local op=plan.steps[i]
+      if op.site then
+        if op.guard then return end
+      else
+        local target,value
+        if op.bounds then
+          local b=op.bounds
+          target=b.index
+          local args={}
+          for j,k in ipairs{'start','stop','increment'} do
+            args[j]=expr.emit(b[k],ctx,resolve)
+            if not args[j] then return end
+          end
+          value=py.call('F.explode',{py.call('SAS.do_sequence',args)})
+        else
+          target=op.target
+          value=expr.emit(op.expression,ctx,resolve)
+        end
+        if not value or op.temporary or used[target.name:lower()] then return end
+        used[target.name:lower()]=true
+        refs[target.version_id]=column(target.name)
+        lines[#lines+1]='rows = '..py.call('rows.withColumn',{lit(target.name),value})
+        prior[i]=op
+      end
+    end
+    local fields={}
+    for _,entry in ipairs(plan.snapshot) do refs[entry.column.version_id]=refs[entry.source] end
+    for j,c in ipairs(project.columns) do
+      local value=resolve(c)
+      if not value then return end
+      fields[j]=value==column(c.name) and c.name:match('^[%a_][%w_]*$') and lit(c.name) or value..'.alias('..lit(c.name)..')'
+    end
+    lines[#lines+1]=py.write(ctx,py.call('rows.select',fields),name,table_name(ctx,name))
+  end
+  return lines
+end
+
 function M.emit(graph,context,tables)
+  if context.options.spark_native_inputs then
+    local lines=loop_outputs(graph,context)
+    if lines then return lines end
+  end
+  local summary=context.options.spark_native_inputs and ir.group_summary(graph)
+  if summary then
+    local lines=group_summary(summary,context,graph.roots[1].target.name)
+    if lines then return lines end
+  end
   local plan=ir.plan(graph,tables)
   if not plan then return end
+  tables=plan.tables
   local ctx=setmetatable({data_step=true,nonnull={},predicates={}},{__index=context})
   local lines,refs,seen,names,typed={},{},{},{},{}
   local source=plan.source
@@ -249,6 +360,8 @@ function M.emit(graph,context,tables)
     local flag=step.name=='IF condition' and step.expr.kind=='conditional'
     local value=(flag and expr.predicate or expr.emit)(step.expr,ctx,resolve)
     if not value then return end
+    if #graph.roots>1 and (step.expr.kind=='variable' or step.expr.function_id=='UPCASE' or
+        step.expr.kind=='binary' and step.expr.type.kind=='numeric') then typed[step.id]=true end
     if (step.expr.kind=='conditional' or step.expr.kind=='case') and step.expr.type.kind=='character' and
         step.expr.type.semantic_kind~='digest' then typed[step.id]=true end
     -- SAS.input and SAS.put return typed Spark Columns. Keep a single
@@ -290,6 +403,13 @@ function M.emit(graph,context,tables)
   local shared=#graph.roots>1
   local native=ctx.options.spark_native_inputs and not shared and native_source
   local projections,guards,outputs,aliases,reserved={},{},{},{},{}
+  local compact=shared and ctx.options.spark_native_inputs
+  if compact then
+    for _,c in ipairs(native_source and native_source.columns or {}) do typed[c.version_id]=true end
+    if source.kind=='MatchMerge' then
+      for _,field in ipairs(source.plan.fields) do typed[field.target.version_id]=true end
+    end
+  end
   for i in ipairs(graph.roots) do reserved['emit_'..i]=true end
   for i,root in ipairs(graph.roots) do
     local fields={}
@@ -303,24 +423,40 @@ function M.emit(graph,context,tables)
           local alias=c.source_name or c.name
           while reserved[alias:lower()] do alias=alias..'_' end
           reserved[alias:lower()]=true
+          if compact and not typed[key] then value=value..'.cast('..lit(output.spark_type:lower())..')' end
           outputs[#outputs+1]=value..'.alias('..lit(alias)..')'
           aliases[key]=column(alias)
         end
         value=aliases[key]
       end
-      if not native then fields[j]=value..'.cast('..lit(output.spark_type:lower())..').alias('..py.identifier(ctx.macro_parameters,'columns',output.name)..')' end
-    end
-    if root.guard then
-      local test=expr.predicate(root.guard,ctx,resolve)
-      if not test then return end
-      if shared then
-        local alias='emit_'..i
-        outputs[#outputs+1]=test..'.alias('..lit(alias)..')'
-        test=column(alias)
+      local name=py.identifier(ctx.macro_parameters,'columns',output.name)
+      if compact then
+        fields[j]=value==column(output.name) and name==lit(output.name) and output.name:match('^[%a_][%w_]*$')
+          and name or value..'.alias('..name..')'
+      elseif not native then
+        fields[j]=value..'.cast('..lit(output.spark_type:lower())..').alias('..name..')'
       end
-      guards[i]=test
     end
     projections[i]=fields
+  end
+  for i,root in ipairs(graph.roots) do
+    if root.guard then
+      -- Prefer filtering on the projected result over repeating its entire
+      -- expression or exposing a temporary predicate in each output.
+      local projected=compact and not next(ctx.predicates) and expr.predicate(root.guard,ctx,function(c) return aliases[c.version_id] end)
+      if projected then
+        guards[i]=projected
+      else
+        local test=expr.predicate(root.guard,ctx,resolve)
+        if not test then return end
+        if shared then
+          local alias='emit_'..i
+          outputs[#outputs+1]=test..'.alias('..lit(alias)..')'
+          test=column(alias)
+        end
+        guards[i]=test
+      end
+    end
   end
   if shared then
     lines[#lines+1]='shared = '..py.call(rows..'.select',outputs)..(ctx.options.spark_lazy_work and '' or '.persist()')

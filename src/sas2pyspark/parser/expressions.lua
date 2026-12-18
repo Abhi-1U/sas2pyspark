@@ -157,7 +157,15 @@ function M.parse(source, start, opts)
           advance()
           local arg
           if #args==1 and (name.key=='put' or name.key=='input') then
+            -- INPUT already returns missing for bad data. Spark has no SAS
+            -- invalid-data log or _ERROR_ flag to suppress with ? or ??.
+            local quiet=name.key=='input' and source:sub(pos,pos)=='?'
+            if quiet then
+              pos=pos+(source:sub(pos,pos+1)=='??' and 2 or 1)
+              advance()
+            end
             local format,after=lpeg.match(format_spec,source,pos)
+            if quiet and (not format or after>limit) then return fail('Expected an informat after INPUT modifier') end
             if format and after<=limit then
               arg=nodes.literal{kind='string',value=format,span=span(pos,after)}
               pos=after

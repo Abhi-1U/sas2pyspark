@@ -36,15 +36,18 @@ local format_kinds = {
   HHMM='time', TOD='time', E8601TM='time', B8601TM='time',
 }
 
-local function format_kind(format)
+local registry=require('sas2pyspark.dialects.format_registry')
+local function format_kind(format,fidelity)
   local name=type(format)=='string' and format:upper():match('^(.-)%d*%.%d*$')
+  local def=name and registry[name]
+  if fidelity=='idiomatic' and def and def.dates then return 'date' end
   return name and format_kinds[name]
 end
 
-function M.map_column(column)
+function M.map_column(column,fidelity)
   local sas={type=column.type,length=column.length,label=column.label,format=column.format,informat=column.informat}
   if column.type=='numeric' then
-    local kind=column.semantic_kind or format_kind(column.format) or format_kind(column.informat)
+    local kind=column.semantic_kind or format_kind(column.format,fidelity) or format_kind(column.informat,fidelity)
     local units=temporal_units[kind]
     if units then
       sas.temporal={kind=kind,unit=units.unit,epoch=units.epoch}
@@ -57,7 +60,7 @@ function M.field(dialect,value,column)
   return 'CAST('..value..' AS '..column.spark_type..') AS '..dialect.quote_identifier(column.name)
 end
 
-function M.bind(dialect,outputs,clean)
+function M.bind(dialect,outputs,clean,fidelity)
   local tables,projections,descriptors={},{},{}
   local quote=dialect.quote_identifier
   for _,output in ipairs(outputs) do
@@ -67,7 +70,7 @@ function M.bind(dialect,outputs,clean)
       parts[#parts+1]=part
     end
     for i,column in ipairs(output.columns) do
-      local mapped=M.map_column(column)
+      local mapped=M.map_column(column,fidelity)
       columns[i]=mapped
       fields[i]=M.field(dialect,'`__sas_output`.'..quote(mapped.name),mapped)
     end

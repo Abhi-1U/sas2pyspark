@@ -159,8 +159,68 @@ describe('SAS formats and calendar compilation',function()
     assert.matches('<=> 7D',result.sql.statements[3].sql,1,true)
   end)
 
+  it('accepts quiet INPUT informats in DATA steps and SELECT expressions',function()
+    local source=[[
+      data work.clean(keep=id amount) work.rejects(keep=id);
+        set FD.Deposits;
+        id=input(strip(Customer_Name), ?? best12.);
+        amount=input(compress(Customer_Name,'$,'), ?best32.);
+        if missing(id) then output work.rejects;
+        else output work.clean;
+      run;
+      proc sql;
+        create table work.parsed as
+        select input(strip(Customer_Name), ??yymmdd10.) as opened format=date9.,
+               input(Customer_Name, ? best12.) as id from FD.Deposits;
+      quit;
+    ]]
+    for _,dialect in ipairs{'spark','pyspark'} do
+      local quiet=compile(source,dialect)
+      local plain=compile((source:gsub('%?+', '')),dialect)
+      assert.equals(3,#quiet.sql.statements)
+      for i,stmt in ipairs(quiet.sql.statements) do
+        assert.equals(plain.sql.statements[i].sql,stmt.sql)
+      end
+    end
+  end)
+
+  it('fits character SELECT items and carries their lengths and formats into the next step',function()
+    local source=[[
+      proc sql;
+        create table work.enriched as
+        select coalescec(Customer_Name, 'Unknown') as Branch_Name length=30,
+               Customer_Name length=10 format=$char10. as Region,
+               Principal length=8, Open_Date format=date9.
+        from FD.Deposits;
+      quit;
+      data work.copy; set work.enriched; run;
+    ]]
+    local r=compiler.transpile(source,{dialect='pyspark',spark_fidelity='idiomatic',schema_provider=schema})
+    assert.is_true(r.ok,r.diagnostics[1] and r.diagnostics[1].message)
+    local cols=r.semantic.steps[2].final_versions
+    assert.equals(30,cols[1].type.length)
+    assert.equals(10,cols[2].type.length)
+    assert.equals('$char10.',cols[2].attributes.format)
+    assert.equals('date9.',cols[4].attributes.format)
+    assert.matches('SAS.coalescec(',r.sql.python,1,true)
+    assert.matches('SAS.char_pad(',r.sql.python,1,true)
+    compile(source,'spark')
+    local other=compiler.transpile('proc sql; select Customer_Name length=10 from FD.Deposits; quit;',
+      {dialect='postgres',schema_provider=schema})
+    assert.is_false(other.ok)
+    assert.equals('SEM-SQL-LENGTH',other.diagnostics[1].code)
+  end)
+
   it('rejects bad formats, invalid calculated aliases, and character NMISS arguments',function()
     for _,test in ipairs{
+      {'proc sql; select Customer_Name length=10 length=12 from FD.Deposits; quit;','PAR-SQL-LENGTH'},
+      {'proc sql; select Customer_Name length=1.5 from FD.Deposits; quit;','PAR-SQL-LENGTH'},
+      {'proc sql; select Customer_Name length=0 from FD.Deposits; quit;','SEM-SQL-LENGTH'},
+      {'proc sql; select Customer_Name length=32768 from FD.Deposits; quit;','SEM-SQL-LENGTH'},
+      {'proc sql; select Principal length=4 from FD.Deposits; quit;','SEM-SQL-LENGTH'},
+      {'proc sql; select input(Customer_Name, ??) from FD.Deposits; quit;','PAR-SQL-INPUT'},
+      {'data Test; x=input("1", ??? best12.); run;','PAR-EXPR'},
+      {'data Test; x=put(1, ?? best12.); run;','PAR-EXPR'},
       {'proc sql; select Principal as p format=8. format=9. from FD.Deposits; quit;','PAR-SQL-FORMAT'},
       {'proc sql; select Principal as p format= from FD.Deposits; quit;','PAR-SQL-FORMAT'},
       {'proc sql; select Principal format=comma from FD.Deposits; quit;','PAR-SQL-FORMAT'},

@@ -67,7 +67,22 @@ def check_reference(rows, path):
             assert ok, (row.seq, name, actual, expected)
 
 
+def verify_date_formats(spark):
+    # 29 February 2024, day 60 of a leap year.
+    from datetime import date
+    day = (date(2024, 2, 29) - date(1960, 1, 1)).days
+    expected = {"date9.": "29FEB2024", "yymmn6.": "202402", "mmyyn6.": "022024",
+                "julian7.": "2024060", "b8601da8.": "20240229", "ddmmyyd10.": "29-02-2024",
+                "yymm7.": "2024M02", "yymmdds10.": "2024/02/29", "year4.": "2024"}
+    native_row = spark.range(1).select(*(S.put(day, f) for f in expected)).first()
+    dynamic_row = spark.range(1).select(*(S.putn(day, F.lit(f)) for f in expected)).first()
+    assert tuple(native_row) == tuple(dynamic_row) == tuple(expected.values())
+    assert spark.range(1).select(S.input("20240229", "b8601da8."),
+                                 S.input("29FEB2024", "date9.")).first() == (day, day)
+
+
 def verify(spark, reference):
+    verify_date_formats(spark)
     assert format_registry.lua_source() == (ROOT/"src/sas2pyspark/dialects/format_registry.lua").read_text()
     source = Path(__file__).with_name("delta_reference.sas").read_text()
     raw = source.split("datalines;")[1].split(";")[0].strip().splitlines()

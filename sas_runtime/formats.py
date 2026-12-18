@@ -134,7 +134,9 @@ def _read_date(text, family, width, datestyle, yearcutoff):
     # Each rule emits an ISO candidate. Invalid calendar dates fall through.
     def candidate(rule):
         pattern, replacement = rule
-        iso = F.when(raw.rlike(pattern), F.regexp_replace(raw, pattern, replacement))
+        return F.when(raw.rlike(pattern), F.regexp_replace(raw, pattern, replacement))
+
+    def parse_candidate(iso):
         parts = F.split(iso, "-")
         yr = F.get(parts, 0)
         year = F.when(F.length(yr) == 2, yearcutoff + F.pmod(yr.cast("int") - yearcutoff, F.lit(100))).otherwise(yr.cast("int"))
@@ -142,7 +144,10 @@ def _read_date(text, family, width, datestyle, yearcutoff):
         month = F.when(F.length(mo) == 3, F.call_function("array_position", F.array(*map(F.lit, _MONTHS)), mo)).otherwise(mo.cast("int"))
         normalized = F.concat_ws("-", year, month, F.get(parts, 2))
         return F.try_to_timestamp(normalized, F.lit("yyyy-M-d"))
-    parsed = F.coalesce(*(candidate(r) for r in date_rules(family, width, datestyle)))
+    # Bind each candidate once. Inlining all regexes at every reference to
+    # year/month/day can exceed the JVM method size limit in a WHERE clause.
+    candidates = F.array(*(candidate(r) for r in date_rules(family, width, datestyle)))
+    parsed = F.get(F.array_compact(F.transform(candidates, parse_candidate)), 0)
     return F.datediff(parsed, F.lit(_EPOCH)).cast("double")
 
 
@@ -185,7 +190,8 @@ def put(value, fmt, *, rules=None, locale="en_US"):
     v = number(value)
     if family in DATES:
         days = F.when(v.between(-2147483648, 2147483647), v.cast("int"))
-        result = F.upper(F.date_format(F.date_add(F.lit(_EPOCH).cast("date"), days), DATES[family][width]))
+        pattern = DATES[family][width]
+        result = F.upper(F.date_format(F.date_add(F.lit(_EPOCH).cast("date"), days), pattern.replace("#", "'M'")))
     elif family == "WORDDATE":
         days = F.when(v.between(-2147483648, 2147483647), v.cast("int"))
         day = F.date_add(F.lit(_EPOCH).cast("date"), days)

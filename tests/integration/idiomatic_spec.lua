@@ -905,3 +905,276 @@ describe('Idiomatic PROC SQL UNION ALL',function()
     end
   end)
 end)
+
+describe('Idiomatic observation order and control flow',function()
+  local inputs={
+    ['work.orders']={{name='id',type='numeric'},{name='amount',type='numeric'},
+      {name='code',type='character',length=5}},
+    ['work.lookup']={{name='code',type='character',length=5},{name='label',type='character',length=12}},
+  }
+  local function build(source,opts)
+    opts=opts or {}
+    opts.dialect='pyspark'
+    opts.schema_provider=inputs
+    opts.spark_fidelity=opts.spark_fidelity or 'idiomatic'
+    return compiler.transpile(source,opts)
+  end
+  local function success(result)
+    local errors={}
+    for _,d in ipairs(result.diagnostics) do errors[#errors+1]=d.code..' '..d.message end
+    assert.is_true(result.ok,table.concat(errors,'\n'))
+    return result.sql.python
+  end
+  local function has(result,code)
+    for _,d in ipairs(result.diagnostics) do if d.code==code then return d end end
+  end
+  local dedup='proc sort data=orders out=kept nodupkey dupout=removed; by id; run;'
+  it('warns without a sequence and shares the ranking across DUPOUT projections',function()
+    local result=build(dedup,{spark_lazy_work=true})
+    local code=success(result)
+    assert.equals('warning',has(result,'SEM-SORT-TIES').severity)
+    assert.equals(1,select(2,code:gsub('F.row_number%(','')))
+    assert.matches('df_kept = ranked_rows.filter(',code,1,true)
+    assert.matches('df_removed = ranked_rows.filter(',code,1,true)
+    assert.matches('F.col("`amount`")',code,1,true)
+    assert.is_nil(code:find('selectExpr',1,true))
+    local ordered=build(dedup,{observation_order={['work.orders']={
+      key='amount',stable=true,unique=true,source='metadata'}}})
+    assert.matches('ROW_NUMBER()',success(ordered),1,true)
+    assert.is_nil(has(ordered,'SEM-SORT-TIES'))
+    assert.is_truthy(has(build(dedup,{spark_fidelity='strict'}),'SEM-ORDER-REQUIRED'))
+    assert.is_truthy(has(build('proc sort data=orders out=kept noduprecs;by id;run;'),'SEM-ORDER-REQUIRED'))
+  end)
+  it('uses dropDuplicates and normalizes SAS character keys without changing the output',function()
+    local code=success(build([[
+      proc sort data=orders out=a(keep=id) nodupkey;by id;run;
+      proc sort data=lookup out=b nodupkey;by code;run;
+    ]]))
+    assert.matches('.dropDuplicates(["id"])',code,1,true)
+    assert.matches('F.rtrim(F.coalesce(',code,1,true)
+    assert.matches('.dropDuplicates(["__sas_sort_window_"]).drop(',code,1,true)
+  end)
+  it('handles conditional deletion without relaxing strict mode',function()
+    local source='data customers; set orders; if missing(id) then delete; run;'
+    assert.matches('.filter(',success(build(source)),1,true)
+    assert.is_truthy(has(build(source,{spark_fidelity='strict'}),'SEM-DATA-UNSUPPORTED'))
+    success(build('data a;set orders;if id>0 then do; if amount<0 then delete; end;else delete;run;'))
+  end)
+
+  local schedule=[[
+    data schedule(keep=id term closing interest);
+      set prepared;
+      closing=amount;
+      do term=1 to 3;
+        interest=closing*0.05;
+        closing=closing+interest;
+        output;
+      end;
+    run;
+    data totals(keep=id total maturity);
+      set schedule;
+      by id;
+      if first.id then total=0;
+      total+interest;
+      if last.id then do;
+        maturity=closing;
+        output;
+      end;
+    run;
+  ]]
+  local prepare=[[
+    proc sort data=lookup out=codes nodupkey; by code; run;
+    proc sort data=orders out=dedup nodupkey; by id; run;
+    proc sort data=dedup out=by_code; by code; run;
+    data stage rejected;
+      merge by_code(in=a) codes(in=b);
+      by code;
+      if a;
+      if b then output stage; else output rejected;
+    run;
+    proc sql;
+      create table enriched as select s.id,s.amount,c.label from stage as s
+      left join codes as c on s.code=c.code order by s.id;
+    quit;
+    data prepared;set enriched;run;
+  ]]
+  it('tracks unique keys through a left MERGE, SQL lookup and counted output',function()
+    local code=success(build(prepare..schedule,{spark_lazy_work=true}))
+    assert.matches('df_schedule.groupBy(F.col("id")).agg(',code,1,true)
+    assert.matches('F.coalesce(F.sum(F.col("interest")), F.lit(0.0))',code,1,true)
+    assert.matches('F.max_by(F.col("closing"), F.col("term"))',code,1,true)
+    local other=success(build(prepare..schedule:gsub('total=0','total=10')))
+    assert.is_nil(other:find('F.max_by(',1,true))
+  end)
+  it('does not infer a total order from repeated emit sites or an unverified join',function()
+    for _,source in ipairs{
+      prepare..schedule:gsub('output;','output;output;'),
+      prepare:gsub('join codes','join lookup')..schedule,
+      prepare:gsub('order by s.id','order by s.amount')..schedule,
+    } do
+      assert.is_truthy(has(build(source),'SEM-BY-SORT'))
+    end
+  end)
+  it('reports the failed producer instead of cascading missing WORK schema errors',function()
+    local result=build([[
+      data broken; set orders; z=unknown_column; run;
+      proc sort data=broken out=kept nodupkey dupout=removed; by id;run;
+      proc sql;create table q as select * from removed;quit;
+      data final;set q;run;
+    ]])
+    assert.is_false(result.ok)
+    local n=0
+    for _,d in ipairs(result.diagnostics) do
+      if d.code=='SEM-BLOCKED' then
+        n=n+1
+        assert.equals('info',d.severity)
+        assert.matches('failed step at line 1',d.message,1,true)
+      end
+    end
+    assert.equals(3,n)
+    assert.is_nil(has(result,'SEM-INPUT-SCHEMA'))
+    assert.is_nil(has(result,'SEM-UNKNOWN-SCHEMA'))
+  end)
+  it('adds calendar PUT formats only in idiomatic compilation and preserves DATE9.',function()
+    local source=[[
+      proc sql;create table calendar as select
+        put(id,date9.) as dt,put(id,yymmn6.) as ym,put(id,ddmmyyd10.) as eu,
+        put(id,julian7.) as ordinal,put(id,year4.) as yr,
+        input(code,b8601da8.) as iso from orders;quit;
+    ]]
+    local code=success(build(source))
+    local display=build('data dated; set orders; format id yymmn6.; run;')
+    success(display)
+    assert.equals('date',display.sql.output_manifest.tables[1].columns[1].sas.temporal.kind)
+    for _,fmt in ipairs{'DATE9.','YYMMN6.','DDMMYYD10.','JULIAN7.','YEAR4.','B8601DA8.'} do
+      assert.matches('"'..fmt..'"',code,1,true)
+    end
+    assert.is_truthy(has(build(source,{spark_fidelity='strict'}),'FUNC-FORMAT'))
+    success(build('data a;set orders;dt=put(id,date9.);run;',{spark_fidelity='strict'}))
+  end)
+end)
+
+describe('Idiomatic DATA steps with multiple OUTPUT sites',function()
+  local function job(source,options)
+    local opts=options or {}
+    opts.dialect='pyspark'
+    opts.spark_lazy_work=true
+    opts.spark_native_inputs=true
+    opts.schema_provider={['work.raw']={
+      {name='id',type='numeric'},{name='text',type='character',length=16},
+      {name='first_day',type='numeric'},{name='last_day',type='numeric'}}}
+    local result=compiler.transpile(source,opts)
+    assert.is_true(result.ok,result.diagnostics[1] and result.diagnostics[1].message)
+    return result.sql.python
+  end
+
+  it('matches OUTPUT destinations by name and filters on the shared validation result',function()
+    local code=job([[
+      data good(keep=id amount opened) bad(keep=id reason);
+        length reason $20;
+        set raw;
+        amount=input(compress(text,'$,'),?? best12.);
+        opened=input(strip(text),?? yymmdd10.);
+        reason='';
+        if missing(amount) then reason='Bad value';
+        else if missing(opened) then reason='Bad date';
+        if reason ne '' then output bad;
+        else output good;
+      run;
+    ]])
+    assert.is_nil(code:find('spark.sql(',1,true))
+    assert.matches('SAS.input(SAS.compress(F.col("text"), "$,"), "BEST12.")',code,1,true)
+    assert.matches('SAS.input(SAS.strip(F.col("text")), "YYMMDD10.")',code,1,true)
+    assert.matches('.when(col_opened.isNull()',code,1,true)
+    assert.matches('df_bad = shared.filter((~SAS.text_eq(F.col("reason"), "")))',code,1,true)
+    assert.matches('df_good = shared.filter(SAS.text_eq(F.col("reason"), ""))',code,1,true)
+    assert.is_nil(code:find('emit_1',1,true))
+  end)
+
+  it('retains snapshots across later assignments even with equal-width targets',function()
+    local code=job([[
+      data labels(keep=text) numbers(keep=id);
+        set raw;
+        if id>0 then output numbers;
+        else do;
+          text='invalid';
+          output labels;
+        end;
+      run;
+    ]])
+    assert.is_nil(code:find('spark.sql(',1,true))
+    assert.matches('df_numbers = shared.filter(F.col("emit_1")).select("id")',code,1,true)
+    assert.matches('df_labels = shared.filter(F.col("emit_2")).select("text")',code,1,true)
+    assert.is_nil(code:find('F.col("id").cast("string")',1,true))
+  end)
+
+  it('expands independent nested loops once per level and respects explicit fold',function()
+    local source=[[
+      data months(keep=start finish) days(keep=start d dow);
+        set raw;
+        if nmiss(first_day,last_day)=0;
+        do offset=0 to intck('month',first_day,last_day);
+          start=intnx('month',first_day,offset,'beginning');
+          finish=intnx('month',start,0,'end');
+          output months;
+          do d=start to finish;
+            dow=weekday(d);
+            output days;
+          end;
+        end;
+      run;
+    ]]
+    local code=job(source)
+    assert.is_nil(code:find('spark.sql(',1,true))
+    assert.equals(2,select(2,code:gsub('SAS%.do_sequence%(','')))
+    assert.matches('df_months = rows.select("start", "finish")',code,1,true)
+    assert.matches('df_days = rows.select("start", "d", "dow")',code,1,true)
+    assert.is_nil(job(source,{spark_loop_strategy='fold'}):find('SAS.do_sequence(',1,true))
+  end)
+
+  it('uses a named PUT mapping and an explicit year alignment',function()
+    local code=job([[
+      proc format; value band 1-2='low' 3-5='high' other='other';run;
+      data a;set raw;
+        length band_text $8;
+        band_text=put(id,band.);
+        due=intnx('year',first_day,id,'sameday');
+      run;
+    ]])
+    assert.matches('rules={(1, 2): "low", (3, 5): "high", ...: "other"}',code,1,true)
+    assert.matches('SAS.intnx("year", F.col("first_day"), F.col("id"), "sameday")',code,1,true)
+    assert.is_nil(code:find('F.expr(',1,true))
+  end)
+end)
+
+describe('PROC SQL character widths on grouping keys',function()
+  local function summary(fields,mode)
+    local result=compiler.transpile('proc sql; create table work.summary as select '..fields..
+      ' from work.deposits group by Region order by Region; quit;', {
+      dialect='pyspark',spark_fidelity=mode or 'idiomatic',spark_write_order='preserve',
+      schema_provider={['work.deposits']={{name='Region',type='character',length=16},
+        {name='amount',type='numeric'}}}})
+    assert.is_true(result.ok,result.diagnostics[1] and result.diagnostics[1].message)
+    return result.sql.python
+  end
+
+  it('formats the key after aggregation without projecting the whole result',function()
+    local fields='Region length=10, count(*) as N, sum(amount) as total, mean(amount) as rate'
+    local code=summary(fields)
+    assert.is_nil(code:find('spark.sql(',1,true))
+    assert.is_nil(code:find('.select(',1,true))
+    assert.matches('.groupBy(F.col("Region"))',code,1,true)
+    assert.matches('F.count(F.lit(1)).cast("double").alias("N")',code,1,true)
+    assert.matches('F.sum(F.col("amount")).alias("total")',code,1,true)
+    assert.matches('F.avg(F.col("amount")).alias("rate")',code,1,true)
+    local pad=assert(code:find('.withColumn("Region", SAS.char_pad(F.col("Region"), 10))',1,true))
+    assert.is_true(code:find('.agg(',1,true)<pad and pad<code:find('.orderBy(',1,true))
+    assert.matches('spark.sql(',summary(fields,'strict'),1,true)
+  end)
+
+  it('preserves SELECT order when a formatted key follows an aggregate',function()
+    local code=summary('count(*) as N, Region length=10')
+    assert.is_nil(code:find('spark.sql(',1,true))
+    assert.matches('%.agg%(.+%.select%(.+F%.col%("N"%).+SAS%.char_pad%(F%.col%("Region"%), 10%)',code)
+  end)
+end)

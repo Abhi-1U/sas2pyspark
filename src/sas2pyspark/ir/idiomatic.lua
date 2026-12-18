@@ -22,6 +22,7 @@
 
 --- A projection plan for deterministic row-local DATA steps. Keep the validated
 --- graph intact for SQL export and for fallback if any Column is unsupported.
+local symbols=require('sas2pyspark.semantic.symbols')
 local M={}
 
 local function constant(node,value)
@@ -151,14 +152,28 @@ function M.plan(graph,tables)
       if key~='origin' and key~='type' and key~='span' and key~='attributes' then need(child) end
     end
   end
+  -- DATA declarations determine schema order, OUTPUT statements determine
+  -- execution order. Match by destination even when the widths happen to agree.
+  local schemas,ordered={},{}
+  for _,schema in ipairs(tables) do
+    schemas[symbols.dataset_key(table.concat(schema.name_parts,'.'))]=schema
+  end
+  -- A later OUTPUT can see additional assignments. Each earlier snapshot
+  -- still references its own SSA versions. Never move a filter across OUTPUT.
+  local function extends(node,prior)
+    while node~=prior and node.kind=='Compute' do node=node.input end
+    return node==prior
+  end
   local source
   for i,root in ipairs(graph.roots) do
     local project=root.input
-    if root.kind~='Emit' or project.kind~='Project' or project.phase~='final_output'
-        or (source and source~=project.input) or targets[root.target.name:lower()]
-        or #project.columns~=#tables[i].columns then return end
-    targets[root.target.name:lower()]=true
-    source=project.input
+    if root.kind~='Emit' or project.kind~='Project' or project.phase~='final_output' then return end
+    local key=symbols.dataset_key(root.target.name)
+    local schema=schemas[key]
+    if not schema or targets[key] or #project.columns~=#schema.columns then return end
+    targets[key],ordered[i]=true,schema
+    if not source or extends(project.input,source) then source=project.input
+    elseif not extends(source,project.input) then return end
     need(root.guard)
     for _,c in ipairs(project.columns) do live[c.version_id]=true end
   end
@@ -183,7 +198,7 @@ function M.plan(graph,tables)
       need(step.filter or step.expr)
     end
   end
-  return {steps=steps,live=live,source=source}
+  return {steps=steps,live=live,source=source,tables=ordered}
 end
 -- Window and loop templates carry version references in their plans. Keep
 -- every such input and drop only assignments outside the dependency closure.
@@ -215,4 +230,57 @@ function M.required(project)
     n=n.input
   end
 end
+-- Recognize FIRST.key reset, sum statement, LAST.key output with an
+-- optional last-row assignment. Reject other effects and non-unique orders.
+function M.group_summary(graph)
+  if #graph.roots~=1 then return end
+  local root=graph.roots[1]
+  local project=root.input
+  if not root.guard or root.guard.kind~='variable' or project.kind~='Project' then return end
+  local node,defs=project.input,{}
+  while node.kind=='Compute' do
+    for _,a in ipairs(node.assignments) do defs[a.version_id]=a.expression end
+    node=node.input
+  end
+  if node.kind~='WindowState' or node.plan.kind~='running_sum' then return end
+  local sum=node.plan
+  if not sum.reset or not constant(sum.reset.value,0) or sum.expression.kind~='variable' then return end
+  node=node.input
+  while node.kind=='Compute' do
+    for _,a in ipairs(node.assignments) do if a.expression.kind~='missing' then return end end
+    node=node.input
+  end
+  if node.kind~='GroupFlag' or node.input.kind~='Scan' then return end
+  local by=node.plan
+  if #by.prefix~=1 or #by.flags~=2 or by.prefix[1].type.kind~='numeric' then return end
+  local key=by.prefix[1].version_id
+  local first,last=by.flags[1].target.version_id,by.flags[2].target.version_id
+  if by.flags[1].direction~='previous' or by.flags[2].direction~='next' or
+     sum.reset.guard.version_id~=first then return end
+  local guard=root.guard.version_id
+  if guard~=last then
+    local flag=defs[guard]
+    if not flag or flag.kind~='conditional' or flag.test.version_id~=last or
+        not constant(flag.if_true,1) or not constant(flag.if_false,0) then return end
+  end
+  local keys=sum.order.keys
+  if #keys~=#by.order.keys then return end
+  for i,k in ipairs(keys) do
+    if k.version_id~=by.order.keys[i].version_id or k.descending~=by.order.keys[i].descending then return end
+  end
+  local columns=project.columns
+  if #columns<2 or #columns>3 or columns[1].version_id~=key or
+      columns[2].version_id~=sum.target.version_id then return end
+  local result={source=node.input,key=key,amount=sum.expression.version_id,columns=columns}
+  if columns[3] then
+    local value=defs[columns[3].version_id]
+    if not value or value.kind~='conditional' or value.test.version_id~=guard or
+        value.if_true.kind~='variable' or #keys~=2 or keys[1].version_id~=key or
+        not keys[2].loop_index or keys[2].type.kind~='numeric' then return end
+    result.last=value.if_true.version_id
+    result.order=keys[2]
+  end
+  return result
+end
+
 return M

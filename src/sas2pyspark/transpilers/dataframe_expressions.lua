@@ -262,6 +262,10 @@ emit=function(node,ctx,resolve)
     end
   elseif kind=='unary' then
     if node.operator:lower()=='not' then
+      if ctx.data_step and node.operand.operator=='^=' and node.operand.operand_type=='character' then
+        local equal={kind='binary',operator='=',left=node.operand.left,right=node.operand.right}
+        return emit(equal,ctx,resolve)
+      end
       local value=predicate(node.operand,ctx,resolve)
       if value then return '(~'..value..')' end
     else
@@ -281,6 +285,21 @@ emit=function(node,ctx,resolve)
       if spec.yearcutoff and spec.yearcutoff~=1926 then args[#args+1]='yearcutoff='..spec.yearcutoff end
       if spec.locale and spec.locale~='en_US' then args[#args+1]='locale='..literal(spec.locale) end
       return python.call('SAS.'..id:lower(),args)
+    elseif id=='PUT' and spec and spec.custom and spec.format_name and spec.custom.input_type=='numeric' then
+      local value=emit(node.args[1],ctx,resolve)
+      if not value then return end
+      local rules={}
+      for _,rule in ipairs(spec.custom.rules) do
+        local lo,hi=rule.low,rule.high
+        local key=lo.missing and 'None' or tostring(lo.value)
+        if hi then
+          if lo.bound or hi.bound or lo.open or hi.open then return end
+          key='('..key..', '..tostring(hi.value)..')'
+        end
+        rules[#rules+1]=key..': '..literal(rule.label.value,true)
+      end
+      if spec.custom.other then rules[#rules+1]='...: '..literal(spec.custom.other.value,true) end
+      return python.call('SAS.put',{value,literal(spec.format_name),'rules={'..table.concat(rules,', ')..'}'})
     elseif id=='SAS_RESIZE' and spec and spec.binary then
       local value=emit(node.args[1],ctx,resolve)
       if value then return python.call('SAS.fixed_bytes',{value,tostring(spec.length)}) end
@@ -330,12 +349,48 @@ emit=function(node,ctx,resolve)
     elseif id=='YEAR' then
       local args=args_of(node.args,ctx,resolve)
       if args then return python.call('SAS.year',args) end
+    elseif ctx.options.spark_fidelity=='idiomatic' and (id=='INTCK' or id=='INTNX') and
+        spec and spec.interval and (id=='INTCK' or node.args[4]) then
+      local interval=node.args[1]
+      local option=node.args[4]
+      if interval.kind~='literal' or interval.macro_parts or
+          (option and (option.kind~='literal' or option.macro_parts)) then return end
+      local unit=interval.value:lower()
+      if unit~='month' and unit~='year' then return end
+      local args=args_of({node.args[2],node.args[3]},ctx,resolve)
+      if not args then return end
+      table.insert(args,1,literal(unit))
+      if option then args[4]=literal(option.value:lower()) end
+      return python.call('SAS.'..id:lower(),args)
+    elseif ctx.options.spark_fidelity=='idiomatic' and (id=='DAY' or id=='WEEKDAY') then
+      local args=args_of(node.args,ctx,resolve)
+      if args then return python.call('SAS.'..id:lower(),args)..'.cast("double")' end
     elseif id=='INTNX' then
       local interval,date,step,alignment=table.unpack(node.args)
       if interval.kind~='literal' or interval.macro_parts or interval.value:lower()~='month' or
           not alignment or alignment.kind~='literal' or alignment.macro_parts or alignment.value:lower()~='same' then return end
       local args=args_of({date,step},ctx,resolve)
       if args then return python.call('SAS.intnx',{literal(interval.value),args[1],args[2],literal(alignment.value)}) end
+    elseif id=='COMPRESS' and ctx.options.spark_fidelity=='idiomatic' then
+      local args=args_of(node.args,ctx,resolve)
+      if not args then return end
+      -- Literal character lists let the runtime build a native regexp_replace.
+      for i=2,#args do
+        local arg=node.args[i]
+        if arg.kind=='literal' and not arg.macro_parts then args[i]=literal(arg.value,true) end
+      end
+      return python.call('SAS.compress',args)
+    elseif id=='PROPCASE' and ctx.options.spark_fidelity=='idiomatic' then
+      local args=args_of(node.args,ctx,resolve)
+      if args then return python.call('SAS.propcase',args) end
+    elseif id=='COALESCEC' and ctx.options.native_columns then
+      local args=args_of(node.args,ctx,resolve)
+      if not args then return end
+      local result=python.call('SAS.coalescec',args)
+      if spec and spec.sql_buffer then
+        return python.call('F.substring',{result,'1',tostring(node.type.length)})
+      end
+      return result
     elseif column_helpers[id] then
       if id=='COALESCE' and node.type.kind~='numeric' then return end
       local args=args_of(node.args,ctx,resolve)
