@@ -54,6 +54,8 @@ function M.emit(query,ctx,table_schema,options)
     end
     return 'F.col('..py.literal((alias and quote(alias)..'.' or '')..quote(name))..')'
   end
+  local union=query.kind=='set_operation' and query.op=='union_all' and
+    ctx.options.spark_fidelity=='idiomatic' and ctx.options.spark_native_inputs
   local lazy=ctx.options.spark_lazy_work
   local function frame(label,value)
     if lazy then return value end
@@ -98,7 +100,7 @@ function M.emit(query,ctx,table_schema,options)
         reads[var]={name=name,member=member:lower(),expr=table_expr}
         return from.alias and var..'.alias('..py.literal(from.alias)..')' or var
       end
-      result=frame('source',table_expr)
+      result=union and table_expr or frame('source',table_expr)
     elseif from.query then
       result=emit(from.query)
     end
@@ -126,7 +128,7 @@ function M.emit(query,ctx,table_schema,options)
     end
   end
 
-  emit=function(q)
+  emit=function(q,arm)
     if q.kind~='select' or q.having or q.remerge or q.limit or q.macro_capture then return end
     local current=source(q.from)
     if not current then return end
@@ -186,7 +188,7 @@ function M.emit(query,ctx,table_schema,options)
     if #groups>0 and next(dependencies) then return end
     -- DISTINCT and preserved ordering prevent fusing storage casts, but
     -- do not change the types of trusted pass-through columns.
-    local native=ctx.options.spark_native_inputs and q==query and (fuse or has_star or not table_schema)
+    local native=ctx.options.spark_native_inputs and (arm or q==query and (fuse or has_star or not table_schema))
       and not options.list_filter and #groups==0 and not next(dependencies)
     local fields,stats={},{}
     local skip_until=0
@@ -275,6 +277,44 @@ function M.emit(query,ctx,table_schema,options)
     return current,names,native
   end
 
+  local function expression(current)
+    if lazy and current:find('\n',1,true) then
+      return '(\n    '..current:gsub('\n','\n    ')..'\n)'
+    end
+    return current
+  end
+
+  if union then
+    -- Flatten only UNION ALL. A distinct UNION anywhere needs SQL semantics.
+    local frames,columns={},table_schema and table_schema.columns
+    local function append(q)
+      if q.kind=='set_operation' then
+        return q.op=='union_all' and not q.limit and append(q.left) and append(q.right)
+      end
+      -- Joined branches need their own qualified inputs and read bindings.
+      if #(q.joins or {})>0 then return end
+      local value,names=emit(q,true)
+      if not value then return end
+      if not columns then
+        -- A standalone SELECT has no write descriptor.
+        columns={}
+        local output=require('sas2pyspark.dialects.spark_output')
+        for i,field in ipairs(q.columns) do
+          local t,attr=field.expr.type,field.attributes or {}
+          if not t or (t.kind~='numeric' and t.kind~='character') then return end
+          columns[i]=output.map_column({name=names[i],type=t.kind,length=t.length,
+            semantic_kind=t.semantic_kind,format=attr.format,informat=attr.informat})
+        end
+      end
+      frames[#frames+1]=expression(value)
+      return true
+    end
+    if not append(query) then return end
+    local aligned=require('sas2pyspark.transpilers.idiomatic').align_columns(frames,columns,{positional=true,identifier=field_name})
+    if aligned then return lines,aligned,reads end
+    return
+  end
+
   local current,names,native=emit(query)
   if not current then return end
   if table_schema and not fuse then
@@ -298,10 +338,7 @@ function M.emit(query,ctx,table_schema,options)
       current=frame('result',method(current,'withColumns',{'{'..items..'}'}))
     end
   end
-  if lazy and current:find('\n',1,true) then
-    current='(\n    '..current:gsub('\n','\n    ')..'\n)'
-  end
-  return lines,current,reads
+  return lines,expression(current),reads
 end
 
 return M

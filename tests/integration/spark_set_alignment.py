@@ -20,7 +20,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Exercise generated lazy SET jobs against local Spark DataFrames."""
+"""Exercise generated lazy SET and UNION ALL jobs against local Spark DataFrames."""
 from datetime import date, datetime, timezone
 from pathlib import Path
 import runpy
@@ -52,6 +52,15 @@ run;
 data work.filtered;
   set order.north(where=(id>1)) order.south(rename=(name=city)) order.east(keep=id);
 run;
+proc sql;
+  create table work.sql_append as
+    select * from order.north
+    union all select id as code, name as city from order.south
+    union all select * from order.north where id=1;
+  create table work.swapped as
+    select id, start from order.east
+    union all select start, id from order.east;
+quit;
 """
 
 
@@ -76,6 +85,10 @@ def verify(spark, folder):
     assert rows == [
         (1., "A", None, None), (2., "B", None, None), (3., "abcd ", 1., None),
         (4., " " * 5, -1., None), (5., " " * 5, None, 90123.5)], rows
+    assert work["sql_append"].columns == ["ID", "NAME"]
+    assert work["sql_append"].orderBy("ID").collect() == [
+        (1., "A"), (1., "A"), (2., "B"), (3., "abcdé")]
+    assert work["swapped"].orderBy("id").collect() == [(-1., 4.), (4., -1.)]
     assert work["twice"].orderBy("ID").collect() == [
         (1., "A", 2.), (1., "A", 2.), (2., "B", 3.), (2., "B", 3.)]
     assert work["filtered"].orderBy("ID").collect() == [

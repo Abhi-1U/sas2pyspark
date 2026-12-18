@@ -58,13 +58,15 @@ local function collection(items,dict)
 end
 
 -- Emit each column once, independent of the number of input tables.
-function M.align_columns(frames,columns,resize)
+function M.align_columns(frames,columns,options)
+  options=options or {}
+  local resize=options.resize
   local groups={character={},numeric={},dates={},datetimes={}}
   for _,field in ipairs(columns) do
     if field.spark_type=='BINARY' then return end
     local sas=field.sas
     local temporal=sas.temporal and sas.temporal.kind
-    local value=lit(field.name)
+    local value=(options.identifier or lit)(field.name)
     local group=groups.numeric
     if sas.type=='character' then
       group=groups.character
@@ -73,7 +75,8 @@ function M.align_columns(frames,columns,resize)
     elseif temporal=='datetime' then group=groups.datetimes end
     group[#group+1]=value
   end
-  local args={frames}
+  local args={type(frames)=='table' and collection(frames) or frames}
+  if options.positional then args[#args+1]='positional=True' end
   for _,key in ipairs{'character','numeric','dates','datetimes'} do
     if #groups[key]>0 then args[#args+1]=key..'='..collection(groups[key],key=='character') end
   end
@@ -124,7 +127,7 @@ local function stack(node,ctx,refs)
     if #widths>0 then resize[#resize+1]=(i-1)..': '..collection(widths) end
     frames[i]=frame
   end
-  return M.align_columns(collection(frames),fields,resize)
+  return M.align_columns(frames,fields,{resize=resize})
 end
 
 -- Only a proven left match on numeric keys can use the direct join template.

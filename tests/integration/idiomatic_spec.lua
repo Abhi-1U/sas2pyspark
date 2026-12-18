@@ -861,3 +861,47 @@ describe('Idiomatic multi-input SET',function()
     end
   end)
 end)
+
+describe('Idiomatic PROC SQL UNION ALL',function()
+  local sql=[[
+    proc sql;
+      create table work.append as
+        select * from orders union all select * from orders
+        union all select * from orders union all select * from orders;
+    quit;]]
+
+  it('uses one positional alignment without projecting every input or output',function()
+    for _,profile in ipairs{'generic','minio-delta','minio-hive'} do
+      local job=generate(sql,'idiomatic',{spark_profile=profile})
+      assert.equals(1,select(2,job:gsub('SAS%.align_column_schema%(','')))
+      assert.matches('positional=True',job,1,true)
+      assert.matches('numeric=["id", "amount"]',job,1,true)
+      for _,unneeded in ipairs{'spark.sql(','.cast(','.select(','.unionByName('} do
+        assert.is_nil(job:find(unneeded,1,true))
+      end
+    end
+  end)
+
+  it('retains branch expressions and the first SELECT names in lazy queries',function()
+    local job=generate([[
+      proc sql;
+        select id as first_id, amount from orders
+        union all select amount, id+1 as next_id from orders where id>1;
+      quit;]],'idiomatic',{spark_lazy_work=true})
+    assert.matches('queries.append(SAS.align_column_schema(',job,1,true)
+    assert.matches('numeric=["first_id", "amount"]',job,1,true)
+    assert.matches('.filter(',job,1,true)
+    assert.matches('.alias("next_id")',job,1,true)
+  end)
+
+  it('keeps distinct unions, strict mode and native opt-out on the SQL path',function()
+    for _,job in ipairs{
+      generate((sql:gsub('union all','union',1)),'idiomatic'),
+      generate((sql:gsub('union all','union')),'idiomatic'),
+      generate(sql,'strict'),
+      generate(sql,'idiomatic',{spark_native_inputs=false}),
+    } do
+      assert.is_nil(job:find('SAS.align_column_schema(',1,true))
+    end
+  end)
+end)

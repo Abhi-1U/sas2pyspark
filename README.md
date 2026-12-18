@@ -637,6 +637,15 @@ converted to SAS days and seconds using the Spark session time zone.
 Input options such as WHERE run before alignment. Use SAS numeric time units
 when a filter depends on those units.
 
+In idiomatic native mode, PROC SQL appends such as
+`SELECT * FROM ORDER.NORTH UNION ALL SELECT * FROM ORDER.SOUTH` use the
+same helper with `positional=True`. The first SELECT supplies the output
+names. Later SELECTs match by position, even when aliases differ. Each
+branch must have the same number of columns with compatible types.
+Filters and expressions run before alignment. Duplicate rows are retained.
+Queries that mix in a distinct `UNION` or require unsupported DataFrame
+operations continue through Spark SQL.
+
 For a single SET input, idiomatic mode treats an unconditional
 `ID = INPUT(ID,8.);` as a replacement of the character column with a
 numeric column. With native inputs and an unchanged column list, the

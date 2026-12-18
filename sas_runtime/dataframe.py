@@ -30,8 +30,10 @@ from pyspark.sql.types import ArrayType, DoubleType, StructField, StructType
 from ._columns import char_pad, number
 
 
-def align_column_schema(frames, *, character=None, numeric=(), dates=(), datetimes=(), resize=None):
-    """Align and stack SET inputs by name, retaining duplicates and first-seen column order.
+def align_column_schema(frames, *, character=None, numeric=(), dates=(), datetimes=(), resize=None,
+                        positional=False):
+    """Stack inputs, preserving duplicates. SET matches by name and SQL UNION ALL
+    matches by position using the first SELECT's names.
 
     Character widths are in bytes. Only inputs listed in resize (by zero-based
     position) need width conversion. Spark dates and timestamps use SAS units
@@ -53,10 +55,13 @@ def align_column_schema(frames, *, character=None, numeric=(), dates=(), datetim
 
     order = {}
     schemas = []
+    first = frames[0].schema if positional else None
     for frame in frames:
+        if positional and len(frame.schema) != len(targets):
+            raise ValueError("UNION ALL requires equal column counts")
         fields = {}
-        for field in frame.schema:
-            key = field.name.lower()
+        for index, field in enumerate(frame.schema):
+            key = (first[index] if positional else field).name.lower()
             if key in fields:
                 raise ValueError(f"Ambiguous SET column: {field.name}")
             fields[key] = field
@@ -64,7 +69,7 @@ def align_column_schema(frames, *, character=None, numeric=(), dates=(), datetim
                 order[key] = targets[key]
         schemas.append(fields)
     if not targets or len(order) != len(targets):
-        raise ValueError("SET requires each declared column in at least one input")
+        raise ValueError("Alignment requires each declared column in at least one input")
 
     def ref(name):
         return F.col("`" + name.replace("`", "``") + "`")
