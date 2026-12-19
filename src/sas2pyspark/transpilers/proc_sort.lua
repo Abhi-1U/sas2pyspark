@@ -424,6 +424,28 @@ function M.emit(ir,ctx)
   return result,issues
 end
 
+-- Keep the review point next to the generated operation, even on SQL fallback.
+function M.order_warning(plan,line)
+  if not plan.unordered_key then return end
+  local keys={}
+  for i,key in ipairs(plan.by) do keys[i]=name_of(key.column) end
+  local function comment_text(value) return (value:gsub('[%c]', ' ')) end
+  return table.concat({
+    '# WARNING SAS-ORDER-001',
+    '# Source       Line '..(line or 'unknown'),
+    '# Operation    PROC SORT NODUPKEY',
+    '# Dataset      '..comment_text(name_of(plan.source.name)),
+    '# Key          '..comment_text(table.concat(keys, ', ')),
+    '#',
+    '# SAS retains the first observation within each key.',
+    '# No verified input order is available. Spark may retain a different',
+    '# observation when duplicate keys contain conflicting values.',
+    plan.dupout and '# Review the shared DUPOUT ranking. Row values are a technical fallback.'
+      or '# Review which row should survive before relying on this result.',
+    '# If the choice matters, order a window within each key by a business tie-breaker.',
+  }, '\n')
+end
+
 -- Unsequenced idiomatic NODUPKEY. Normalize SAS character keys privately,
 -- and keep both DUPOUT branches on the same ranking of the original values.
 function M.key_dataframe(plan,ctx)

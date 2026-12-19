@@ -480,6 +480,12 @@ function Parser:proc()
   while self:at().kind~='eof' do
     if self:accept('QUIT') then self:expect(';');closed=true;break end
     if self:is('RUN') and self:peek().raw==';' then
+      if self.opts.spark_fidelity=='idiomatic' then
+        self:take()
+        self:take()
+        closed=true
+        break
+      end
       statements[#statements+1]=self:unsupported('PAR-303','RUN does not terminate PROC SQL; use QUIT');
     elseif self:accept(';') then -- empty SQL statement
     else
@@ -523,7 +529,10 @@ function Parser:proc()
       else self:diag('PAR-108','Expected SQL statement semicolon');self:recover() end
     end
   end
-  if not closed then self:diag('PAR-109','PROC SQL is missing QUIT;') end
+  if not closed then
+    self:diag('PAR-109',self.opts.spark_fidelity=='idiomatic' and
+      'PROC SQL is missing QUIT; or RUN;' or 'PROC SQL is missing QUIT;')
+  end
   return self:node('ProcSql',open.start,self.t[self.i-1].finish,
     {statements=statements,terminated=closed,noprint=noprint})
 end

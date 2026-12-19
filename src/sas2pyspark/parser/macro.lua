@@ -102,7 +102,7 @@ local function arithmetic(s,p,fail)
   return value
 end
 
-function M.expand(source,preserve_values,preserve_lists,retain,skip_libname)
+function M.expand(source,preserve_values,preserve_lists,retain,skip_libname,sql_run)
   if not source:find('[&%%][%a_&]') and not source:find(':',1,true)
       and not (skip_libname and source:find(libname)) then return source,{} end
   local locate=span.index(source)
@@ -275,7 +275,7 @@ function M.expand(source,preserve_values,preserve_lists,retain,skip_libname)
         local token,after=source:match('^('..identifier..')()',p)
         if beginning and token and token:upper()=='PROC' then
           sql=(source:match('^('..identifier..')',space(source,after)) or ''):upper()=='SQL'
-        elseif beginning and token and token:upper()=='QUIT' then sql=false end
+        elseif beginning and token and (token:upper()=='QUIT' or sql_run and token:upper()=='RUN') then sql=false end
         local name,finish
         if sql and token and token:upper()=='INTO' then
           name,finish=source:match('^%s*:%s*('..identifier..')()',after)

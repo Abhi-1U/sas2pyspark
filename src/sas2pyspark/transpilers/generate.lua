@@ -245,6 +245,7 @@ local function emit_python(steps,bundle,clean,profile)
           lines[#lines+1]=call
         end
       end
+      if step.order_warning then table.insert(lines,1,step.order_warning) end
       if clean and step.label then table.insert(lines,1,step.label) end
       if step.reads then
         local inputs={}
@@ -522,6 +523,7 @@ function M.emit(ir, ctx)
         end
       end
       python_steps[index]={first=first,last=#bundle.statements,root=root,label=label,names=names,
+        order_warning=is_sort and sort.order_warning(root.input.plan,line),
         native=native,group=group,frame=frame,target=target,reads=reads,inputs=inputs}
     end
   end

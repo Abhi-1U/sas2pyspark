@@ -456,6 +456,11 @@ Columns for supported DATA steps, PROC SQL and PROC SORT. Install the current
 runtime with `python3 -m pip install .` on the Spark environment. The idiomatic
 Hive and Delta jobs import their session and writer helpers from this package.
 
+In idiomatic mode, the transpiler accepts `QUIT;`, `RUN;` and `QUIT; RUN;`
+at the end of PROC SQL. It treats a standalone `RUN;` as the end of the
+SQL step, so start a new PROC SQL for any subsequent SQL statements.
+Strict mode continues to require `QUIT;`.
+
 ```sh
 lua cli/sas2pyspark --input program.sas --schema inputs.csv --target pyspark \
   --spark-profile minio-delta --spark-fidelity idiomatic --output generated.py
@@ -1096,7 +1101,12 @@ evidence. Without a deterministic order, dependent steps can raise
 `SEM-ORDER-REQUIRED`.
 
 In idiomatic PySpark, `NODUPKEY` without observation metadata warns with
-`SEM-SORT-TIES`. For ordinary native deduplication into a new target, Spark can
+`SEM-SORT-TIES`. Generated Python also marks the affected step with
+`# WARNING SAS-ORDER-001`, including the SAS line, input dataset and BY keys.
+If conflicting rows matter, review the survivor rule. Use a window partitioned
+by the original keys and order it by the approved tie-breaker, resolving any
+remaining ties. Adding the tie-breaker to the partition keys changes which
+rows count as duplicates. For ordinary native deduplication into a new target, Spark can
 select any survivor using `dropDuplicates`. SAS character keys are compared
 after trimming trailing blanks and treating nulls as blanks. For `DUPOUT=`,
 a shared window ranks rows by input values in column order. This produces

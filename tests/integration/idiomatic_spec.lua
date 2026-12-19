@@ -47,6 +47,30 @@ data report;
   drop scratch unused;
 run;]]
 
+describe('PROC SQL terminators',function()
+  local sql='proc sql; create table tmp as select id from orders; '
+  local next_step=' data result; set tmp; run;'
+  it('accepts RUN and optional RUN after QUIT only in idiomatic mode',function()
+    local expected=generate(sql..'quit;'..next_step,'idiomatic')
+    for _,ending in ipairs{'run;', 'QUIT;RUN;', 'quit; /* done */ RuN ;'} do
+      assert.equals(expected,generate(sql..ending..next_step,'idiomatic'))
+      assert.equals(generate(sql..'quit;','idiomatic'),generate(sql..ending,'idiomatic'))
+      assert.is_false(compiler.transpile(sql..ending,{dialect='pyspark',
+        spark_fidelity='strict',schema_provider=schema}).ok)
+    end
+  end)
+  it('leaves subsequent SQL steps and macro expansion intact',function()
+    local tail=' libname fd "/tmp/fd"; proc sql; create table final as select id from tmp; quit;'
+    assert.equals(generate(sql..'quit;'..tail,'idiomatic'),generate(sql..'run;'..tail,'idiomatic'))
+  end)
+  it('still requires a complete terminator',function()
+    for _,ending in ipairs{'', 'run', 'quit; run', 'quit; run extra;'} do
+      assert.is_false(compiler.transpile(sql..ending,{dialect='pyspark',
+        spark_fidelity='idiomatic',schema_provider=schema}).ok)
+    end
+  end)
+end)
+
 describe('PySpark fidelity',function()
   it('preserves native input columns while respecting SET projections',function()
     local job=generate([[
@@ -933,6 +957,8 @@ describe('Idiomatic observation order and control flow',function()
     local result=build(dedup,{spark_lazy_work=true})
     local code=success(result)
     assert.equals('warning',has(result,'SEM-SORT-TIES').severity)
+    assert.equals(1,select(2,code:gsub('SAS%-ORDER%-001','')))
+    assert.matches('Review the shared DUPOUT ranking',code,1,true)
     assert.equals(1,select(2,code:gsub('F.row_number%(','')))
     assert.matches('df_kept = ranked_rows.filter(',code,1,true)
     assert.matches('df_removed = ranked_rows.filter(',code,1,true)
@@ -942,8 +968,20 @@ describe('Idiomatic observation order and control flow',function()
       key='amount',stable=true,unique=true,source='metadata'}}})
     assert.matches('ROW_NUMBER()',success(ordered),1,true)
     assert.is_nil(has(ordered,'SEM-SORT-TIES'))
+    assert.is_nil(success(ordered):find('SAS-ORDER-001',1,true))
     assert.is_truthy(has(build(dedup,{spark_fidelity='strict'}),'SEM-ORDER-REQUIRED'))
     assert.is_truthy(has(build('proc sort data=orders out=kept noduprecs;by id;run;'),'SEM-ORDER-REQUIRED'))
+  end)
+  it('marks only unordered NODUPKEY steps with their source and all BY keys',function()
+    local source='proc sort data=orders out=a;by id;run;\nproc sort data=orders out=b nodupkey;by id code;run;'
+    for _,opts in ipairs{{spark_lazy_work=true},{spark_write_order='preserve'}} do
+      local code=success(build(source,opts))
+      assert.equals(1,select(2,code:gsub('SAS%-ORDER%-001','')))
+      assert.matches('# Source       Line 2',code,1,true)
+      assert.matches('# Operation    PROC SORT NODUPKEY',code,1,true)
+      assert.matches('# Dataset      orders',code,1,true)
+      assert.matches('# Key          id, code',code,1,true)
+    end
   end)
   it('uses dropDuplicates and normalizes SAS character keys without changing the output',function()
     local code=success(build([[

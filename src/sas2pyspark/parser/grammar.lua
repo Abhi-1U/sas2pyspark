@@ -198,7 +198,7 @@ local function boundary(source, start, kind)
         if nextstep then return i, false, macro_pos, errors end
         local end_marker = skip_trivia(source, after, false)
         if source:sub(end_marker, end_marker) == ';' then
-          return end_marker + 1, true, macro_pos, errors
+          return end_marker + 1, true, macro_pos, errors, word
         end
         -- RUN/QUIT without semicolon is not a trustworthy terminator.
       end
@@ -297,7 +297,7 @@ local function parse_step_impl(source, pos, opts)
     local at = skip_trivia(source, after, false)
     proc_name = get_word(source, at)
   end
-  local finish, terminated, macro_pos, scan_diags = boundary(source, first, proc_name=='SQL' and 'SQL' or word)
+  local finish, terminated, macro_pos, scan_diags, terminator = boundary(source, first, proc_name=='SQL' and 'SQL' or word)
   append(diags, scan_diags)
   if not terminated then
     diags[#diags + 1] = diagnostic(source, 'PAR-003',
@@ -339,6 +339,15 @@ local function parse_step_impl(source, pos, opts)
     node.terminated = terminated
     if opts.retain_trivia then node.trivia = details.trivia end
   end
+  -- A standalone RUN after SQL QUIT is a no-op. Keep it outside the
+  -- SQL subparser's source span and never consume a following step header.
+  if proc_name=='SQL' and terminator=='QUIT' and opts.spark_fidelity=='idiomatic' then
+    local next_word,next_pos=get_word(source,skip_trivia(source,finish,true))
+    if next_word=='RUN' then
+      local semi=skip_trivia(source,next_pos,false)
+      if source:sub(semi,semi)==';' then finish=semi+1 end
+    end
+  end
   return canonical(node,source), finish, diags
 end
 
@@ -377,7 +386,7 @@ function G.parse(source, opts)
   local macro=require('sas2pyspark.parser.macro')
   local preserve=opts and (opts.retain_macros or opts.spark_profile=='minio-hive' or opts.spark_profile=='minio-delta')
   local expanded,map,issues=macro.expand(source,preserve,preserve and opts.spark_fidelity=='idiomatic',
-    opts and opts.retain_macros,opts and opts.dialect=='pyspark')
+    opts and opts.retain_macros,opts and opts.dialect=='pyspark',opts and opts.spark_fidelity=='idiomatic')
   if not expanded then return nil,issues end
   local ast,diagnostics=parse_program(expanded,opts)
   if preserve then macro.bind_values(ast,map,expanded) end
