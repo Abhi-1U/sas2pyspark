@@ -176,9 +176,10 @@ end
 function M.plan(graph,tables)
   if #graph.roots~=#tables or #tables==0 then return end
   local live,definitions,steps={},{},{}
+  local function use(id) live[id]=(live[id] or 0)+1 end
   local function need(node)
     if type(node)~='table' then return end
-    if node.kind=='variable' then live[node.version_id]=true;return end
+    if node.kind=='variable' then use(node.version_id);return end
     for key,child in pairs(node) do
       if key~='origin' and key~='type' and key~='span' and key~='attributes' then need(child) end
     end
@@ -189,7 +190,7 @@ function M.plan(graph,tables)
   for i,root in ipairs(graph.roots) do
     ordered[i]=outputs[i].schema
     need(root.guard)
-    for _,c in ipairs(root.input.columns) do live[c.version_id]=true end
+    for _,c in ipairs(root.input.columns) do use(c.version_id) end
   end
   local function visit(n)
     if n.kind=='Filter' or n.kind=='Compute' then

@@ -365,7 +365,7 @@ local function emit_predicate_internal(node, ctx)
   return nil, { diag('SEM-105', 'Predicate requires explicit boolean/numeric semantic annotation', node) }
 end
 
-emit_node = function(node, ctx)
+local function emit_value(node, ctx)
   if not ctx_ok(ctx) then return nil, { diag('SQL-001', 'Missing dialect context', node) } end
   local kind = canonical_kind(node)
   if kind == 'Literal' or kind == 'Missing' then return E.emit_literal(node, ctx) end
@@ -397,7 +397,7 @@ emit_node = function(node, ctx)
     end
     local arg,ds
     if node.star and name=='COUNT' then arg,ds='*',{}
-    else arg,ds=emit_node(node.args[1],ctx) end
+    else arg,ds=emit_node(node.args[1],ctx.ungrouped or ctx) end
     if not arg then return nil,ds end
     if node.sas_character_count then arg="NULLIF(RTRIM("..arg.."), '')" end
     if name=='NMISS' then name,arg='COUNT','CASE WHEN '..arg..' IS NULL THEN 1 END' end
@@ -521,9 +521,11 @@ emit_node = function(node, ctx)
       operand_type=node.operand_type,character_mode=node.character_mode,origin=node.origin}
     local a,ad=compare(v,lo,'>=',cmp,ctx)
     local b,bd=compare(v,hi,'<=',cmp,ctx)
-    append(vd,ad);append(vd,bd)
-    if not a or not b then return nil,vd end
-    local sql='('..a..' AND '..b..')'
+    local c,cd=compare(v,hi,'>=',cmp,ctx)
+    local d,dd=compare(v,lo,'<=',cmp,ctx)
+    append(vd,ad);append(vd,bd);append(vd,cd);append(vd,dd)
+    if not a or not b or not c or not d then return nil,vd end
+    local sql='(('..a..' AND '..b..') OR ('..c..' AND '..d..'))'
     return node.negated and '(NOT '..sql..')' or sql,vd
   end
   if kind == 'InList' then
@@ -562,6 +564,14 @@ emit_node = function(node, ctx)
     return table.concat(pieces), ds
   end
   return nil, { diag('SQL-404', 'Unsupported IR expression kind: ' .. tostring(kind), node) }
+end
+
+-- After grouping, SELECT and HAVING must reference the exact normalized
+-- Spark grouping expression. Aggregate arguments still read the source rows.
+emit_node = function(node,ctx)
+  local sql,ds=emit_value(node,ctx)
+  if sql and ctx.group_keys then sql=ctx.group_keys[sql] or sql end
+  return sql,ds
 end
 
 local function finish(sql, diagnostics, ctx, expr)

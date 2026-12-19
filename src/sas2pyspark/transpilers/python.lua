@@ -143,6 +143,43 @@ function M.input(ctx,name,quoted)
   return 'spark.table('..M.identifier(ctx.macro_parameters,'tables',name,quoted)..')'
 end
 
+-- Apply input WHERE and observation bounds on physical columns, before
+-- projection or renaming. The SET count is bound once per DATA step.
+function M.scan(ctx,scan,quoted,options)
+  options=options or {}
+  local frame=M.input(ctx,scan.dataset,quoted)
+  local slice=scan.slice
+  if slice then
+    local expressions=require('sas2pyspark.transpilers.dataframe_expressions')
+    local function col(name)
+      if not name:match('^[%a_][%w_]*$') then name='`'..name:gsub('`','``')..'`' end
+      return 'F.col('..M.literal(name)..')'
+    end
+    if options.predicate then
+      frame=M.call(frame..'.filter',{options.predicate})
+    elseif slice.condition then
+      local refs={}
+      for _,c in ipairs(scan.columns) do refs[c.version_id]=col(c.source_name or c.name) end
+      local test=expressions.predicate(slice.condition,ctx,function(c) return refs[c.version_id] end)
+      if not test then return end
+      frame=M.call(frame..'.filter',{test})
+    end
+    local keys={}
+    for i,key in ipairs(slice.keys) do
+      local value=col(key.name)
+      if require('sas2pyspark.dialects.spark_output').is_text(key.type) then value=expressions.text_key(value) end
+      keys[i]=value..(key.descending and '.desc_nulls_last()' or '.asc_nulls_first()')
+    end
+    if #keys>0 then frame=M.call(frame..'.orderBy',keys) end
+    if slice.offset>0 then frame=frame..'.offset('..slice.offset..')' end
+    if slice.limit then frame=frame..'.limit('..slice.limit..')' end
+  end
+  if scan.count_name and not options.inline_count then
+    frame=M.call(frame..'.withColumn',{M.literal(scan.count_name),'F.lit(_sas_set_count).cast("double")'})
+  end
+  return frame
+end
+
 function M.output_call(profile,frame,name,macros)
   local args={frame,M.identifier(macros,'tables',name)}
   if macros and macros.lazy_work then
@@ -173,11 +210,15 @@ function M.write(ctx,frame,name,quoted)
     ').mode("error").saveAsTable('..M.identifier(ctx.macro_parameters,'tables',name,quoted)..')'
 end
 
-function M.append(ctx,frame,name,quoted,schema)
+function M.append(ctx,frame,name,quoted,schema,create,external)
   local macros=ctx.macro_parameters
   local lazy=macros and macros.lazy_work
   local key=dataset_key(name)
   if lazy and not key:find('.',1,true) then
+    if external then
+      return M.output_call('minio-delta',M.call('io.append_work',{M.literal(key),frame}),name,macros)
+    end
+    if create then return M.output_call('minio-delta',frame,name,macros) end
     local base=assert(lazy.sources[key],'Missing PROC APPEND BASE input')
     local columns={}
     for i,output in ipairs(schema.columns) do
@@ -198,10 +239,14 @@ function M.append(ctx,frame,name,quoted,schema)
     args[#args+1]='mode="append"'
     return M.call('sas.write',args)
   end
+  if create then
+    return frame..'.write.format('..M.literal(ctx.options.spark_table_provider or 'parquet')..
+      ').mode("append").saveAsTable('..M.identifier(macros,'tables',name,quoted)..')'
+  end
   return frame..'.write.mode("append").insertInto('..M.identifier(macros,'tables',name,quoted)..')'
 end
 
-function M.emit(steps,clean,runtime,profile,macros,helpers,functions,patterns,temporary_views,native_columns)
+function M.emit(steps,clean,runtime,profile,macros,helpers,functions,patterns,temporary_views,native_columns,has_export,has_mutations)
   local lazy=macros and macros.lazy_work
   local deployment=profile=='minio-hive' or profile=='minio-delta'
   local delta=profile=='minio-delta'
@@ -228,7 +273,11 @@ function M.emit(steps,clean,runtime,profile,macros,helpers,functions,patterns,te
         checks[#checks+1]='    if not isinstance('..name..', str) or not re.fullmatch("'..pattern..'", '..name..'):'
         checks[#checks+1]='        raise ValueError("Invalid SAS identifier for '..name..'")'
       end
-      if active[name] and not active[name].list and
+      if item.derived then
+        local date=item.derived
+        local option=date.shift and 'months='..date.shift or 'day='..date.day
+        checks[#checks+1]='    '..name..' = SAS.macro_date(sas_'..date.base..', '..option..')'
+      elseif active[name] and not active[name].list and
           (item.structural or macros.fixed_names and macros.fixed_names[name]) then
         checks[#checks+1]='    if '..name..' != '..active[name].default..':'
         checks[#checks+1]='        raise ValueError("Recompile SAS after changing '..constant..'")'
@@ -248,7 +297,7 @@ function M.emit(steps,clean,runtime,profile,macros,helpers,functions,patterns,te
   if append then
     signature[#signature+1]='append_run_id=None'
     checks[#checks+1]='    if not isinstance(append_run_id, str) or not append_run_id.strip():'
-    checks[#checks+1]='        raise ValueError("Delta PROC APPEND requires append_run_id")'
+    checks[#checks+1]='        raise ValueError("Persistent Delta APPEND and INSERT require append_run_id")'
   end
   local block=#defaults>0 and '# Editable job defaults. CLI flags override them for one run.\n'..
     table.concat(defaults,'\n')..'\n\n\n' or ''
@@ -392,8 +441,10 @@ def create_session() -> SparkSession:
     lines[#lines+1]='        return "CAST(" + repr(number) + " AS DOUBLE)"'
     lines[#lines+1]=''
   end
-  if native_columns and not delta then
-    table.insert(lines,1,'from pyspark.sql import Window')
+  if has_export then table.insert(lines,1,'from sas_runtime.export import export_file') end
+  if has_mutations then table.insert(lines,1,'from sas_runtime import mutations as tables') end
+  if (native_columns or has_export or has_mutations) and not delta then
+    if native_columns then table.insert(lines,1,'from pyspark.sql import Window') end
     if not functions then table.insert(lines,1,'from sas_runtime import functions as SAS') end
   end
   if functions then

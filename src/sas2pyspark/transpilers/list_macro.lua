@@ -144,7 +144,7 @@ function M.stack(graph,bundle,tables,ctx)
       if input.phase~='set_alignment' or #input.columns~=#project.columns then return end
       scan=input.input
     end
-    if scan.kind~='Scan' or scan.dataset~=info.prefix..info.items[i] or #scan.columns~=#project.columns then return end
+    if scan.kind~='Scan' or scan.slice or scan.count_name or scan.dataset~=info.prefix..info.items[i] or #scan.columns~=#project.columns then return end
     for j,c in ipairs(scan.columns) do
       local field=project.columns[j]
       if (c.source_name or c.name)~=field.name or tables[1].columns[j].name~=field.name then return end

@@ -71,8 +71,7 @@ def generate(directory):
 
 def matches(expected, actual, unit=None):
     if expected is None or actual is None:
-        other = expected if actual is None else actual
-        return other is None or (isinstance(other, float) and not math.isfinite(other))
+        return expected is None and actual is None
     if expected == actual:
         return True
     if unit is None or not math.isfinite(expected) or not math.isfinite(actual):
@@ -96,7 +95,7 @@ def verify(jobs, warehouse, candidate):
     from sas_runtime import functions as sas
 
     assert matches(1.0, 1.005, .01) and not matches(1.0, 1.006, .01)
-    assert matches(None, float("nan")) and not matches(None, 0.)
+    assert not matches(None, float("inf")) and not matches(None, float("nan")) and not matches(None, 0.)
     spark = (SparkSession.builder.master("local[2]").appName("PySpark fidelity")
              .config("spark.sql.catalogImplementation", "in-memory")
              .config("spark.sql.warehouse.dir", warehouse.as_uri())

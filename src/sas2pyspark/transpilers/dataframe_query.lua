@@ -23,6 +23,7 @@
 --- DataFrame lowering for validated PROC SQL plans.
 local py=require('sas2pyspark.transpilers.python')
 local expressions=require('sas2pyspark.transpilers.dataframe_expressions')
+local is_text=require('sas2pyspark.dialects.spark_output').is_text
 local M={}
 
 local function identifier(node)
@@ -197,12 +198,15 @@ function M.emit(query,ctx,table_schema,options)
       local name,qualifier=identifier(key)
       if key.kind=='identifier' and name then
         groups[i]=column(name,qualifier)
+        if is_text(key.type) and not (options.list_filter and q==query) then
+          groups[i]=expressions.text_key(groups[i])..'.alias('..field_name(name)..')'
+        end
       elseif ctx.options.spark_fidelity=='idiomatic' then
         local value=expressions.emit(key,ctx,resolve)
         if not value then return end
         name=private_name('__sas_group_'..i)
         computed[value]=name
-        if key.type.kind=='character' then value='F.rtrim(F.coalesce('..value..', F.lit("")))' end
+        if is_text(key.type) then value=expressions.text_key(value) end
         groups[i]=value..'.alias('..py.literal(name)..')'
       else return end
       if options.list_filter and q==query then
@@ -439,6 +443,19 @@ function M.emit(query,ctx,table_schema,options)
     end
     if having then
       current=frame('filtered',method(current,'filter',{column(having)})..'.drop('..py.literal(having)..')')
+    end
+    -- Normalize projected text before both the ordinary and hidden-order
+    -- DISTINCT paths. Do not trim binary digests or hidden sort columns.
+    if q.distinct then
+      local updates={}
+      for i,field in ipairs(q.columns) do
+        if is_text(field.expr.type) then
+          updates[#updates+1]=field_name(names[i])..': '..expressions.text_key(column(names[i]))
+        end
+      end
+      if #updates>0 then
+        current=frame('normalized',method(current,'withColumns',{'{'..table.concat(updates,', ')..'}'}))
+      end
     end
     if q.distinct and #hidden>0 then
       -- Hidden sort values must not widen the DISTINCT key. Keep the

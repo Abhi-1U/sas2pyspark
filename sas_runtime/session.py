@@ -125,8 +125,6 @@ class SasSession:
             raise ValueError(f"Ambiguous output columns for {dataset}")
         if target_exists and mode == "create":
             raise ValueError(f"Target dataset already exists: {dataset}")
-        if not target_exists and mode == "append":
-            raise ValueError(f"PROC APPEND BASE dataset must already exist: {dataset}")
         if target_exists:
             detail = self.spark.sql(f"DESCRIBE DETAIL {target}").first()
             if detail is None or detail["format"] != "delta":
@@ -147,6 +145,8 @@ class SasSession:
             return
         self.spark.sql(f"CREATE SCHEMA IF NOT EXISTS {_identifier(schema)}")
         writer = frame.write.format("delta").mode("error")
+        if mode == "append":
+            writer = writer.option("txnAppId", txn_id).option("txnVersion", 0)
         if configured_keys:
             names = {column.lower(): column for column in frame.columns}
             if any(key not in names for key in configured_keys) or len(configured_keys) == len(names):
@@ -242,6 +242,25 @@ class JobIO:
             self.work[key.split(".", 1)[1]] = frame
             return
         self._delta.write(frame, self._outputs.get(key, key if self._schema else name), mode="replace")
+
+    def append_work(self, name, rows):
+        """A WORK base supplied at the job boundary is optional."""
+        if self._key(name) not in self._inputs:
+            return rows
+        base = self.read(name)
+        if [c.lower() for c in base.columns] != [c.lower() for c in rows.columns]:
+            raise ValueError(f"Supply matching PROC APPEND BASE metadata for {name}")
+        return base.select(*(base[c].cast(t).alias(c) for c, t in rows.dtypes)).unionByName(rows)
+
+    def target(self, name):
+        """Resolve mutations against output mappings, never an input DataFrame."""
+        key = self._key(name)
+        target = self._outputs.get(key, key if self._schema else name)
+        if key in self._inputs:
+            source = self._inputs[key]
+            if not isinstance(source, str) or source.lower() != target.lower():
+                raise ValueError(f"Mutation requires the same catalog input and output for {name}")
+        return target
 
     def append(self, frame, name, *, txn_id):
         key = self._key(name)

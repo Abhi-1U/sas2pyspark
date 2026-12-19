@@ -314,8 +314,11 @@ local function scan_inputs(step,ctx)
   end
   local function scan(input,idx)
     local s=node(ctx,'Scan',input,{dataset=assert(input.name),columns=copy(input.columns),
-      full_width=input.full_width,order=copy(input.order), sequence_index=idx})
-    if input.where then
+      full_width=input.full_width,order=copy(input.order),sequence_index=idx,
+      slice=copy(input.slice),count_name=input.count_name,count_sources=copy(step.count_sources)})
+    if input.where and s.slice then
+      s.slice.condition=lower_expr(input.where,ctx)
+    elseif input.where then
       s=node(ctx,'Filter',input.where,{input=s,condition=lower_expr(input.where,ctx),
         phase='input_where'})
     end
@@ -552,7 +555,7 @@ function M.lower_data_step(step,ctx)
   find_outputs(step.statements)
   if not explicit then emit(ctx,state.input,step,nil,step.output_targets) end
   local roots={};for i=start_roots+1,#ctx.roots do roots[#roots+1]=ctx.roots[i] end
-  return I.lowered_node(ctx,'IRSubgraph',step,{source_kind='data_step',warnings=copy(step.warnings),
+  return I.lowered_node(ctx,'IRSubgraph',step,{source_kind='data_step',warnings=copy(step.warnings),count_sources=copy(step.count_sources),
     roots=roots,internal_columns=copy(ctx.active_internals),output_schemas=copy(step.output_schemas)}),ctx.diagnostics
 end
 local proc_nodes={sort='Sort',means='Aggregate',freq='Aggregate',
@@ -584,7 +587,7 @@ function M.lower_proc(proc,ctx)
         target=copy(proc.plan.dupout.target),emission_point='procedure'})
     end
   else roots[1]=oper end
-  return I.lowered_node(ctx,'IRSubgraph',proc,{source_kind='proc',roots=roots,
+  return I.lowered_node(ctx,'IRSubgraph',proc,{source_kind='proc',roots=roots,warnings=copy(proc.warnings),
     output_schemas=copy(proc.output_schemas)}),ctx.diagnostics
 end
 function M.lower_program(model,validation,opts)

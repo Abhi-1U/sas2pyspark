@@ -457,9 +457,97 @@ function Parser:unsupported(code,message)
   return self:node('UnsupportedSqlStatement',a,self.t[self.i-1].finish,{
     reason=message,raw=self.src:sub(a,self.t[self.i-1].finish),support_level=3})
 end
+-- Keep mutation expressions in the ordinary SQL AST. Semantic analysis
+-- resolves these against the pre-statement descriptor.
+function Parser:mutation()
+  local op=self:take()
+  local action=op.upper:lower()
+  local result={action=action}
+  if action=='delete' then self:expect('FROM')
+  elseif action=='insert' then self:expect('INTO')
+  elseif action~='update' then self:expect('TABLE') end
+  result.name=self:qualified_name()
+  if not result.name then return end
+  local function names()
+    local ids={}
+    repeat ids[#ids+1]=self:name() until not self:accept(',')
+    return ids
+  end
+  if action=='drop' then
+    result.tables={result.name}
+    while self:accept(',') do result.tables[#result.tables+1]=self:qualified_name() end
+  elseif action=='alter' then
+    if self:is('ADD') or self:is('MODIFY') then
+      result.action=self:take().upper:lower()
+      result.fields={}
+      repeat
+        local field={name=self:name()}
+        if result.action=='modify' and self:accept('LENGTH') then
+          self:expect('=')
+          field.length=tonumber(self:take().raw)
+          if not field.length then self:diag('PAR-305','Expected column length') end
+        else field.datatype=self:name() end
+        if field.datatype and self:accept('(') then
+          field.length=tonumber(self:take().raw)
+          if not field.length then self:diag('PAR-305','Expected column length') end
+          self:expect(')')
+        end
+        result.fields[#result.fields+1]=field
+      until not self:accept(',')
+    elseif self:accept('DROP') then result.action='drop_columns';result.columns=names()
+    elseif self:accept('RENAME') then
+      result.action='rename_columns'
+      result.changes={}
+      repeat
+        local old=self:name()
+        self:expect('=')
+        result.changes[#result.changes+1]={old=old,new=self:name()}
+      until not self:accept(',')
+    else self:diag('PAR-305','Expected ALTER TABLE ADD, MODIFY, DROP or RENAME') end
+  elseif action=='insert' then
+    if self:accept('(') then result.columns=names();self:expect(')') end
+    if self:is('SELECT') then result.query=self:select()
+    elseif self:is('VALUES') then
+      result.rows={}
+      repeat
+        self:accept('VALUES')
+        self:expect('(')
+        local row={}
+        repeat row[#row+1]=self:expression() until not self:accept(',')
+        self:expect(')')
+        result.rows[#result.rows+1]=row
+      until not self:is('VALUES') and not self:accept(',')
+    elseif self:is('SET') and not result.columns then
+      result.columns,result.rows={},{ {} }
+      self:take()
+      repeat
+        result.columns[#result.columns+1]=self:name()
+        self:expect('=')
+        local row=result.rows[1]
+        row[#row+1]=self:expression()
+      until not self:accept(',')
+    else self:diag('PAR-305','Expected VALUES, SET or SELECT') end
+  else
+    if action=='update' then
+      self:expect('SET')
+      result.assignments={}
+      repeat
+        local name=self:name()
+        self:expect('=')
+        result.assignments[#result.assignments+1]={name=name,value=self:expression()}
+      until not self:accept(',')
+    end
+    if self:accept('WHERE') then result.where=self:expression() end
+  end
+  return self:node('SqlMutation',op.start,self.t[self.i-1].finish,result)
+end
+
 function Parser:statement()
   local a=self:at().start
   if self:is('SELECT') then return self:select() end
+  if self:is('DROP') or self:is('INSERT') or self:is('UPDATE') or self:is('DELETE') or self:is('ALTER') then
+    return self:mutation()
+  end
   if self:accept('CREATE') then
     if not self:accept('TABLE') then
       self.i=self.i-1;return self:unsupported('PAR-301','Only CREATE TABLE AS SELECT is supported')

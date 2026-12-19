@@ -151,3 +151,39 @@ data out; set &missing..sales; run;]],{dialect='pyspark'})
     assert.equals(2,result.diagnostics[1].span.start_line)
   end)
 end)
+
+describe('PySpark OPTIONS handling',function()
+  it('skips session options without diagnostics or macro expansion',function()
+    for _,mode in ipairs{'strict','idiomatic'} do
+      local result=compiler.transpile([[
+        OpTiOnS /* ; */ compress=yes obs=10 title="a;b" fmtsearch=(work &unknown.);
+        data out; set work.sales; run;
+        options nofmterr;
+        proc sql; create table totals as select count(*) as n from work.sales; quit;
+      ]],{dialect='pyspark',spark_fidelity=mode,schema_provider=schema})
+      assert.is_true(result.ok)
+      assert.same({},result.diagnostics)
+      assert.equals(2,#result.ast.units)
+      assert.is_nil(result.sql.python:find('unknown',1,true))
+    end
+  end)
+
+  it('preserves assignments and text while skipping a macro branch option',function()
+    local code=compile([[
+      %macro load();
+        %if 1 %then options obs=&unknown.;
+        data out; set work.sales; options = "options obs=5;"; options2=1; run;
+      %mend;
+      %load();
+    ]])
+    assert.matches('options obs=5;',code,1,true)
+    assert.matches('options2',code,1,true)
+  end)
+
+  it('detects plain OPTIONS without a macro or other preprocessing trigger',function()
+    local r=compiler.transpile('options compress=yes;\ndata out; set work.sales; run;',
+      {dialect='pyspark',schema_provider=schema})
+    assert.is_true(r.ok)
+    assert.equals(2,r.ast.units[1].span.start_line)
+  end)
+end)

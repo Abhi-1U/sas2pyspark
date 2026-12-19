@@ -183,7 +183,7 @@ local function boundary(source, start, kind)
       local word, after = get_word(source, i)
       local terminator = word == 'RUN' or word == 'QUIT'
       local nextstep = word == 'DATA' or word == 'PROC'
-      if word=='DATA' and kind=='PROC' then
+      if word=='DATA' and (kind=='PROC' or kind=='DATASETS') then
         local following=skip_trivia(source,after,false)
         if source:sub(following,following)=='=' then nextstep=false end
       end
@@ -198,7 +198,11 @@ local function boundary(source, start, kind)
         if nextstep then return i, false, macro_pos, errors end
         local end_marker = skip_trivia(source, after, false)
         if source:sub(end_marker, end_marker) == ';' then
-          return end_marker + 1, true, macro_pos, errors, word
+          local following=kind=='DATASETS' and word=='RUN' and
+            get_word(source,skip_trivia(source,end_marker+1,true))
+          if following~='DELETE' and following~='CHANGE' and following~='QUIT' then
+            return end_marker + 1, true, macro_pos, errors, word
+          end
         end
         -- RUN/QUIT without semicolon is not a trustworthy terminator.
       end
@@ -297,7 +301,7 @@ local function parse_step_impl(source, pos, opts)
     local at = skip_trivia(source, after, false)
     proc_name = get_word(source, at)
   end
-  local finish, terminated, macro_pos, scan_diags, terminator = boundary(source, first, proc_name=='SQL' and 'SQL' or word)
+  local finish, terminated, macro_pos, scan_diags, terminator = boundary(source, first, (proc_name=='SQL' or proc_name=='DATASETS') and proc_name or word)
   append(diags, scan_diags)
   if not terminated then
     diags[#diags + 1] = diagnostic(source, 'PAR-003',

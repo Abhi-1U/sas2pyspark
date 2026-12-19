@@ -24,6 +24,7 @@
 local python=require('sas2pyspark.transpilers.python')
 local macro_parameters=require('sas2pyspark.transpilers.macro_parameters')
 local digests=require('sas2pyspark.dialects.spark_character').digests
+local is_text=require('sas2pyspark.dialects.spark_output').is_text
 local M={}
 
 local column_helpers={
@@ -226,7 +227,7 @@ local function membership(node,ctx,resolve)
   if not value then return end
   local character=node.value.type.kind=='character'
   if character then value='SAS.trimn('..value..')' end
-  local items={}
+  local items,has_missing={},false
   for i,item in ipairs(node.values) do
     if character then
       items[i]=text_literal(item)
@@ -236,15 +237,22 @@ local function membership(node,ctx,resolve)
         items[i]='SAS.trimn('..other..')'
       end
     elseif item.kind=='literal' and not item.macro_parts and type(item.value)=='number' then
-      items[i]=numeric_literal(item.value)
+      items[#items+1]=numeric_literal(item.value)
+    elseif item.kind=='missing' and item.null_represents_ordinary_missing then
+      has_missing=true
     else
-      -- A missing numeric list member needs null-safe equality.
       return
     end
   end
   local receiver=character and value or '('..value..')'
-  local test=python.call(receiver..'.isin',items)
-  if not character then test='F.coalesce('..test..', F.lit(False))' end
+  local test
+  if #items==0 then
+    if not has_missing then return end
+    test=receiver..'.isNull()'
+  else
+    test=python.call(receiver..'.isin',items)
+    if not character then test='F.coalesce('..test..', F.lit('..(has_missing and 'True' or 'False')..'))' end
+  end
   return node.negated and '(~'..test..')' or test
 end
 
@@ -263,7 +271,8 @@ emit=function(node,ctx,resolve)
     if type(node.value)=='string' then return 'F.lit('..literal(node.value,true)..')' end
   elseif kind=='missing' and node.type then
     if ctx.options.native_columns and node.type.kind=='character' and node.type.length then
-      return 'F.lit('..literal(string.rep(' ',node.type.length))..')'
+      if node.type.length>1 then return 'F.lit(" " * '..node.type.length..')' end
+      return 'F.lit(" ")'
     end
     return node.type.kind=='numeric' and 'F.lit(None).cast("double")' or nil
   elseif kind=='variable' or kind=='identifier' or kind=='calculated' then
@@ -327,7 +336,11 @@ emit=function(node,ctx,resolve)
     local low,high=emit(node.low,ctx,resolve),emit(node.high,ctx,resolve)
     if not value or not low or not high then return end
     local char=node.operand_type=='character'
-    local test='('..compare('>=',value,low,char)..' & '..compare('<=',value,high,char)..')'
+    -- SAS accepts either endpoint order, including bounds supplied per row.
+    local function within(a,b)
+      return '('..compare('>=',value,a,char)..' & '..compare('<=',value,b,char)..')'
+    end
+    local test='('..within(low,high)..' | '..within(high,low)..')'
     return node.negated and '(~'..test..')' or test
   elseif kind=='binary' then
     local op=node.operator:lower()
@@ -376,10 +389,7 @@ emit=function(node,ctx,resolve)
       return compare(op,'('..left..')','('..right..')',lhs=='character')
     end
     if node.type and node.type.kind=='numeric' then
-      if ctx.options.spark_arithmetic=='idiomatic' then
-        if op=='/' then return python.call('F.try_divide',{left,right}) end
-        if op=='+' or op=='-' or op=='*' then return '('..left..' '..op..' '..right..')' end
-      end
+      -- Guard intermediate results too: a later comparison may observe missingness.
       if op=='/' then return 'SAS.finite(F.try_divide('..left..', '..right..'))' end
       if op=='+' or op=='-' or op=='*' then
         return 'SAS.finite('..left..' '..op..' '..right..')'
@@ -587,7 +597,7 @@ emit=function(node,ctx,resolve)
       local keys=args_of(node.partition_by,ctx,resolve)
       if not keys then return end
       for i,key in ipairs(node.partition_by) do
-        if key.type.kind=='character' then keys[i]=text_key(keys[i]) end
+        if is_text(key.type) then keys[i]=text_key(keys[i]) end
       end
       over='.over('..python.call('Window.partitionBy',keys)..')'
     end
@@ -610,5 +620,5 @@ emit=function(node,ctx,resolve)
   end
 end
 
-M.emit,M.predicate=emit,predicate
+M.emit,M.predicate,M.text_key=emit,predicate,text_key
 return M

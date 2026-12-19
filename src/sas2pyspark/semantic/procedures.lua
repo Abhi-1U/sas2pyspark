@@ -160,12 +160,21 @@ local function freq(ast,source,scope,header,ctx,api)
     include_missing=header.MISSING~=nil or opts.MISSING~=nil,outpct=opts.OUTPCT~=nil},columns
 end
 
-local function append(ast,source,scope,header,ctx,api)
+local function append(ast,source,scope,header,ctx,api,data)
   local reject=api.reject
   if #ast.statements~=0 then reject(ast,'SEM-APPEND','PROC APPEND accepts BASE= and DATA=') end
   local target=api.target(header.BASE,ast,ctx)
   if symbols.dataset_key(target)==symbols.dataset_key(source) then reject(ast,'SEM-APPEND','BASE= and DATA= must differ') end
-  local columns=api.columns(target,ast,ctx)
+  local extend=ctx.options.dialect=='pyspark' and ctx.options.spark_profile~='minio-hive'
+  local columns=api.columns(target,ast,ctx,extend)
+  local create=not columns
+  local key=symbols.dataset_key(target)
+  local external=ctx.options.spark_lazy_work and key:match('^work%.') and
+    not ctx.outputs[key] and not ctx.removed[key] and not ctx.work_cleared
+  columns=columns or data
+  local force=header.FORCE
+  if force and not extend then reject(ast,'SEM-APPEND','FORCE requires generic or Delta PySpark') end
+  local warnings={}
   local fields,base={},{}
   for i,col in ipairs(columns) do
     local key=col.name:lower()
@@ -173,15 +182,28 @@ local function append(ast,source,scope,header,ctx,api)
     local function width(c) return c.attributes and c.attributes.length or c.type.length or 8 end
     if input and (col.type.kind~=input.type.kind or
         col.type.kind=='character' and width(col)~=width(input)) then
-      reject(ast,'SEM-APPEND-SCHEMA','Append requires matching type and character length for '..col.name)
+      if not force then reject(ast,'SEM-APPEND-SCHEMA','Append requires matching type and character length for '..col.name) end
+      if col.type.kind~=input.type.kind then
+        warnings[#warnings+1]=col.name..' set to missing due to type mismatch'
+        input=nil
+      elseif width(input)>width(col) then warnings[#warnings+1]=col.name..' truncated to BASE width' end
     end
-    fields[i]={input=input,target=col}
+    fields[i]={input=input,target=col,resize=input and col.type.kind=="character" and width(col)~=width(input)}
     base[key]=true
   end
   for key in pairs(scope) do
-    if not base[key] then reject(ast,'SEM-APPEND-SCHEMA','DATA= column is absent from BASE= '..key) end
+    if not base[key] then
+      if not force then reject(ast,'SEM-APPEND-SCHEMA','DATA= column is absent from BASE= '..key) end
+      warnings[#warnings+1]=key..' dropped'
+    end
   end
-  return {kind='append',source=source,target=target,fields=fields},columns
+  table.sort(warnings)
+  local notes={}
+  if #warnings>0 then
+    notes['SAS-APPEND-FORCE']=table.concat(warnings,', ')
+    ctx.report({code='SAS-APPEND-FORCE',severity='warning',span=ast.span,message=notes['SAS-APPEND-FORCE']})
+  end
+  return {kind='append',source=source,target=target,fields=fields,create=create,external=external,force=force~=nil,warnings=notes},columns
 end
 
 local function transpose(ast,source,scope,header,ctx,api)
@@ -309,15 +331,52 @@ local function rank(ast,source,scope,header,ctx,api,input)
     method=mode,groups=groups,ties=ties,descending=header.DESCENDING~=nil},columns
 end
 
+-- EXPORT is a file sink, never a catalog table or a query result.
+local function export_file(ast,ctx,api)
+  local reject=api.reject
+  local h=options(ast.options,{DATA=true,OUTFILE=true,DBMS=true,REPLACE=true,LABEL=true},reject)
+  local dbms=h.DBMS and h.DBMS.value:lower()
+  if dbms~='csv' and dbms~='xlsx' then reject(ast,'SEM-EXPORT','Use DBMS=CSV or DBMS=XLSX') end
+  local body=statements(ast,{PUTNAMES=true,SHEET=dbms=='xlsx',DELIMITER=dbms=='csv'},reject)
+  local function quoted(option,name)
+    local raw=option and option.value
+    local literal=raw and require('sas2pyspark.lexer.literals').scan(raw,1)
+    if not literal or literal.kind~='string' or literal.raw~=raw or literal.value=='' or
+        literal.value:find('%z') then
+      reject(option or ast,'SEM-EXPORT','Expected a nonempty quoted '..name)
+    end
+    return literal.value
+  end
+  local path=quoted(h.OUTFILE,'OUTFILE')
+  local sheet=body.SHEET and quoted(body.SHEET,'SHEET')
+  if sheet and (not utf8.len(sheet) or utf8.len(sheet)>31 or sheet:find('[:/\\%?%*%[%]%c]') or
+      sheet:sub(1,1)=="'" or sheet:sub(-1)=="'") then
+    reject(body.SHEET,'SEM-EXPORT','Invalid Excel worksheet name')
+  end
+  local delimiter=body.DELIMITER and quoted(body.DELIMITER,'DELIMITER')
+  if delimiter and (utf8.len(delimiter)~=1 or delimiter:find('[\r\n"]')) then
+    reject(body.DELIMITER,'SEM-EXPORT','Expected a single CSV delimiter other than a quote or newline')
+  end
+  local names=body.PUTNAMES and body.PUTNAMES.value:upper() or 'YES'
+  if names~='YES' and names~='NO' then reject(body.PUTNAMES,'SEM-EXPORT','Expected PUTNAMES=YES or NO') end
+  if not h.DATA or not h.DATA.dataset then reject(ast,'SEM-EXPORT','Expected an explicit DATA= dataset') end
+  local plan,warnings=api.export_input(h.DATA.dataset)
+  plan.kind,plan.procedure_name,plan.dbms,plan.path='export','EXPORT',dbms,path
+  plan.sheet,plan.delimiter,plan.header=sheet,delimiter,names=='YES'
+  plan.replace,plan.labels=h.REPLACE~=nil,h.LABEL~=nil
+  return {kind='proc',proc_kind='procedure',span=ast.span,plan=plan,warnings=warnings}
+end
+
 function M.build(ast,ctx,api)
   local kind=ast.procedure
+  if kind=='EXPORT' then return export_file(ast,ctx,api) end
   local allowed={
     MEANS=setmetatable({DATA=true,NOPRINT=true,NWAY=true,MISSING=true},{__index=statistics}),
     SUMMARY=setmetatable({DATA=true,NOPRINT=true,NWAY=true,MISSING=true},{__index=statistics}),
     FREQ={DATA=true,NOPRINT=true,ORDER=true,MISSING=true},
     RANK={DATA=true,OUT=true,GROUPS=true,TIES=true,DESCENDING=true,PERCENT=true,FRACTION=true,NPLUS1=true},
     TRANSPOSE={DATA=true,OUT=true,NAME=true,LET=true},
-    APPEND={DATA=true,BASE=true},
+    APPEND={DATA=true,BASE=true,FORCE=true},
   }
   local opts=options(ast.options,allowed[kind],api.reject)
   local source=api.target(opts.DATA,ast,ctx)
@@ -338,7 +397,7 @@ function M.build(ast,ctx,api)
     seen[col.name:lower()]=true
   end
   return {kind='proc',proc_kind='procedure',span=ast.span,plan=plan,output_target=plan.target,
-    updates_output=kind=='APPEND'},plan.target,columns
+    warnings=plan.warnings,updates_output=kind=='APPEND' and not plan.create},plan.target,columns
 end
 
 return M

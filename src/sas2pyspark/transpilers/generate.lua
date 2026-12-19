@@ -133,10 +133,14 @@ local function input_relations(graph,dialect)
     seen[node]=true
     if node.kind=='Scan' then add(node.dataset)
     elseif node.kind=='RelationalQuery' then query(node.plan)
+    elseif node.kind=='Procedure' and node.plan.kind=='mutation' then
+      local p=node.plan
+      if p.query then query(p.query) end
+      if p.work and p.action~='drop' then add(p.target) end
     elseif node.kind=='Procedure' and type(node.plan.source)=='string' then
       local plan=node.plan
       add(plan.source)
-      if plan.kind=='append' and (not plan.target:find('.',1,true) or plan.target:lower():match('^work%.')) then
+      if plan.kind=='append' and not plan.create and not plan.external and (not plan.target:find('.',1,true) or plan.target:lower():match('^work%.')) then
         add(plan.target)
       end
     else
@@ -291,8 +295,8 @@ local function emit_python(steps,bundle,clean,profile)
     end
     functions=#needed>0 and needed or nil
   end
-  return python.emit(rendered,clean,bundle.requires_python,profile,bundle.macro_parameters,bundle.macro_helpers,
-    functions,bundle.runtime_patterns,bundle.temporary_views,bundle.native_columns)
+  return python.emit(rendered,clean,bundle.macro_capture,profile,bundle.macro_parameters,bundle.macro_helpers,
+    functions,bundle.runtime_patterns,bundle.temporary_views,bundle.native_columns,bundle.has_export,bundle.has_mutations)
 end
 
 function M.emit(ir, ctx)
@@ -336,11 +340,35 @@ function M.emit(ir, ctx)
     local names=ir.lets and ir.lets.steps[graph.origin.span.let_step]
     if bundle.macro_parameters then bundle.macro_parameters.names=names end
     local root=graph.roots[1]
-    if root and root.macro_capture then bundle.requires_python=true end
+    if root and root.macro_capture then bundle.requires_python,bundle.macro_capture=true,true end
+    local export=root and root.kind=='Procedure' and root.plan.kind=='export' and root.plan
+    if export then bundle.requires_python,bundle.has_export=true,true end
+    local mutation=root and root.kind=='Procedure' and root.plan.kind=='mutation' and root.plan
+    if mutation then
+      bundle.requires_python,bundle.has_mutations=true,true
+      if names and next(names.tables or {}) then
+        return nil,{{code='SEM-MUTATION',severity='error',span=graph.origin.span,
+          message='Table mutations require fixed dataset names'}}
+      end
+      if mutation.action=='drop' or mutation.action=='rename' or mutation.action=='kill' then
+        local key=mutation.target and dataset_key(mutation.target)
+        local manifest=bundle.output_manifest.tables
+        for i=#manifest,1,-1 do
+          local name=dataset_key(table.concat(manifest[i].name_parts,'.'))
+          if name==key or (not key and name:match('^work%.')) then
+            table.remove(manifest,i)
+            manifest_positions[name],replaced[name],appended[name]=nil,nil,nil
+          end
+        end
+        for i,t in ipairs(manifest) do manifest_positions[dataset_key(table.concat(t.name_parts,'.'))]=i end
+      end
+    end
     local is_sort=root and root.input and root.input.kind=='Sort'
     local procedure=root and root.input and root.input.kind=='Procedure' and root.input.plan
-    local is_append=procedure and procedure.kind=='append' and ctx.options.spark_fidelity=='idiomatic'
-      and ctx.options.spark_output_policy~='replace' and profile~='minio-hive'
+    local is_append=python_steps and procedure and procedure.kind=='append' and profile~='minio-hive'
+      and (ctx.options.spark_fidelity=='idiomatic' or procedure.create or procedure.force or profile=='minio-delta')
+    local special_append=is_append and (procedure.create or procedure.force or profile=='minio-delta')
+    if special_append then bundle.requires_python=true;bundle.has_mutations=true end
     if is_append and ctx.options.spark_lazy_work and names and names.tables[procedure.target:lower()] then
       return nil,{{code='DELTA-APPEND-DYNAMIC-BASE',severity='error',span=graph.origin.span,
         message='Lazy PROC APPEND requires a fixed BASE dataset name'}}
@@ -376,7 +404,7 @@ function M.emit(ir, ctx)
       emission_context.stage_step=index
       for _,table_schema in ipairs(tables) do
         local key=dataset_key(table.concat(table_schema.name_parts,'.'))
-        if not is_append then
+        if not is_append and not mutation then
           if appended[key] then
             return nil,{{code='DELTA-APPEND-BASE-REPLACED',severity='error',span=graph.origin.span,
               message='A replayable Delta PROC APPEND requires a BASE table that the job does not replace'}}
@@ -420,7 +448,9 @@ function M.emit(ir, ctx)
     end
     emission_context.requires_column_fold=false
     emission_context.macro_parameters=bundle.macro_parameters
-    if graph.source_kind=='data_step' then
+    if export or mutation or special_append then
+      result,issues={statements={} },{}
+    elseif graph.source_kind=='data_step' then
       result,issues=data.emit(graph,emission_context)
     elseif is_sort then
       result,issues=sort.emit(root.input.plan,emission_context)
@@ -496,7 +526,7 @@ function M.emit(ir, ctx)
     end
     if python_steps then
       if ctx.options.spark_fidelity=='idiomatic' then emission_context.udf_candidates={} end
-      local operation=root and (root.procedure or root.input and root.input.procedure)
+      local operation=export and 'EXPORT' or root and (root.procedure or root.input and root.input.procedure)
       if root and root.input and root.input.kind=='Procedure' then operation=root.input.plan.procedure_name or operation end
       local line=graph.origin.span.start_line
       local label=line and ('# SAS line %d: %s'):format(line,
@@ -507,22 +537,43 @@ function M.emit(ir, ctx)
         label=(label or '# SAS step')..' -> '..table.concat(names,', ')
       end
       local inputs=ctx.options.spark_lazy_work and input_relations(graph,ctx.dialect)
-      if inputs then python.bind_inputs(bundle.macro_parameters,inputs,tables) end
-      local native,frame,target,reads
+      if inputs then
+        local bindings=tables
+        if mutation and not bindings and mutation.target and mutation.action~='drop' then
+          bindings={{name_parts={mutation.to or mutation.target}}}
+        end
+        python.bind_inputs(bundle.macro_parameters,inputs,bindings)
+      end
+      local native,frame,target,reads,unused_count
       local delta_builder=clean and profile=='minio-delta' and not ctx.options.spark_lazy_work
       local columns=delta_builder or bundle.native_columns
-      if is_append then
+      if mutation then
+        label=('# SAS line %s: PROC %s %s'):format(line or '?',mutation.procedure_name,mutation.action:upper())
+        native=require('sas2pyspark.transpilers.mutations').emit(mutation,emission_context,index)
+        if not native then
+          return nil,{{code='SEM-MUTATION',severity='error',span=graph.origin.span,
+            message='Mutation requires supported PySpark column expressions and queries'}}
+        end
+      elseif export then
+        native=procedures.export_dataframe(export,emission_context)
+        if not native then
+          return nil,{{code='SEM-EXPORT',severity='error',span=graph.origin.span,
+            message='Unsupported export filter. Use a preceding DATA step.'}}
+        end
+      elseif is_append then
         local frame,quoted=procedures.append_dataframe(procedure,emission_context,tables[1])
         native={'append_rows = '..frame,
-          python.append(emission_context,'append_rows',procedure.target,quoted,tables[1])}
+          python.append(emission_context,'append_rows',procedure.target,quoted,tables[1],procedure.create,procedure.external)}
       elseif graph.source_kind=='data_step' and root and root.target.properties and root.target.properties.put_record
           and ctx.options.spark_fidelity=='idiomatic' then
         native=data.dataframe(graph,emission_context,{{columns={{name='line',spark_type='STRING'}}}})
       elseif graph.source_kind=='data_step' and tables and (not bound or columns) then
         if ctx.options.spark_fidelity=='idiomatic' and not ctx.options.spark_stage_run_id and
             ctx.options.spark_output_policy~='replace' then
-          native=(not ctx.options.spark_lazy_work and list_macro.stack(graph,bundle,tables,emission_context))
-            or require('sas2pyspark.transpilers.idiomatic').emit(graph,emission_context,tables)
+          native=not ctx.options.spark_lazy_work and list_macro.stack(graph,bundle,tables,emission_context)
+          if not native then
+            native,unused_count=require('sas2pyspark.transpilers.idiomatic').emit(graph,emission_context,tables)
+          end
         end
         if not native then
           native,frame=data.dataframe(graph,(columns or names) and emission_context or ctx,tables)
@@ -602,7 +653,22 @@ function M.emit(ir, ctx)
           end
         end
       end
+      if native and graph.count_sources and not unused_count then
+        local counts,uses={},{}
+        for _,name in ipairs(graph.count_sources) do
+          local parts={}
+          for part in name:gmatch('[^.]+') do parts[#parts+1]=ctx.dialect.quote_identifier(part) end
+          local frame=python.input(emission_context,name,table.concat(parts,'.'))
+          if not uses[frame] then counts[#counts+1]=frame end
+          uses[frame]=(uses[frame] or 0)+1
+        end
+        for i,frame in ipairs(counts) do
+          counts[i]=frame..'.count()'..(uses[frame]>1 and ' * '..uses[frame] or '')
+        end
+        table.insert(native,1,'_sas_set_count = '..table.concat(counts,' + '))
+      end
       local warnings={}
+      if is_sort then warnings[1]=sort.order_warning(root.input.plan,line) end
       for code,message in pairs(graph.warnings or {}) do
         warnings[#warnings+1]='# WARNING '..code..' '..message:gsub('[\r\n]',' ')
       end
@@ -628,7 +694,7 @@ function M.emit(ir, ctx)
       end
       table.sort(warnings)
       python_steps[index]={first=first,last=#bundle.statements,root=root,label=label,names=names,
-        order_warning=is_sort and sort.order_warning(root.input.plan,line) or #warnings>0 and table.concat(warnings,'\n'),
+        order_warning=#warnings>0 and table.concat(warnings,'\n'),
         native=native,group=group,frame=frame,target=target,reads=reads,inputs=inputs}
     end
   end

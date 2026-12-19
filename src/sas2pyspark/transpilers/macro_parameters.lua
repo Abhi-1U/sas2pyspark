@@ -44,7 +44,12 @@ function M.register(state,expr,dialect)
         state.ordered[#state.ordered+1]=field
       end
       if numeric then field.numeric=true else field.as_text=true end
-      if part.component then
+      if part.date_value then
+        pieces[#pieces+1]=part.calendar and '('..name..' - date(1960, 1, 1)).days' or name
+      elseif part.derived or part.calendar then
+        -- A quoted %LET reference is SAS source text, not a numeric day.
+        pieces[#pieces+1]=python.literal(part.text)
+      elseif part.component then
         component=part.component
         pieces[#pieces+1]=name..'.'..component
       elseif part.mdy then
@@ -120,7 +125,10 @@ local function unused(item)
 end
 
 function M.describe(state)
-  local args={}
+  local args,derived={},{}
+  for _,item in ipairs(state.lets and state.lets.values or {}) do
+    if item.derived then derived['sas_'..item.name]=true end
+  end
   for _,field in ipairs(state.ordered) do
     local text=field.text or ''
     local typ,default='str',python.literal(text)
@@ -135,7 +143,7 @@ function M.describe(state)
     end
     if field.items then
       args[#args+1]={name=field.name,type='Sequence[str]',default=field.items,list=true}
-    elseif state.fields[field.name] then
+    elseif state.fields[field.name] and not derived[field.name] then
       args[#args+1]={name=field.name,type=typ,default=default}
     end
   end
@@ -145,11 +153,11 @@ function M.describe(state)
     for _,item in ipairs(state.lets.values) do
       local name='sas_'..item.name
       local arg=active[name]
-      if not arg and not item.referenced and not item.structural then
+      if not arg and not item.derived and (item.date_source or not item.referenced and not item.structural) then
         arg=unused(item)
         args[#args+1]=arg
       end
-      local date=item.mdy or item.sys_mdy
+      local date=item.mdy or item.sys_mdy or item.calendar
       if arg and date then
         local value=('date(%d, %d, %d)'):format(date.year,date.month,date.day)
         if item.sys_mdy then

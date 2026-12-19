@@ -212,12 +212,40 @@ local function group_key(ctx,key)
   return value
 end
 
+function M.export_dataframe(plan,ctx)
+  local frame=py.scan(ctx,plan.scan,table_name(ctx.dialect,plan.source))
+  if not frame then return end
+  local args={frame,lit(plan.path),'dbms='..lit(plan.dbms)}
+  local columns,headers,formats,temporal={},{},{},{}
+  local output=require('sas2pyspark.dialects.spark_output')
+  for i,c in ipairs(plan.fields) do
+    local attr=c.attributes or {}
+    columns[i]=alias(source_column(ctx,c),c.name)
+    if plan.labels and attr.label and attr.label~='' then headers[#headers+1]=lit(c.name)..': '..lit(attr.label) end
+    if attr.format then formats[#formats+1]=lit(c.name)..': '..lit(attr.format) end
+    local mapped=output.map_column({name=c.name,type=c.type.kind,semantic_kind=c.type.semantic_kind,
+      format=attr.format,informat=attr.informat},ctx.options.spark_fidelity)
+    if mapped.sas.temporal then temporal[#temporal+1]=lit(c.name)..': '..lit(mapped.sas.temporal.kind) end
+  end
+  args[1]=call(frame..'.select',columns)
+  if plan.replace then args[#args+1]='replace=True' end
+  if not plan.header then args[#args+1]='header=False' end
+  if plan.sheet then args[#args+1]='sheet='..lit(plan.sheet) end
+  if plan.delimiter then args[#args+1]='delimiter='..lit(plan.delimiter) end
+  if #headers>0 then args[#args+1]='labels={'..table.concat(headers,', ')..'}' end
+  if #formats>0 and plan.dbms=='csv' then args[#args+1]='formats={'..table.concat(formats,', ')..'}' end
+  if #temporal>0 and plan.dbms=='xlsx' then args[#args+1]='temporal={'..table.concat(temporal,', ')..'}' end
+  return {call('export_file',args)}
+end
+
 function M.append_dataframe(plan,ctx,schema)
   local fields={}
   for i,field in ipairs(plan.fields) do
     local output=schema.columns[i]
     local value
-    if field.input then value=source_column(ctx,field.input)
+    if field.input then
+      value=source_column(ctx,field.input)
+      if field.resize then value='SAS.char_pad('..value..', '..field.target.type.length..')' end
     elseif field.target.type.kind=='character' then
       value='F.lit('..lit(string.rep(' ',field.target.type.length))..')'
     else value='F.lit(None)' end

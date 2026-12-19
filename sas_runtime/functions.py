@@ -45,6 +45,7 @@ from .prx import prxparse
 from .characters import findc as scalar_findc
 from .native_text import (propcase, propcase as kpropcase, translate, translate as ktranslate,
                           repeat, verify, indexc, findc, indexw, findw, count, countc)
+from .calendar import macro_date
 from .native_calendar import yyq, datejul, juldate, juldate7, week, datdif, yrdif, nwkdom, holiday
 from .dataframe import (
     align_column_schema, array_index, assert_unique, do_final, do_fold, do_rows,

@@ -51,7 +51,7 @@ Usage: sas2pyspark --input program.sas --schema schema.csv --target pyspark --ou
       --spark-loop-strategy MODE  fold (default) or auto (expand independent loops)
       --spark-fidelity MODE      strict (default) or idiomatic PySpark
       --spark-rounding MODE      strict or idiomatic for ROUND
-      --spark-arithmetic MODE    strict or idiomatic for arithmetic
+      --spark-arithmetic MODE    strict or idiomatic (both guard overflow)
       --spark-write-order MODE   preserve or skip terminal sorts
       --spark-lazy-work          Keep WORK as DataFrames and write permanent outputs to Delta
       --spark-native-inputs      Trust matching Spark schemas (idiomatic default)
@@ -437,7 +437,7 @@ local function run(options)
   elseif options.output_format == 'manifest' then
     output = require('sas2pyspark.output_manifest').encode(result.sql.output_manifest)
   else
-    if result.sql.requires_python then fail('SELECT INTO macro variables requires PySpark Python output') end
+    if result.sql.requires_python then fail('Table mutations, PROC EXPORT and SELECT INTO require PySpark Python output') end
     if result.sql.runtime_functions then fail('SAS runtime functions require PySpark Python output') end
     output = render_sql(result.sql.statements)
   end

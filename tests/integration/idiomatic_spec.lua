@@ -241,7 +241,8 @@ describe('PySpark fidelity',function()
       assert.matches('col_total = F.round(',job,1,true)
       assert.matches('.when(',job,1,true)
       assert.matches('"duplicate": col_total.cast("double")',job,1,true)
-      for _,text in ipairs({'if_condition','unused','scratch','400','SAS.finite','Spark SQL fallback'}) do
+      assert.matches('SAS.finite(',job,1,true)
+      for _,text in ipairs({'if_condition','unused','scratch','400','Spark SQL fallback'}) do
         assert.is_nil(job:find(text,1,true),text)
       end
     end
@@ -521,7 +522,14 @@ describe('Idiomatic SAS input and BY handling',function()
     diagnostic(result,'SEM-PROJECTION','warning')
     assert.equals(1,#result.semantic.output_schema['work.x'])
     assert.equals('id',result.semantic.output_schema['work.x'][1].name)
-    diagnostic(compile(src,{spark_fidelity='strict'}),'SEM-PROJECTION','error')
+    for _,mode in ipairs{'strict','idiomatic'} do
+      local r=compile(src,{spark_fidelity=mode})
+      assert.is_true(r.ok)
+      diagnostic(r,'SEM-PROJECTION','warning')
+      assert.matches('# WARNING SEM-PROJECTION',r.sql.python,1,true)
+      assert.matches('unknown column absent',r.sql.python,1,true)
+      assert.matches('unknown column z',r.sql.python,1,true)
+    end
     for _,option in ipairs{'keep=z','rename=(z=k)','drop=id amount'} do
       diagnostic(compile('data x; set orders('..option..'); run;'),'SEM-PROJECTION','error')
     end
@@ -633,62 +641,51 @@ describe('Idiomatic INPUT and PUT conversions',function()
     return compiler.transpile('data work.order; set data.order; '..body..' run;',opts)
   end
 
-  it('replaces just the converted column in a lazy job',function()
+  it('converts INPUT back to the original character width',function()
     local r=convert('ID = INPUT(ID,8.);',{spark_native_inputs=true,spark_lazy_work=true,
       spark_code_style='clean',spark_rounding='idiomatic',spark_arithmetic='idiomatic'})
     assert.is_true(r.ok)
     local job=r.sql.python
-    assert.matches('df_order = df_data_order.withColumn("ID", SAS.input(F.col("ID"), "8."))',job,1,true)
+    assert.matches('df_order = df_data_order.withColumn("ID", SAS.put(SAS.input(F.col("ID"), "8."), "BEST15."))',job,1,true)
     for _,text in ipairs{'.select','AMOUNT','STATE','F.expr','.cast('} do
       assert.is_nil(job:find(text,1,true),text)
     end
     local out=r.semantic.output_schema['work.order']
-    assert.same({name='ID',type='numeric',length=8,varnum=1,label='Order ID'},out[1])
+    assert.equals('SEM-IMPLICIT-CONVERSION',r.diagnostics[1].code)
+    assert.same({name='ID',type='character',length=15,format='$15.',informat='$15.',varnum=1,label='Order ID'},out[1])
     assert.equals('AMOUNT',out[2].name)
     assert.equals('STATE',out[3].name)
   end)
 
-  it('replaces a numeric ID with fixed-width text without projecting other columns',function()
+  it('converts PUT back to the original numeric type',function()
     local r=convert('ID = PUT(ID,8.);',{spark_lazy_work=true,spark_native_inputs=true,
       schema_provider={['data.order']={
         {name='ID',type='numeric',length=8,format='BEST12.',label='Order ID'},
         {name='AMOUNT',type='numeric'},{name='STATE',type='character',length=2}}}})
     assert.is_true(r.ok,r.diagnostics[1] and r.diagnostics[1].message)
     local job=r.sql.python
-    assert.matches('df_order = df_data_order.withColumn("ID", SAS.put(F.col("ID"), "8."))',job,1,true)
+    assert.matches('df_order = df_data_order.withColumn("ID", SAS.input(SAS.put(F.col("ID"), "8."), "BEST32."))',job,1,true)
     for _,text in ipairs{'.select','AMOUNT','STATE','F.expr','.cast('} do
       assert.is_nil(job:find(text,1,true),text)
     end
     local out=r.semantic.output_schema['work.order']
-    assert.same({name='ID',type='character',length=8,varnum=1,label='Order ID'},out[1])
+    assert.equals('SEM-IMPLICIT-CONVERSION',r.diagnostics[1].code)
+    assert.same({name='ID',type='numeric',length=8,format='BEST12.',varnum=1,label='Order ID'},out[1])
     assert.equals('AMOUNT',out[2].name)
     assert.equals('STATE',out[3].name)
   end)
 
-  it('uses the PUT width and retains numeric reads before the conversion',function()
-    local r=convert('before=amount; amount=put(amount,comma12.2); after=input(amount,comma12.2);')
-    assert.is_true(r.ok,r.diagnostics[1] and r.diagnostics[1].message)
-    local job=r.sql.python
-    assert.matches('SAS.put(F.col("AMOUNT"), "COMMA12.2")',job,1,true)
-    assert.matches('SAS.input(col_amount, "COMMA12.2")',job,1,true)
-    assert.is_nil(job:find('.select',1,true))
-    local out=r.semantic.output_schema['work.order']
-    assert.equals(12,out[2].length)
-    assert.equals('character',out[2].type)
-    assert.equals('numeric',out[4].type)
-    assert.equals('numeric',out[5].type)
-  end)
-
-  it('keeps previous reads as text and later expressions numeric',function()
-    local r=convert('before=ID; ID=input(ID,comma12.2); after=ID+1;')
-    assert.is_true(r.ok,r.diagnostics[1] and r.diagnostics[1].message)
-    local job=r.sql.python
-    assert.matches('SAS.input(F.col("ID"), "COMMA12.2")',job,1,true)
-    assert.matches('.withColumns({',job,1,true)
-    assert.is_nil(job:find('.select',1,true))
-    local out=r.semantic.output_schema['work.order']
-    assert.equals('character',out[4].type)
-    assert.equals('numeric',out[5].type)
+  it('keeps earlier and later reads in the original type',function()
+    for kind,body in pairs({
+      numeric='before=amount; amount=put(amount,z8.); after=amount+1;',
+      character='before=ID; ID=input(ID,8.); after=strip(ID);'
+    }) do
+      local r=convert(body)
+      assert.is_true(r.ok,r.diagnostics[1] and r.diagnostics[1].message)
+      local out=r.semantic.output_schema['work.order']
+      assert.equals(kind,out[4].type)
+      assert.equals(kind,out[5].type)
+    end
   end)
 
   it('uses the same helper for new columns and retains explicit subsets',function()
@@ -799,7 +796,7 @@ describe('Idiomatic conditional conversion chains',function()
         else id=id-1;
       run;]])
     assert.matches('F.col("id") > F.lit(10.0)',python,1,true)
-    assert.matches('.otherwise((F.col("id") - F.lit(1.0)))',python,1,true)
+    assert.matches('.otherwise(SAS.finite(F.col("id") - F.lit(1.0)))',python,1,true)
     assert.equals(1,select(2,python:gsub('F%.when%(','')))
   end)
 
@@ -1214,7 +1211,7 @@ describe('PROC SQL character widths on grouping keys',function()
     local code=summary(fields)
     assert.is_nil(code:find('spark.sql(',1,true))
     assert.is_nil(code:find('.select(',1,true))
-    assert.matches('.groupBy(F.col("Region"))',code,1,true)
+    assert.matches('.groupBy(F.rtrim(F.coalesce(F.col("Region"), F.lit(""))).alias("Region"))',code,1,true)
     assert.matches('F.count(F.lit(1)).cast("double").alias("N")',code,1,true)
     assert.matches('F.sum(F.col("amount")).alias("total")',code,1,true)
     assert.matches('F.avg(F.col("amount")).alias("rate")',code,1,true)
@@ -1247,6 +1244,18 @@ describe('Idiomatic native sorts and SQL',function()
     assert.is_nil(code:find('F.expr(',1,true),code)
     return code
   end
+
+  it('normalizes text before DISTINCT even with a hidden sort column',function()
+    local code=native('proc sql; create table dst as select distinct code from orders order by id; quit;',
+      {spark_write_order='preserve'})
+    local key=assert(code:find('"code": F.rtrim(F.coalesce(F.col("code"), F.lit("")))',1,true))
+    assert.is_true(key<assert(code:find('Window.partitionBy',1,true)))
+  end)
+
+  it('keeps arithmetic overflow guards inside a larger expression',function()
+    local code=native('data dst; set orders; ratio=(amount*id)/id; run;')
+    assert.matches('SAS.finite(F.try_divide(SAS.finite(',code,1,true)
+  end)
 
   it('sorts mixed keys before renaming and respects skipped final ordering',function()
     local src='proc sort data=orders out=dst(rename=(id=account));by descending id code;run;'
@@ -1661,6 +1670,313 @@ describe('Idiomatic binary keys, grouped aliases and loop capabilities',function
       local result=compile('data dst;set a;'..stmt..';run;')
       assert.is_true(result.ok,stmt)
       assert.matches('WARNING SAS-UDF-001',result.sql.python,1,true)
+    end
+  end)
+end)
+
+describe('DATA-step missing literals in idiomatic PySpark',function()
+  local source=[[
+    data work.test; set order.test;
+    if date_of_order in ("",".") then tat="";
+    if tat > 2 then tat_range="DELAYED";
+    else if tat>=1 and tat<=2 then tat_range="ACCEPTABLE";
+    else if tat>=0 and tat<=1 then tat_range="EARLY";
+    run;]]
+
+  it('handles both date storage types and existing or newly introduced TAT',function()
+    for _,date in ipairs{'numeric','character'} do
+      for _,tat in ipairs{'numeric','character','absent'} do
+        local fields={{name='date_of_order',type=date,length=8}}
+        if tat~='absent' then fields[2]={name='tat',type=tat,length=8} end
+        local result=compiler.transpile(source,{dialect='pyspark',spark_lazy_work=true,
+          schema_provider={['order.test']=fields}})
+        assert.is_true(result.ok,result.diagnostics[1] and result.diagnostics[1].message)
+        local code=result.sql.python
+        assert.matches(date=='numeric' and '.isNull()' or '.isin("", ".")',code,1,true)
+        assert.matches(tat=='numeric' and 'F.lit(None).cast("double")' or 'SAS.input(',code,1,true)
+        assert.matches('"ACCEPTA"',code,1,true)
+        for _,token in ipairs{'spark.sql(', 'F.expr(', 'SAS-UDF-001'} do
+          assert.is_nil(code:find(token,1,true),code)
+        end
+      end
+    end
+  end)
+
+  it('handles mixed numeric lists, negation and an ELSE clearing a numeric slot',function()
+    local code=generate([[data dst;set orders;
+      if id not in (1,"  "," . ",2) then amount=3;else amount="";
+      if amount in (.) then flag=1; run;]],'idiomatic',{spark_lazy_work=true})
+    assert.matches('.isin(1.0, 2.0)',code,1,true)
+    assert.matches('F.lit(True)',code,1,true)
+    assert.matches('.isNull()',code,1,true)
+    assert.is_nil(code:find('spark.sql(',1,true))
+  end)
+
+  it('keeps strict checks and rejects unrelated mixed list elements',function()
+    for _,mode in ipairs{'strict','idiomatic'} do
+      local item=mode=='strict' and '""' or '"unrelated"'
+      local result=compiler.transpile('data dst;set orders;if id in ('..item..') then amount=0;run;',
+        {dialect='pyspark',schema_provider=schema,spark_fidelity=mode})
+      assert.is_false(result.ok)
+      assert.equals('SEM-IN-TYPE',result.diagnostics[1].code)
+    end
+  end)
+end)
+
+describe('Idiomatic MERGE presence filters and date dependencies',function()
+  local function merge(condition,unique,after)
+    local result=compiler.transpile('data dst;merge orders(in=x) delivery(in=y);by id;if '..condition..';'..
+        (after or '')..'run;', {dialect='pyspark',spark_lazy_work=true,
+      schema_provider={orders=schema['work.orders'],delivery={{name='id',type='numeric'},{name='rate',type='numeric'}}},
+      observation_order=unique and {delivery={unique_by={'id'}}} or nil})
+    assert.is_true(result.ok,result.diagnostics[1] and result.diagnostics[1].message)
+    local code=result.sql.python
+    assert.is_nil(code:find('spark.sql(',1,true))
+    return code
+  end
+
+  it('selects left joins and keeps a uniqueness guard only when needed',function()
+    for _,condition in ipairs{'x','x=1','1 eq x','(x=1)'} do
+      local code=merge(condition,true)
+      assert.matches('"left"',code,1,true)
+      assert.matches('master["*"]',code,1,true)
+      for _,token in ipairs{'__matched','assert_unique','.filter(','df_orders.select','df_delivery.select'} do
+        assert.is_nil(code:find(token,1,true),code)
+      end
+    end
+    assert.matches('SAS.assert_unique(',merge('x=1'),1,true)
+    assert.matches('__matched',merge('x=1',true,'found=y;'),1,true)
+  end)
+
+  it('uses a reverse anti join for exactly the unmatched lookup rows',function()
+    for _,condition in ipairs{'x=0 and y=1','y and not x','(1=y) and (0=x)'} do
+      local code=merge(condition)
+      assert.matches('lookup.join(master',code,1,true)
+      assert.matches('"left_anti"',code,1,true)
+      assert.matches('eqNullSafe',code,1,true)
+      for _,token in ipairs{'assert_unique','SAS-MERGE-002','__matched','.filter('} do
+        assert.is_nil(code:find(token,1,true),code)
+      end
+    end
+    assert.matches('"full"',merge('x=0 or y=1'),1,true)
+    assert.matches('"full"',merge('x=1 and y=1'),1,true)
+  end)
+
+  it('preserves output subsets and keeps new values separate from original slots',function()
+    local code=merge('x=1',true,'keep id rate;')
+    assert.is_nil(code:find('master["*"]',1,true))
+    local filled=generate([[data dst; set orders; if missing(amount) then amount=0;
+      if id=. then id=1;run;]],'idiomatic',{spark_lazy_work=true})
+    assert.matches('F.coalesce(F.col("amount"), F.lit(0.0))',filled,1,true)
+    assert.is_nil(filled:find('col_amount =',1,true))
+    assert.is_nil(filled:find('col_id =',1,true))
+  end)
+
+  it('retains dependencies across SAS date expressions and parameter reassignments',function()
+    local code=generate([[
+      % let valdate=mdy(01,01,2026);
+      % let date_2=mdy(MONTH(&valdate),15,YEAR(&valdate));
+      % let date_3=INTNX("months",&date_2,-11,'sameday');
+      %let valdate=mdy(03,31,2024);
+      %let prior=intnx('month',&valdate,-1,'same');
+      data dst;set orders;d=&date_3;p=&prior;run;
+      proc sql;select &date_2 as d from orders;quit;
+    ]],'idiomatic',{spark_lazy_work=true,retain_macros=true})
+    for _,token in ipairs{'sas_date_2 = SAS.macro_date(sas_valdate, day=15)',
+        'sas_date_3 = SAS.macro_date(sas_date_2, months=-11)',
+        'sas_prior = SAS.macro_date(sas_valdate_2, months=-1)',
+        'F.lit(sql_parameters["sas_date_2"])','F.lit(sql_parameters["sas_date_3"])'} do
+      assert.matches(token,code,1,true)
+    end
+    assert.is_nil(code:find('Recompile SAS',1,true))
+    assert.is_nil(code:find('SAS_DATE_3: str',1,true))
+  end)
+end)
+
+describe('MDY character arguments',function()
+  it('converts numeric text in any position in DATA steps and PROC SQL',function()
+    for _,mode in ipairs{'strict','idiomatic'} do
+      local r=compiler.transpile([[
+        data dates; set src; d=mdy(m,"29",'2024'); run;
+        proc sql; create table dates2 as select mdy('2',m,y) as d from src; quit;
+      ]],{dialect='pyspark',spark_fidelity=mode,
+        schema_provider={src={{name='m',type='character',length=2},{name='y',type='character',length=4}}}})
+      assert.is_true(r.ok,r.diagnostics[1] and r.diagnostics[1].message)
+      assert.equals('numeric',r.semantic.output_schema['work.dates'][3].type)
+      if mode=='idiomatic' then assert.matches('SAS.input(F.col("m"), "BEST32.")',r.sql.python,1,true) end
+    end
+  end)
+
+  it('accepts quoted components in a macro date calculation',function()
+    local code=generate([[
+      %let leap=%sysfunc(mdy("02",'29',"2024"));
+      data out; set orders; d=&leap.; run;
+    ]],'idiomatic')
+    assert.matches('23435',code,1,true)
+  end)
+end)
+
+describe('PySpark SET observation bounds and counts',function()
+  local function compile(body,mode,order)
+    return compiler.transpile('data sample; set orders'..body..'; run;',{
+      dialect='pyspark',spark_fidelity=mode or 'idiomatic',schema_provider=schema,
+      observation_order=order})
+  end
+  local sequence={key='id',source='metadata',unique=true,stable=true}
+  it('limits each SET source and flags missing observation order for review',function()
+    for _,mode in ipairs{'strict','idiomatic'} do
+      local r=compile('(obs=100)',mode)
+      assert.is_true(r.ok)
+      assert.matches('.limit(100)',r.sql.python,1,true)
+      assert.matches('# WARNING SAS-ORDER-004',r.sql.python,1,true)
+      assert.equals('SAS-ORDER-004',r.diagnostics[1].code)
+      local ordered=compile('(firstobs=10 obs=100 drop=id)',mode,sequence)
+      assert.is_true(ordered.ok)
+      assert.matches('.orderBy(F.col("id").asc_nulls_first()).offset(9).limit(91)',ordered.sql.python,1,true)
+      assert.is_nil(ordered.sql.python:find('SAS-ORDER-004',1,true))
+    end
+  end)
+
+  it('keeps a partial sort but asks for a tiebreaker',function()
+    local r=compile('(firstobs=2)',nil,{sorted_by={{name='amount',descending=true}}})
+    assert.is_true(r.ok)
+    assert.matches('F.col("amount").desc_nulls_last()',r.sql.python,1,true)
+    assert.matches('.offset(1)',r.sql.python,1,true)
+    assert.matches('# WARNING SAS-ORDER-004',r.sql.python,1,true)
+  end)
+
+  it('counts the full input once only when needed and hides the temporary variable',function()
+    for _,mode in ipairs{'strict','idiomatic'} do
+      local unused=compile(' nobs=n',mode)
+      assert.is_true(unused.ok)
+      assert.is_nil(unused.sql.python:find('.count()',1,true))
+      local r=compile('(obs=2) nobs=n; total=n; bigger=n+1',mode,sequence)
+      assert.is_true(r.ok)
+      assert.equals(1,select(2,r.sql.python:gsub('%.count%(%)','')))
+      assert.equals(4,#r.semantic.output_schema['work.sample'])
+      assert.is_nil(r.sql.python:find('.limit(2).count()',1,true))
+    end
+    local dead=compile(' nobs=n; unused=n; drop unused')
+    assert.is_nil(dead.sql.python:find('.count()',1,true))
+  end)
+
+  it('supports empty and unbounded reads and rejects malformed bounds',function()
+    assert.matches('.limit(0)',compile('(obs=0)').sql.python,1,true)
+    assert.is_nil(compile('(obs=max)').sql.python:find('.limit(',1,true))
+    for _,option in ipairs{'obs=-2','obs=1.5','obs=abc','firstobs=0','obs=1 obs=2','nobs=n'} do
+      assert.is_false(compile('('..option..')').ok,option)
+    end
+  end)
+end)
+
+describe('Declaration-only DATA step variables',function()
+  local function compile(body,mode)
+    local r=compiler.transpile('data want; '..body..' run;',{
+      dialect='pyspark',spark_fidelity=mode or 'idiomatic',schema_provider=schema})
+    assert.is_true(r.ok,r.diagnostics[1] and r.diagnostics[1].message)
+    return r,r.semantic.output_schema['work.want']
+  end
+
+  it('preserves declaration order, widths, attributes and missing values in both modes',function()
+    for _,mode in ipairs{'strict','idiomatic'} do
+      local r,out=compile([[
+        format Opened Closed date9. Status $12.;
+        informat Comment $char5. Amount comma14.2;
+        length Code $6 Balance 8;
+        label Status='Application status';
+      ]],mode)
+      assert.equals(7,#out)
+      assert.same({'Opened','Closed','Status','Comment','Amount','Code','Balance'},
+        {out[1].name,out[2].name,out[3].name,out[4].name,out[5].name,out[6].name,out[7].name})
+      assert.equals('date9.',out[1].format)
+      assert.equals('numeric',out[2].type)
+      assert.equals(12,out[3].length)
+      assert.equals('Application status',out[3].label)
+      assert.equals('character',out[4].type)
+      assert.equals('$char5.',out[4].informat)
+      assert.equals(5,out[4].length)
+      assert.equals('comma14.2',out[5].informat)
+      assert.equals(8,out[5].length)
+      assert.equals(6,out[6].length)
+      assert.equals('numeric',out[7].type)
+      assert.equals('SAS-UNINITIALIZED',r.diagnostics[1].code)
+      assert.equals('warning',r.diagnostics[1].severity)
+      assert.matches('# WARNING SAS-UNINITIALIZED',r.sql.python,1,true)
+    end
+  end)
+
+  it('keeps input values and assigned columns without an uninitialized warning',function()
+    local r,out=compile('format amount 12.2; length id 8; set orders; informat id 8.; format note $5.; note="A";')
+    assert.same({},r.diagnostics)
+    assert.equals('amount',out[1].name)
+    assert.equals('12.2',out[1].format)
+    assert.equals('8.',out[2].informat)
+    assert.equals(5,out[3].length)
+  end)
+
+  it('allows a missing-value check before assignment and keeps explicit LENGTH precedence',function()
+    local r,out=compile('length text $15; format text $4.; informat id 8.; is_blank=missing(id);')
+    assert.equals(15,out[1].length)
+    assert.equals('$4.',out[1].format)
+    assert.equals('numeric',out[3].type)
+    assert.matches('SAS-UNINITIALIZED',r.sql.python,1,true)
+  end)
+
+  it('retains the schema for STOP and unconditional DELETE and rejects ordered STOP',function()
+    for _,action in ipairs{'stop','delete'} do
+      local r,out=compile('format created date9.; informat note $10.; '..action..';')
+      assert.matches('.limit(0)',r.sql.python,1,true)
+      assert.equals(2,#out)
+    end
+    local r=compiler.transpile('data want; set orders; if id=1 then stop; run;',
+      {dialect='pyspark',spark_fidelity='idiomatic',schema_provider=schema})
+    assert.is_false(r.ok)
+  end)
+end)
+
+describe('PROC EXPORT',function()
+  local function compile(source,mode,profile)
+    return compiler.transpile(source,{dialect='pyspark',spark_fidelity=mode or 'idiomatic',
+      spark_profile=profile or 'generic',schema_provider=schema})
+  end
+
+  it('emits file writes in program order without creating catalog outputs',function()
+    local program=[[
+      %let folder=s3a://reports/monthly;
+      proc export data=orders(keep=amount) outfile="&folder./sales.csv" dbms=csv replace;
+        delimiter='|'; putnames=no;
+      run;
+      proc export data=orders outfile="&folder./report.xlsx" dbms=xlsx;
+        sheet="Bob's sales";
+      run;
+    ]]
+    for _,mode in ipairs{'strict','idiomatic'} do
+      for _,profile in ipairs{'generic','minio-delta'} do
+        local r=compile(program,mode,profile)
+        assert.is_true(r.ok,r.diagnostics[1] and r.diagnostics[1].message)
+        assert.is_true(r.sql.requires_python)
+        assert.equals(0,#r.sql.statements)
+        assert.equals(0,#r.sql.output_manifest.tables)
+        local job=r.sql.python
+        assert.is_true(assert(job:find('s3a://reports/monthly/sales.csv',1,true))<
+          assert(job:find('s3a://reports/monthly/report.xlsx',1,true)))
+        for _,part in ipairs{'dbms="csv"','replace=True','header=False','delimiter="|"',
+            'dbms="xlsx"',[[sheet="Bob's sales"]]} do assert.matches(part,job,1,true) end
+        assert.equals(1,select(2,job:gsub('from sas_runtime%.export import export_file','')))
+        assert.equals(2,select(2,job:gsub('export_file%(','')))
+      end
+    end
+  end)
+
+  it('rejects unsupported export syntax before writing anything',function()
+    for _,spec in ipairs{
+        'dbms=xls outfile="a.xls"', 'dbms=csv outfile=fileref', 'dbms=csv',
+        'dbms=csv outfile="x.csv"; sheet="not csv"', 'dbms=xlsx outfile="x.xlsx"; delimiter=","',
+        'dbms=csv outfile="x"; putnames=maybe', 'dbms=xlsx outfile="x"; sheet="bad/name"',
+        'dbms=csv outfile="x"; delimiter="++"', 'dbms=csv outfile="x"; putnames=yes; putnames=no',
+        'dbms=csv outfile="x" replace replace'
+    } do
+      assert.is_false(compile('proc export data=orders '..spec..'; run;').ok,spec)
     end
   end)
 end)

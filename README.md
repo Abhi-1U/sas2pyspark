@@ -96,6 +96,30 @@ Spark supports stable deduplication when the input observation order is declared
 
 ## Spark SQL and PySpark 3.5
 
+### PySpark procedure coverage
+
+These are the supported data-processing forms. Unsupported options can
+still produce a diagnostic even when the procedure itself is supported.
+
+| Procedure | Supported scope |
+| --- | --- |
+| SQL | SELECT and CREATE TABLE AS SELECT, including supported joins, summaries and set operations. Delta and generic PySpark also support the [table changes](#table-changes) below. |
+| SORT | BY ordering, deduplication and duplicate outputs. Review order warnings when the SAS sequence is unavailable. |
+| MEANS and SUMMARY | Numeric VAR columns, CLASS and BY groups, OUTPUT OUT= with supported statistics or defaults. |
+| FREQ | One TABLES request with one or two dimensions and OUT=. |
+| RANK | Numeric rankings, GROUPS, PERCENT, FRACTION, NPLUS1 and supported tie policies. |
+| TRANSPOSE | One ID with declared output domain, explicit compatible VAR columns and optional BY grouping. |
+| FORMAT | Supported VALUE and INVALUE mappings used by the compiler. |
+| EXPORT | DBMS=CSV and DBMS=XLSX with explicit DATA= and a quoted OUTFILE=. See [file exports](#file-exports). |
+| APPEND | BASE= and DATA=, optional FORCE and automatic BASE creation in Delta or generic PySpark. |
+| DELETE | DATA= followed by explicit dataset names. |
+| DATASETS | LIBRARY= or LIB=, DELETE and CHANGE member lists, KILL for lazy WORK. |
+
+A DATA step DELETE
+discards the current observation. It never removes a table. Reporting,
+import and modeling procedures such as PRINT, REPORT, IMPORT,
+REG and LOGISTIC also have no procedure translation.
+
 Pass `dialect = 'spark'` or `dialect = 'pyspark'` to the same Lua API.
 Both targets expose `result.sql.statements` for `SparkSession.sql(statement)`.
 Execute each entry separately in order. The PySpark target additionally exposes
@@ -220,6 +244,88 @@ assumptions. This form separates trimmed items with spaces and uses BEST12.
 for numeric variables. It does not implement arbitrary SAS log formatting.
 
 Use `--output-format sql` to export SQL explicitly from either Spark target.
+
+### Table changes
+
+Use `--target pyspark --spark-profile minio-delta --spark-lazy-work` for
+temporary WORK DataFrames and permanent Delta tables. Run the generated
+Python job. The SQL statement list alone cannot execute these operations.
+The MinIO/Hive partition replacement profile rejects these changes.
+
+```sas
+proc append base=work.orders data=mart.today; run;
+proc datasets library=work nolist;
+  change orders=staged;
+  delete obsolete;
+quit;
+proc sql;
+  alter table staged add reviewed num;
+  update staged set reviewed=1 where amount > 100;
+  delete from staged where id is missing;
+  insert into mart.history (id, amount) select id, amount from staged;
+  drop table staged;
+quit;
+```
+
+- PROC DELETE DATA= and SQL DROP TABLE accept explicit names. PROC DATASETS
+  accepts DELETE and CHANGE old=new within one library, including multiple
+  RUN groups. KILL clears only the current job's lazy WORK members. Permanent
+  library KILL, name ranges, wildcards and views are outside this subset.
+  With lazy WORK disabled, one-level names resolve in Spark's current database.
+  Review catalog names before running destructive statements.
+- APPEND infers a new BASE descriptor from DATA when no BASE metadata exists.
+  Supply ordered metadata for existing tables. BASE determines column order,
+  types and widths. FORCE drops extra DATA columns, clips or pads character
+  values at the BASE byte width and substitutes SAS missing values for type
+  conflicts. Review the generated warnings before running the job.
+- INSERT INTO accepts optional target columns with VALUES or SELECT, plus a
+  single SET assignment list. Missing target fields receive SAS missing values.
+  UPDATE SET and DELETE FROM support optional WHERE predicates using the
+  compiler's SQL expression rules. Omitting WHERE affects **every row**.
+  Use a preceding DATA step or SELECT for unsupported subqueries.
+- ALTER TABLE supports ADD of numeric and CHAR(n) fields, MODIFY of character
+  widths, DROP of columns and RENAME old=new. Supply updated SAS metadata
+  to subsequent jobs. Spark strings do not encode SAS byte widths. Persistent
+  DROP and RENAME of columns require [Delta column mapping](https://docs.delta.io/delta-column-mapping/).
+  The compiler leaves table protocol upgrades to the operator. Constraint,
+  index and format changes are unsupported.
+- Permanent UPDATE, DELETE FROM and character-width changes require Delta.
+  APPEND and INSERT use the run ID described below for persistent Delta
+  writes. Other mutations can have different effects on retry, particularly
+  arithmetic updates. Each catalog operation commits separately. A multi-step
+  job has no automatic rollback. Use a single writer per target.
+
+### File exports
+
+Run the generated Python job to export a dataset. The SQL statement list
+omits file writes. Each OUTFILE names a single file on the Spark driver
+or an object in MinIO using the session's S3A configuration.
+
+```sas
+proc export data=work.orders outfile="s3a://reports/monthly/orders.csv" dbms=csv replace;
+  putnames=yes;
+run;
+
+proc export data=work.orders outfile="s3a://reports/monthly/orders.xlsx" dbms=xlsx replace;
+  sheet="Orders";
+run;
+```
+
+- Both formats write column names by default. Use LABEL on the PROC line
+  for available column labels or PUTNAMES=NO to omit the header.
+- CSV uses UTF-8, commas and standard CSV quoting. A statement such as
+  `delimiter="|";` selects another single character. REPLACE allows
+  overwriting the file. CSV preserves literal text, including formula prefixes.
+- XLSX defaults to "Sheet1". You can add a new sheet to an existing workbook.
+  REPLACE permits replacing the named sheet while retaining the others.
+  Use ordinary data workbooks. Advanced Excel features may not survive
+  rewriting with openpyxl. Reinstall the package or rebuild the Spark image
+  for the new openpyxl dependency.
+- Local paths and file:/// URIs refer to the driver. Use one writer per
+  destination. The driver streams Spark partitions and stages the file
+  on disk. Updating an existing workbook loads it into memory. Excel allows
+  1,048,576 rows including headers, 16,384 columns and 32,767 characters
+  per cell. Keep large datasets in Delta and export report-sized extracts.
 
 ### Local Docker lakehouse
 
@@ -355,8 +461,8 @@ Delta SparkSession. The Python profile executes SELECTs and publishes their
 outputs through `SasSession.write`. Generated output replaces the entire
 target table, including when the result is empty. The writer checks the
 existing Delta schema and any declared partition layout. Each commit covers
-one table. Use a single writer per target with this profile. PROC APPEND in
-idiomatic Delta jobs appends to an existing table. For a persistent append,
+one table. Use a single writer per target with this profile. PROC APPEND creates
+a missing Delta BASE or appends to an existing one. For persistent APPEND or INSERT,
 pass `append_run_id` to the generated `run` function or use
 `--append-run-id` when executing the generated Python file. Use a unique ID
 for each new logical run and reuse that ID with the same inputs and job on
@@ -532,13 +638,15 @@ Idiomatic emission uses clean formatting and rejects explicit `raw` style.
 | Option | Strict default | Idiomatic default | Effect |
 | --- | --- | --- | --- |
 | `--spark-rounding` | `strict` | `idiomatic` | Use SAS fuzzing or Spark half-up rounding for powers of ten from 1e-15 to 1e15. |
-| `--spark-arithmetic` | `strict` | `idiomatic` | Keep finite-result guards or use native Column arithmetic and `F.try_divide`. |
+| `--spark-arithmetic` | `strict` | `idiomatic` | Both settings guard nonfinite results of binary arithmetic. The option remains for compatibility. |
 | `--spark-write-order` | `preserve` | `skip` | Omit eligible final PROC SORT and PROC SQL write sorts. Keep survivor selection, window ordering and ordered result queries. |
 
 For example, `--spark-fidelity idiomatic --spark-rounding strict` keeps SAS
 ROUND for monetary calculations. These overrides are per construct across
-the job. Decimal ties near a rounding boundary and overflow can differ.
-Native arithmetic can yield infinity or NaN. Driver parameters are checked
+the job. Decimal ties near a rounding boundary can differ. Both modes use
+`SAS.finite` for addition, subtraction, multiplication and division, including
+intermediate results. Overflow becomes NULL before a missing-value test or
+another calculation can use it. Driver parameters are checked
 at runtime so overrides such as `--sas-unit 0.03` use SAS rounding for an
 arbitrary multiple. Column-valued units and retained rounded folds keep
 their SAS helpers.
@@ -721,30 +829,56 @@ different sort values. The write-order policy still applies to CREATE TABLE.
 Use an explicit ORDER BY on reads that require ordered Delta results.
 Unsupported DataFrame expressions can still use Spark SQL.
 
-For a single SET input, idiomatic mode treats an unconditional
-`ID = INPUT(ID,8.);` as a replacement of the character column with a
-numeric column. With native inputs and an unchanged column list, the
-generated job uses the reusable Spark Column helper in `sas_runtime.functions`.
+PROC SQL `BETWEEN` includes both endpoints in either order, even when
+the bounds vary by row. `NOT BETWEEN` takes the complement. Character
+`GROUP BY` and `SELECT DISTINCT` keys ignore trailing spaces and treat
+NULL, empty strings and all-space values as one blank key. Leading spaces
+remain significant. Binary digests keep their original bytes.
 
-```python
-df_order = df_data_order.withColumn("ID", SAS.input(F.col("ID"), "8."))
+For a single SET input, idiomatic mode preserves the existing variable's
+type and attributes on a direct, unconditional same-name conversion.
+The compiler reports `SEM-IMPLICIT-CONVERSION` because values can change.
+
+- `ID = INPUT(ID,8.)` reads up to eight characters, then writes the number
+  back as BEST text at the destination width (up to 32). Leading zeros can
+  disappear. Invalid numeric input becomes a formatted missing value (`.`).
+- `ID = PUT(ID,Z8.)` formats the number and reads the text back into the
+  numeric ID. Nonnumeric text can become missing.
+
+For an intentional type change, assign to a new variable and use DROP and
+RENAME on the output. Strict mode still rejects these implicit conversions.
+
+Both PySpark modes warn about unknown names in DROP lists. The compiler
+drops known columns and lists missing names in diagnostics and a generated
+`# WARNING SEM-PROJECTION` comment. Unknown KEEP and RENAME columns and
+projections that remove every column still cause errors.
+
+#### SET observation ranges and counts
+
+```sas
+data work.sample;
+  set work.orders(firstobs=10 obs=100) nobs=source_size;
+  total_orders=source_size;
+run;
 ```
 
-The informat reads the first eight characters. Invalid numbers become
-null, and subsequent steps see a DOUBLE. Use a wider informat for longer
-IDs. The reverse assignment `ID = PUT(ID,8.);` changes a numeric ID to an
-eight-character string, including leading spaces for shorter values.
+The example skips nine matching rows and reads up to 91. Each SET input
+uses its own one-based inclusive bounds after WHERE and before DATA step
+assignments and subsetting IF. Use nonnegative integer OBS values or MAX,
+and positive integer FIRSTOBS values, up to 2147483647. OBS=0 reads no rows.
+Global OPTIONS statements remain ignored.
 
-```python
-df_order = df_data_order.withColumn("ID", SAS.put(F.col("ID"), "8."))
-```
+The compiler applies declared observation ordering before `.offset()` and
+`.limit()`, even when the ordering key is dropped. If order is missing or
+ties are unresolved, `SAS-ORDER-004` appears in diagnostics and generated
+Python. The selected rows can vary until a reviewer supplies the sequence
+or a unique tiebreaker via `--observation-order`.
 
-Strict mode keeps the SAS variable type fixed. Explicit KEEP, DROP
-and RENAME options can still require a projection.
-
-In idiomatic mode, unknown names in DROP lists produce a `SEM-PROJECTION`
-warning. The compiler drops the known columns and ignores the missing ones.
-Unknown KEEP and RENAME columns still cause errors.
+`NOBS=` belongs after the SET dataset list, outside the parentheses. It
+creates a temporary numeric variable. Reading it triggers a count of the
+full input before WHERE and observation limits, summed across concatenated
+inputs. An unused NOBS variable adds no count. Assign it to an ordinary
+column to include the value in the output.
 
 In idiomatic PROC SQL joins, the generated code qualifies columns by table
 name when the member names are unique. For example, both `T1.*` and `T3.*`
@@ -776,8 +910,8 @@ Run `PYTHONPATH=. python3 tests/integration/spark_idiomatic.py` on a machine
 with Lua and PySpark to compare the two modes on seed rows, duplicates,
 NULLs, ties, large numbers and empty input. To split compilation and
 execution, use `--generate DIR` and then `--jobs DIR` on Spark. The fixture
-checks money within half a cent, permits NULL in place of nonfinite values
-and otherwise compares exactly. Add `--candidate reviewed.py` to check a
+checks money within half a cent and otherwise compares exactly. A NULL
+must match another NULL, including after overflow. Add `--candidate reviewed.py` to check a
 trusted hand-written or model-proposed `run(spark)` for the same fixture.
 Compilation is deterministic and makes no model calls. Tests execute candidate
 code locally and fail on mismatches. They do not install a candidate.
@@ -850,6 +984,28 @@ Copies, projections, input filters and independent assignments share a SELECT
 where possible. Aligned SET branches project directly into UNION ALL. Dependent
 assignments and filters that consume calculated columns retain their staging
 boundaries so successive SAS reads see the expected values.
+
+Spark DATA steps preserve variables introduced only by `FORMAT`,
+`INFORMAT` or `LENGTH`. Numeric placeholders contain NULL, including SAS
+dates. Character placeholders contain blanks at the declared width. The
+compiler retains descriptor metadata and column order. Check the generated
+`SAS-UNINITIALIZED` warning for misspellings or intended placeholders.
+
+```sas
+data work.template;
+    format opened date9. status $12.;
+    informat comment $char40.;
+    length balance 8;
+    stop;
+run;
+```
+
+This creates four columns and zero observations. Without STOP and without
+input, the step emits one observation containing missing values. With SET,
+the declared columns follow the input row count and existing values are
+preserved. Unconditional STOP before explicit output and unconditional
+DELETE can produce empty results. Conditional STOP and STOP following
+explicit output require ordered execution and are unsupported.
 
 Spark DATA steps accept mixed `LENGTH` groups such as
 `length Deposit_ID Customer_ID 8 Customer_Name $40;`. Declare variables before
@@ -1093,7 +1249,7 @@ sorted observations uniquely.
 | MEANS and SUMMARY | Explicit `VAR` and `OUTPUT OUT=` with optional BY, CLASS, NWAY, and MISSING. Provide output names for N, NMISS, SUM, MEAN, MIN, MAX, STD, VAR, and MEDIAN. With no explicit output statistics, the table includes default statistics under `_STAT_`. The table includes `_TYPE_` and `_FREQ_`. |
 | FREQ | One one-way or two-way `TABLES` request with `OUT=`; COUNT and PERCENT, optional MISSING and cross-tab OUTPCT. |
 | TRANSPOSE | Explicit `VAR`, one `ID`, optional BY and LET. Supply the ordered ID domain with final output column names. Spark checks unknown IDs and duplicate IDs within each group. LET selects the last occurrence using the declared observation order. |
-| APPEND | Appends DATA= to an existing BASE= with compatible descriptors. BASE= controls column order and storage attributes. BASE= variables absent from DATA= receive SAS missing values. |
+| APPEND | Appends DATA= to BASE= or creates BASE= if absent. FORCE handles descriptor differences. BASE= controls column order and storage attributes. BASE= variables absent from DATA= receive SAS missing values. |
 
 In idiomatic PySpark, MEANS and SUMMARY use DataFrame aggregates. CLASS
 subtotals use a cube with a grouping mask for `_TYPE_`. NWAY only groups by
@@ -1104,8 +1260,8 @@ the grouped counts. Both paths normalize trailing blanks and distinguish
 missing CLASS values from subtotals through `_TYPE_` where applicable.
 
 The procedure subset uses unformatted grouping keys for CLASS, FREQ, and
-TRANSPOSE ID. SAS options such as WEIGHT, FREQ weighting, multilabel formats,
-and APPEND FORCE receive diagnostics. [SAS PROC SORT duplicate behavior](https://support.sas.com/kb/1/566.html)
+TRANSPOSE ID. SAS options such as WEIGHT, FREQ weighting and multilabel
+formats receive diagnostics. [SAS PROC SORT duplicate behavior](https://support.sas.com/kb/1/566.html)
 
 Idiomatic PROC SQL uses Columns for aggregate NMISS and DISTINCT STD, VAR,
 and MEDIAN. DISTINCT statistics use the distinct values in each group or
@@ -1340,6 +1496,11 @@ case-insensitive. Calls bind positional or named arguments and defaults,
 substitute references such as `&name.`, and can call other macros from
 their bodies. The expanded SAS is then compiled as one program.
 
+PySpark silently skips SAS `OPTIONS` statements before macro substitution,
+including settings in macro bodies. This also ignores row limits such as
+`OBS=` and `FIRSTOBS=` and date settings such as `YEARCUTOFF=`. Set any
+required row limits explicitly and use `--yearcutoff` for two-digit years.
+
 PySpark skips SAS `LIBNAME` statements before macro substitution, including
 those inside macro bodies. Paths and connection options in these statements
 do not need to resolve. A reference such as `set sales.orders;` still reads
@@ -1413,6 +1574,23 @@ Quoted references use the same date with the original MDY formatting.
 Spark output retains SAS numeric day semantics. The distinct
 `%sysfunc(mdy(1,1,2026))` form evaluates during macro expansion and
 keeps its numeric day argument, with a readable date calculation for the default.
+
+In idiomatic mode with `--retain-macros`, the following dependencies are
+evaluated on the driver each time `run` is called.
+
+```sas
+%let valdate=mdy(01,01,2026);
+%let date_2=mdy(month(&valdate),15,year(&valdate));
+%let date_3=intnx("months",&date_2,-11,'sameday');
+```
+
+Override `sas_valdate` to recompute both dates in DATA steps and PROC SQL.
+The supported forms use the same base for MONTH and YEAR, a literal day,
+or a literal monthly shift with SAME, SAMEDAY or S alignment. The base may
+also be a four-digit-year SAS date literal, a SAS day number or a numeric
+`%sysfunc(mdy(...))` result. Monthly shifts clip to the last day of shorter
+months. Quoted or structural uses of derived expressions can require
+recompilation to preserve their original SAS source text.
 
 #### Default macro handling
 
@@ -1882,7 +2060,8 @@ data work.enriched;
 run;
 ```
 
-This SAS left-merge form emits a Spark LEFT JOIN. Repeated left keys retain
+This SAS left-merge form emits a Spark LEFT JOIN. Idiomatic mode also
+recognizes `if has_order=1;` and `if 1=has_order;`. Repeated left keys retain
 their rows, and unmatched left rows receive missing values for right-side
 columns. Bare `MERGE ...; BY ...;` uses a FULL OUTER JOIN and also keeps
 right-only keys. When a left merge reads a flag for a shorter BY prefix,
@@ -1891,8 +2070,15 @@ applies the left-side filter.
 
 Each input can supply a temporary numeric `IN=` flag for presence in the BY
 group. Idiomatic mode accepts two or more inputs with matching BY types.
-The first input can contain repeated keys. Each subsequent lookup must have
-unique keys. Missing sort metadata produces `SAS-MERGE-001`. Missing lookup
+For a two-input MERGE with `IN=x` and `IN=y`, an immediate
+`if x=0 and y=1;` after BY selects only unmatched rows from the second
+input. Idiomatic mode joins that input to the first with `left_anti`.
+Duplicates on either side are safe for this presence test. Missing keys
+compare null-safely and left-only fields receive SAS missing values.
+Steps that inspect FIRST./LAST. or _N_ retain the general plan.
+
+The first input can contain repeated keys. In the general plan and for
+left joins, each subsequent lookup must have unique keys. Missing sort metadata produces `SAS-MERGE-001`. Missing lookup
 uniqueness evidence produces `SAS-MERGE-002` and an execution-time check
 before joining. The check incurs a Spark action for each unverified lookup.
 Duplicate lookup keys stop execution because a join can multiply rows.
@@ -2043,6 +2229,11 @@ and alignments. Supported subsets with column-valued options use the Python
 path described above. Custom INTERVALDS calendars receive a diagnostic.
 [SAS interval definitions](https://documentation.sas.com/api/docsets/etsug/15.2/content/intervals.pdf?locale=zh-TW)
 DATE/TODAY, DATETIME and TIME use the Spark session time zone for the local clock.
+In PySpark, `MDY` accepts numeric arguments, quoted numbers and character
+expressions in all three positions. For example, `mdy("02", '29', year_text)`
+returns the SAS date for leap day when `year_text` is "2024". Blank,
+nonnumeric and invalid calendar components produce a missing date.
+
 Set `--yearcutoff YEAR` to apply the same 100-year window to date and datetime
 literals, inline dates, MDY, YYQ, DATEJUL, JULDATE and ANYDTDTE input.
 Without this option, the calendar and literal default is 1920 and the

@@ -185,8 +185,9 @@ function M.resolve(name,context)
       end
       return fn..'('..arg..')'..over
     end
+    local is_text=require('sas2pyspark.dialects.spark_output').is_text
     adapter.render_partition_key=function(sql,typ)
-      if typ.kind=='character' then return "RTRIM(COALESCE("..sql..", ''))" end
+      if is_text(typ) then return "RTRIM(COALESCE("..sql..", ''))" end
       return sql
     end
     adapter.render_limit=function(query,n)

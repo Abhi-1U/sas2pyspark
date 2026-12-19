@@ -99,7 +99,8 @@ local function stack(node,ctx,refs)
     local filter=scan.kind=='Filter' and scan.condition
     if filter then scan=scan.input end
     if scan.kind~='Scan' then return end
-    local frame=py.input(ctx,scan.dataset,table_name(ctx,scan.dataset))
+    local frame=py.scan(ctx,scan,table_name(ctx,scan.dataset))
+    if not frame then return end
     local input,selected,widths={},{},{}
     local project_input=not scan.full_width
     for j,c in ipairs(scan.columns) do
@@ -136,6 +137,14 @@ function M.merge(node,ctx,lines,refs,live)
   local plan=node.plan
   local fields,tests,keys={},{},{}
   local left=plan.left_only and not plan.left_marker
+  local anti=plan.right_only
+  local right_flag=plan.markers[2]
+  local marker=not left or right_flag and (not live or live[right_flag.version_id])
+  for _,f in ipairs(plan.fields) do
+    if not f.left and f.target.type.kind=='character' and (not live or live[f.target.version_id]) then
+      marker=true
+    end
+  end
   local function add(line) lines[#lines+1]=line end
   for i,scan in ipairs(node.inputs) do
     local side=i==1 and 'master' or 'lookup'
@@ -164,13 +173,17 @@ function M.merge(node,ctx,lines,refs,live)
         projection[#projection+1]=columns[c.version_id]
         fields[c.version_id]=side..'['..lit(name)..']'
       end
-      local input=py.input(ctx,scan.dataset,table_name(ctx,scan.dataset))
+      local input=py.scan(ctx,scan,table_name(ctx,scan.dataset))
+      if not input then return end
       if filter then
         local test=expr.predicate(filter,ctx,function(c) return columns[c.version_id] end)
         if not test then return end
         input=py.call(input..'.filter',{test})
       end
-      add(side..' = '..py.call(input..'.select',projection))
+      if not (ctx.options.spark_native_inputs and scan.full_width) then
+        input=py.call(input..'.select',projection)
+      end
+      add(side..' = '..input)
     else return end
   end
   for i,key in ipairs(plan.keys) do
@@ -185,8 +198,20 @@ function M.merge(node,ctx,lines,refs,live)
   if plan.check_right_unique then
     add('SAS.assert_unique(lookup, ['..table.concat(keys,', ')..'], '..lit(plan.check_right_unique)..')')
   end
+  if anti then
+    add('rows = '..py.call('lookup.join',{'master',table.concat(tests,' & '),'"left_anti"'}))
+    for _,f in ipairs(plan.fields) do
+      local typ=f.target.type
+      refs[f.target.version_id]=fields[f.right] or (typ.kind=='character'
+        and 'F.lit('..lit(string.rep(' ',typ.length))..')' or 'F.lit(None).cast("double")')
+    end
+    for i,flag in pairs(plan.markers) do
+      refs[flag.version_id]=i==1 and 'F.lit(0.0)' or 'F.lit(1.0)'
+    end
+    return true
+  end
   if not left then add('master = master.withColumn("__matched", F.lit(1.0))') end
-  add('lookup = lookup.withColumn("__matched", F.lit(1.0))')
+  if marker then add('lookup = lookup.withColumn("__matched", F.lit(1.0))') end
   add('rows = '..py.call('master.join',{'lookup',table.concat(tests,' & '),left and '"left"' or '"full"'}))
   for _,f in ipairs(plan.fields) do
     local value=fields[f.left or f.right]
@@ -247,7 +272,8 @@ local function group_summary(plan,ctx,name)
   local refs={}
   for _,c in ipairs(scan.columns) do refs[c.version_id]=column(c.source_name or c.name,ctx.macro_parameters) end
   if not refs[plan.amount] or not refs[plan.key] then return end
-  local input=py.input(ctx,scan.dataset,table_name(ctx,scan.dataset))
+  local input=py.scan(ctx,scan,table_name(ctx,scan.dataset))
+  if not input then return end
   local key=refs[plan.key]
   if key~=column(cols[1].name,ctx.macro_parameters) then key=key..'.alias('..lit(cols[1].name)..')' end
   local stats={'F.coalesce(F.sum('..refs[plan.amount]..'), F.lit(0.0)).alias('..lit(cols[2].name)..')'}
@@ -285,7 +311,8 @@ local function loop_outputs(graph,context)
     refs[c.version_id]=column(name)
     used[name:lower()]=true
   end
-  local input=py.input(ctx,node.dataset,table_name(ctx,node.dataset))
+  local input=py.scan(ctx,node,table_name(ctx,node.dataset))
+  if not input then return end
   if filter then
     local condition=expr.predicate(filter,ctx,resolve)
     if not condition then return end
@@ -358,7 +385,7 @@ function M.emit(graph,context,tables)
   local ctx=setmetatable({data_step=true,nonnull={},predicates={}},{__index=context})
   local lines,refs,seen,names,typed={},{},{},{},{}
   local source=plan.source
-  local native_source
+  local native_source,unused_count
   local rows='rows'
   if source.kind=='Scan' then
     native_source=source
@@ -372,11 +399,20 @@ function M.emit(graph,context,tables)
     if facts.key and facts.stable and facts.unique and facts.source=='metadata' then
       known[facts.key:lower()]=true
     end
-    local input=py.input(ctx,source.dataset,table_name(ctx,source.dataset))
+    local input=py.scan(ctx,source,table_name(ctx,source.dataset),{inline_count=true})
+    if not input then return end
     if ctx.options.spark_lazy_work then rows=input else lines[1]='rows = '..input end
     for _,c in ipairs(source.columns) do
       local name=c.source_name or c.name
-      refs[c.version_id]=column(name,ctx.macro_parameters)
+      -- The temporary count is a scalar. Dead assignments will never
+      -- reference it and therefore need no Spark action.
+      if c.nobs then
+        unused_count=not plan.live[c.version_id]
+        refs[c.version_id]='F.lit(_sas_set_count).cast("double")'
+        typed[c.version_id]=true
+      else
+        refs[c.version_id]=column(name,ctx.macro_parameters)
+      end
       ctx.nonnull[c.version_id]=known[name:lower()] or (c.attributes and c.attributes.nonnull)
     end
   elseif source.kind=='UnionAll' and ctx.options.spark_native_inputs then
@@ -390,6 +426,34 @@ function M.emit(graph,context,tables)
   elseif source.kind~='MatchMerge' or not M.merge(source,ctx,lines,refs,plan.live) then return end
   local function resolve(node) return refs[node.version_id] end
   local function bind(step)
+    -- Inline one-use replacements. Keep a named Column when later expressions
+    -- also read it, so the generated code does not duplicate the expression.
+    local e=step.expr
+    if e.kind=='missing' or e.kind=='variable' and typed[e.version_id] then typed[step.id]=true end
+    if plan.live[step.id]==1 and e.kind=='conditional' and e.if_false.kind=='variable'
+        and (e.if_true.kind=='literal' or e.if_true.kind=='missing') and not e.if_true.macro_parts then
+      local test=e.test
+      if test.kind=='conditional' and test.if_true.value==1 and test.if_false.value==0 then test=test.test end
+      local equal=test.kind=='binary' and test.operator=='='
+      if equal and e.type.kind=='numeric' and test.left.kind=='variable' and test.left.version_id==e.if_false.version_id
+          and test.right.kind=='missing' and e.if_true.kind=='literal' then
+        local original,replacement=resolve(e.if_false),expr.emit(e.if_true,ctx,resolve)
+        if original and replacement then
+          refs[step.id]=py.call('F.coalesce',{original,replacement})
+          typed[step.id]=ctx.options.spark_native_inputs
+          return true
+        end
+      elseif step.name~='IF condition' and (e.if_true.kind=='missing' or
+          equal and test.right.kind=='literal' and test.right.type.kind=='character' and
+          test.right.value:match('^ *$') and not test.right.macro_parts) then
+        local value=expr.emit(e,ctx,resolve)
+        if value then
+          refs[step.id]=value
+          typed[step.id]=ctx.options.spark_native_inputs
+          return true
+        end
+      end
+    end
     local flag=step.name=='IF condition' and step.expr.kind=='conditional'
     local value=(flag and expr.predicate or expr.emit)(step.expr,ctx,resolve)
     if not value then return end
@@ -424,13 +488,16 @@ function M.emit(graph,context,tables)
   end
   for _,step in ipairs(plan.steps) do
     if step.filter then
-      local test=expr.predicate(step.filter,ctx,resolve)
-      if not test then return end
-      if ctx.options.spark_lazy_work then
-        rows=py.call(rows..'.filter',{test})
+      local filtered
+      if step.filter.kind=='literal' and step.filter.value==0 and not step.filter.macro_parts then
+        filtered=rows..'.limit(0)'
       else
-        lines[#lines+1]='rows = '..py.call('rows.filter',{test})
+        local test=expr.predicate(step.filter,ctx,resolve)
+        if not test then return end
+        filtered=py.call(rows..'.filter',{test})
       end
+      if ctx.options.spark_lazy_work then rows=filtered
+      else lines[#lines+1]='rows = '..filtered end
     elseif step.used and not bind(step) then return end
   end
   local shared=#graph.roots>1
@@ -439,9 +506,10 @@ function M.emit(graph,context,tables)
   local compact=shared and ctx.options.spark_native_inputs
   if compact then
     for _,c in ipairs(native_source and native_source.columns or {}) do typed[c.version_id]=true end
-    if source.kind=='MatchMerge' then
-      for _,field in ipairs(source.plan.fields) do typed[field.target.version_id]=true end
-    end
+  end
+  local merged=source.kind=='MatchMerge' and ctx.options.spark_native_inputs and not shared
+  if merged or compact and source.kind=='MatchMerge' then
+    for _,f in ipairs(source.plan.fields) do typed[f.target.version_id]=true end
   end
   for i in ipairs(graph.roots) do reserved['emit_'..i]=true end
   for i,root in ipairs(graph.roots) do
@@ -466,8 +534,26 @@ function M.emit(graph,context,tables)
       if compact then
         fields[j]=value==column(output.name) and name==lit(output.name) and output.name:match('^[%a_][%w_]*$')
           and name or value..'.alias('..name..')'
+      elseif merged and typed[key] then
+        fields[j]=(value=='master['..name..']' or value=='lookup['..name..']') and value
+          or value..'.alias('..name..')'
       elseif not native then
-        fields[j]=value..'.cast('..lit(output.spark_type:lower())..').alias('..name..')'
+        if not typed[key] then value=value..'.cast('..lit(output.spark_type:lower())..')' end
+        fields[j]=value..'.alias('..name..')'
+      end
+    end
+    -- A left join retains the complete, ordered master prefix when no
+    -- input column has been renamed, replaced or removed.
+    if merged and source.plan.left_only and source.inputs[1].kind=='Scan' then
+      local scan=source.inputs[1]
+      local complete=scan.full_width
+      for j,c in ipairs(scan.columns) do
+        if fields[j]~='master['..lit(c.source_name or c.name)..']' then complete=false end
+      end
+      if complete then
+        local reduced={'master["*"]'}
+        for j=#scan.columns+1,#fields do reduced[#reduced+1]=fields[j] end
+        fields=reduced
       end
     end
     projections[i]=fields
@@ -513,6 +599,6 @@ function M.emit(graph,context,tables)
     end
   end
   if shared and not ctx.options.spark_lazy_work then lines[#lines+1]='finally:\n    shared.unpersist()' end
-  return lines
+  return lines,unused_count
 end
 return M

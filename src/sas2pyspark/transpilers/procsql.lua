@@ -160,8 +160,15 @@ local function projection(c,s,ctx)
     return add(s,'SQL-021','Projection must contain an expr IR node',c)
   end
   local sql=scalar(c.expr,s,ctx); if not sql then return nil end
-  if c.alias then
-    local a=ident(c.alias,s); if not a then return nil end
+  local alias=c.alias
+  if ctx.distinct and s.dialect.render_partition_key and c.expr.type then
+    sql=s.dialect.render_partition_key(sql,c.expr.type)
+    alias=alias or c.expr.output_name
+  elseif ctx.group_keys then
+    alias=alias or c.expr.output_name
+  end
+  if alias then
+    local a=ident(alias,s); if not a then return nil end
     sql=sql..' AS '..a
   end
   return sql
@@ -285,7 +292,19 @@ local function native_projections(q,s,ctx,target)
 end
 local function regular(q,s,options)
   options=options or {}
-  local ctx=options.ctx or s.ctx
+  local source=options.ctx or s.ctx
+  local ctx=shallow(source)
+  ctx.distinct=q.distinct
+  local keys={}
+  for i,g in ipairs(q.group_by or {}) do
+    local raw=scalar(g,s,source); if not raw then return nil end
+    keys[i]=s.dialect.render_partition_key and g.type and s.dialect.render_partition_key(raw,g.type) or raw
+    if keys[i]~=raw then
+      ctx.ungrouped=source
+      ctx.group_keys=ctx.group_keys or {}
+      ctx.group_keys[raw]=keys[i]
+    end
+  end
   local cols
   if options.native then
     cols=native_projections(q,s,ctx,options.target)
@@ -294,14 +313,9 @@ local function regular(q,s,options)
   end
   if not cols then return nil end
   local parts={'SELECT '..(q.distinct and 'DISTINCT ' or '')..cols}
-  local fw=from_and_where(q,s,ctx); if not fw then return nil end
+  local fw=from_and_where(q,s,source); if not fw then return nil end
   for _,v in ipairs(fw) do parts[#parts+1]=v end
-  if q.group_by and #q.group_by>0 then
-    local keys={}
-    for _,g in ipairs(q.group_by) do
-      local item=scalar(g,s,ctx); if not item then return nil end
-      keys[#keys+1]=item
-    end
+  if #keys>0 then
     parts[#parts+1]='GROUP BY '..table.concat(keys,', ')
   end
   if q.having then
@@ -468,6 +482,7 @@ local function stage_select(q,s)
   end
   local outer_alias='__sas_calc_final'
   local ctx=bindings_for(s,versions,derived,outer_alias)
+  ctx.distinct=q.distinct
   local cols={}
   local known=shallow(versions)
   for k in pairs(derived) do known['__sas_internal_ref:'..k]=true end
@@ -550,6 +565,7 @@ local function remerge_select(q,s)
     (#fw>0 and '\n'..table.concat(fw,'\n') or '')
   local alias='__sas_remerge_detail'
   local ctx=bindings_for(s,versions,agg_aliases,alias)
+  ctx.distinct=q.distinct
   local known=shallow(versions)
   for k in pairs(agg_aliases) do known['__sas_internal_ref:'..k]=true end
   local out={}
@@ -582,7 +598,7 @@ emit_query=function(q,s,target)
     if #references({q.where,q.joins,q.group_by,q.having},{calculated=true,CalculatedRef=true})>0 then
       return add(s,'SQL-030','Unlowered CALCULATED outside SELECT/ORDER BY',q)
     end
-    if s.ctx.options and s.ctx.options.spark_native_inputs and #(q.group_by or {})==0
+    if not q.distinct and s.ctx.options and s.ctx.options.spark_native_inputs and #(q.group_by or {})==0
         and (not target or s.dialect.create_projected_table_as) then
       for _,field in ipairs(q.columns) do
         if field.wildcard_width then

@@ -53,7 +53,38 @@ def run(spark, source, inputs, native=True):
     return scope["run"](spark, inputs=inputs)
 
 
+def verify_missing_conditions(spark, root):
+    src = spark.createDataFrame([
+        (None, 4., "3", 1.), (1., 3., ".", 2.), (1., 1., " ", 3.),
+        (1., 0., "2", 4.), (1., 2., "bad", 5.), (1., None, None, 6.),
+    ], "id double, amount double, code string, seq double")
+    src.write.format("delta").save(root + "/conditions")
+    inputs = {"src": spark.read.format("delta").load(root + "/conditions")}
+    for native in (True, False):
+        frames, _ = run(spark, """
+          data dst; set src;
+            length tat_range $10;
+            if id in ("",".") then amount="";
+            if amount > 2 then tat_range="DELAYED";
+            else if amount >= 1 and amount <= 2 then tat_range="ACCEPTABLE";
+            else if amount >= 0 and amount <= 1 then tat_range="EARLY";
+            if code in ("",".") then flag=1; else flag=0;
+            if code > 1 then high=1; else high=0;
+            if amount not in ("", ".", 1, 2) then other=1; else other=0;
+          run;
+        """, inputs, native)
+        df = frames["dst"]
+        assert "Python" not in df._jdf.queryExecution().executedPlan().toString()
+        rows = df.orderBy("seq").collect()
+        assert [r.amount for r in rows] == [None, 3, 1, 0, 2, None]
+        assert [r.tat_range.rstrip() for r in rows] == ["", "DELAYED", "ACCEPTABLE", "EARLY", "ACCEPTABLE", ""]
+        assert [r.flag for r in rows] == [0, 1, 1, 0, 0, 1]
+        assert [r.high for r in rows] == [1, 0, 0, 1, 0, 0]
+        assert [r.other for r in rows] == [0, 1, 0, 1, 0, 0]
+
+
 def verify(spark, root):
+    verify_missing_conditions(spark, root)
     src = spark.createDataFrame([(4., 1., "za", 1.), (3., 3., "éb", 2.), (3., 2., "b ", 3.)],
                                 "id double, amount double, code string, seq double")
     src.write.format("delta").save(root + "/src")

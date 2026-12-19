@@ -28,6 +28,7 @@ local raw_region = require('sas2pyspark.lexer.tokens').raw_region * lpeg.Cp()
 local M = {}
 local identifier = '[%a_][%w_]*'
 local libname = '[Ll][Ii][Bb][Nn][Aa][Mm][Ee]%f[^%w_]()'
+local options_stmt = '[Oo][Pp][Tt][Ii][Oo][Nn][Ss]%f[^%w_]()'
 local directives = {LET=true,LOCAL=true,MACRO=true,MEND=true,DO=true,END=true,IF=true,ELSE=true}
 local reserved = {THEN=true,TO=true,BY=true}
 local functions = {EVAL=true,LENGTH=true,SCAN=true,SYSFUNC=true}
@@ -102,9 +103,9 @@ local function arithmetic(s,p,fail)
   return value
 end
 
-function M.expand(source,preserve_values,preserve_lists,retain,skip_libname,sql_run)
-  if not source:find('[&%%][%a_&]') and not source:find(':',1,true)
-      and not (skip_libname and source:find(libname)) then return source,{} end
+function M.expand(source,preserve_values,preserve_lists,retain,skip_config,sql_run)
+  if not source:find('[&%%][%a_&]') and not (sql_run and source:find('%%%s+[Ll][Ee][Tt]%s')) and not source:find(':',1,true)
+      and not (skip_config and (source:find(libname) or source:find(options_stmt))) then return source,{} end
   local locate=span.index(source)
   local n=#source
   local function fail(pos,message)
@@ -145,14 +146,13 @@ function M.expand(source,preserve_values,preserve_lists,retain,skip_libname,sql_
   local function semicolon(p,origin)
     return locate_delimiter(source,p,function(_,c) return c==';' end) or fail(origin,'Expected a macro statement semicolon')
   end
-  -- PySpark reads catalog tables directly. Skip library configuration before
-  -- substitution, including unresolved paths and engine-specific macro calls.
-  local function library_statement(p)
-    local after=source:match('^'..libname,p)
+  -- Skip SAS session configuration before expanding paths or macro calls.
+  local function configuration_statement(p)
+    local after=source:match('^'..libname,p) or source:match('^'..options_stmt,p)
     if not after then return end
     local arg=space(source,after)
     while source:sub(arg,arg+1)=='/*' do arg=space(source,opaque(source,arg)) end
-    -- LIBNAME may also be a DATA step variable, e.g. libname = "WORK".
+    -- Preserve assignments to variables named LIBNAME or OPTIONS.
     if not source:match('^[%a_&%%]',arg) then return end
     return semicolon(arg,p)+1
   end
@@ -219,18 +219,21 @@ function M.expand(source,preserve_values,preserve_lists,retain,skip_libname,sql_
     while p<=n do
       local c=source:sub(p,p)
       local word,arg=command(source,p)
+      if not word and sql_run and beginning and c=='%' then
+        word,arg=source:match('^%%%s+([Ll][Ee][Tt])%f[%s]()',p)
+      end
       local raw
       if beginning and c:match('[cCdD]') then
         local _,after=lpeg.match(raw_region,source,p)
         raw=after
       end
       local q=opaque(source,p)
-      local library_end=skip_libname and beginning and not sql and (c=='l' or c=='L')
-        and library_statement(p)
-      if library_end then
+      local config_end=skip_config and beginning and (c=='o' or c=='O' or not sql and (c=='l' or c=='L'))
+        and configuration_statement(p)
+      if config_end then
         copy(p)
-        if single then return nodes,library_end end
-        p,mark=library_end,library_end
+        if single then return nodes,config_end end
+        p,mark=config_end,config_end
       elseif raw then protect(raw)
       elseif sql and source:sub(p,p+1)=='--' then protect(source:find('[\r\n]',p+2) or n+1)
       elseif q then
@@ -344,7 +347,11 @@ function M.expand(source,preserve_values,preserve_lists,retain,skip_libname,sql_
     if trim(text:sub(after))~='' then fail(p,'Unexpected text in %sysfunc') end
     name=name:upper()
     if name=='MDY' and #args==3 then
-      local m,d,y=integer(args[1].text),integer(args[2].text),integer(args[3].text)
+      local function component(arg)
+        local _,unquoted=arg.text:match([[^(['"])(.-)%1$]])
+        return integer(unquoted or arg.text)
+      end
+      local m,d,y=component(args[1]),component(args[2]),component(args[3])
       if not y or y<1000 or y>9999 then fail(p,'%sysfunc MDY requires a four-digit year') end
       local days=literals.sas_date_to_days(y,m,d)
       return days and tostring(days) or '.'
@@ -493,6 +500,49 @@ function M.expand(source,preserve_values,preserve_lists,retain,skip_libname,sql_
     end
     return env
   end
+  -- Recognize a bounded set of driver date expressions before substitution
+  -- flattens their dependencies. Preserve the exact binding across reassignments.
+  local function derived_date(value,env)
+    local text=value:lower()
+    local ref='%s*%(%s*&('..identifier..')%.?%s*%)'
+    local key,day,year_key=text:match('^mdy%s*%(%s*month'..ref..'%s*,%s*(%d%d?)%s*,%s*year'..ref..'%s*%)$')
+    local shift
+    if key then
+      if key~=year_key then return end
+      day=tonumber(day)
+    else
+      local unit_quote,align_quote,alignment
+      unit_quote,key,shift,align_quote,alignment=text:match(
+        [[^intnx%s*%(%s*(['"])months?%1%s*,%s*&([%a_][%w_]*)%.?%s*,%s*([+-]?%d+)%s*,%s*(['"])(%a+)%4%s*%)$]])
+      if not unit_quote or not ({same=true,sameday=true,s=true})[alignment] then return end
+      shift=integer(shift)
+      if not shift or math.abs(shift)>120000 then return end
+    end
+    key=key:upper()
+    local base=env[key] and binding(env,key)
+    if not base or not base.declared then return end
+    local date=base.mdy or base.sys_mdy or base.derived
+    if not date and base.text:match([[^['"]%d%d?%a%a%a%d%d%d%d['"][Dd]$]]) then
+      local parsed,issues=literals.scan(base.text,1)
+      if parsed and parsed.kind=='date' and #issues==0 then
+        date={year=parsed.year,month=parsed.month,day=parsed.day,days=parsed.value}
+        base.calendar=date
+      end
+    end
+    local y,m,d
+    if date then y,m,d=date.year,date.month,date.day
+    elseif base.text:match('^%-?%d+$') and math.abs(tonumber(base.text))<4000000 then
+      y,m,d=literals.days_to_ymd(tonumber(base.text))
+    else return end
+    if shift then
+      local month=m-1+shift
+      y,m=y+month//12,month%12+1
+      while d>28 and not literals.sas_date_to_days(y,m,d) do d=d-1 end
+    else d=day end
+    local days=literals.sas_date_to_days(y,m,d)
+    if not days then return end
+    return {base=base.name,day=d,month=m,year=y,days=days,shift=shift},base
+  end
   local function execute(nodes,env,depth)
     if depth>32 then fail(nodes[1] and nodes[1].p or 1,'Macro call or block nesting exceeded 32') end
     for _,node in ipairs(nodes) do
@@ -508,13 +558,21 @@ function M.expand(source,preserve_values,preserve_lists,retain,skip_libname,sql_
       elseif k=='LET' then
         local key,value,start=assignment(node.value,node.value_start)
         local scope=symbol_table(env,key)
+        local derived,base
+        if retain and sql_run then derived,base=derived_date(value,env) end
+        local structural=base and base.structural
         assign(scope,key,substitute(value,env,start))
+        if base then
+          base.structural=structural
+          base.date_source=true
+        end
         if retain then
           map.lets=map.lets or {}
           local item=binding(scope,key)
           retained_size=retained_size+#item.text
           if retained_size>math.max(8*1024*1024,n) then fail(p,'Retained macro values exceed the output size limit') end
           item.declared=true
+          item.derived=derived
           item.mdy=literal_mdy(item.text)
           local inner=value:lower():match('^%%sysfunc%s*%(%s*(mdy%s*%b())%s*%)$')
           if inner then item.sys_mdy=literal_mdy(inner) end
@@ -693,12 +751,13 @@ function M.bind_values(ast,map,expanded)
     local calls=complete_calls[at.start_offset]
     if calls then at.macro_call=calls[at.end_offset] end
   end
-  local refs,scans,components={},{},{}
+  local refs,scans,components,dates={},{},{},{}
   for _,part in ipairs(map) do
     if part.scan then scans[part.expanded_end]=part end
     local item=part.macro_value
     if item then
       refs[#refs+1]=part
+      if item.derived or item.calendar then dates[part.expanded_start]=part end
       if item.mdy then
         for i,key in ipairs{'month','day','year'} do
           components[part.expanded_start+item.mdy.offsets[i]-1]={
@@ -776,6 +835,15 @@ function M.bind_values(ast,map,expanded)
   local function visit(node)
     if type(node)~='table' or seen[node] then return end
     seen[node]=true
+    if node.tag=='FunctionCall' or node.kind=='CallExpression' or node.kind=='date' or node.kind=='SasTypedLiteral' then
+      local part=dates[node.span.start_offset]
+      if part and part.expanded_end==node.span.end_offset then
+        local item=part.macro_value
+        node.date_binding={name=item.name,days=(item.derived or item.calendar).days,calendar=item.calendar~=nil}
+        part.bound_date=true
+        return
+      end
+    end
     if node.tag=='Literal' or node.kind=='NumericLiteral' or node.kind=='StringLiteral' then annotate(node); return end
     for _,child in pairs(node) do visit(child) end
   end
@@ -866,8 +934,20 @@ function M.retained(ast,map,expanded,schema)
       step.span.let_step=#result.steps
     end
   end
+  -- Textual or structural uses must keep their original expansion. Freeze
+  -- their dependencies too, instead of permitting a partially updated job.
+  local fixed={}
+  for _,part in ipairs(refs) do
+    if (part.macro_value.derived or part.macro_value.calendar) and not part.bound_date then fixed[part.macro_value.name]=true end
+  end
+  for i=#map.lets,1,-1 do
+    local item=map.lets[i]
+    if fixed[item.name] then item.structural=true end
+    if item.derived and item.structural then fixed[item.derived.base]=true end
+  end
   for _,item in ipairs(map.lets) do
-    result.values[#result.values+1]={name=item.name,text=item.text,mdy=item.mdy,sys_mdy=item.sys_mdy,structural=item.structural,referenced=item.referenced}
+    result.values[#result.values+1]={name=item.name,text=item.text,mdy=item.mdy,sys_mdy=item.sys_mdy,
+      derived=item.derived,calendar=item.calendar,date_source=item.date_source,structural=item.structural,referenced=item.referenced}
   end
   return result
 end

@@ -46,6 +46,22 @@ def _day(value):
     return (value - EPOCH).days
 
 
+def macro_date(base, *, day=None, months=None):
+    """Resolve a retained MDY day or INTNX month/SAME once on the driver."""
+    if base is None:
+        return None
+    try:
+        start = base if isinstance(base, date) else _date(int(base) if isinstance(base, str) else base)
+        if months is not None:
+            years, month = divmod(start.month - 1 + months, 12)
+            year = start.year + years
+            day = min(start.day, monthrange(year, month + 1)[1])
+            return float(_day(date(year, month + 1, day)))
+        return float(_day(start.replace(day=day)))
+    except (ValueError, OverflowError):
+        return None
+
+
 def _year(value, cutoff):
     if int(value) != value:
         raise ValueError("Year must be an integer")

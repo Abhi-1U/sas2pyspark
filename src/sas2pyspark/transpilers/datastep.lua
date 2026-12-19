@@ -633,7 +633,8 @@ local function match_merge(p,n)
   end
   local join=left_join and ' LEFT JOIN ' or ' FULL OUTER JOIN '
   return p:stage('SELECT '..table.concat(fields,', ')..' FROM '..relation(left,l)..
-    join..relation(right,r,unique_condition)..' ON '..table.concat(on,' AND '),columns,nil,'merge_inputs')
+    join..relation(right,r,unique_condition)..' ON '..table.concat(on,' AND ')..
+    (plan.right_only and ' WHERE '..l..'.'..present..' IS NULL' or ''),columns,nil,'merge_inputs')
 end
 
 local function ordered_state(p,n,base,plan,order)
@@ -1285,6 +1286,37 @@ render=function(p,n,expected)
     if not source or type(cols)~='table' then
       p:err('SQL-SCAN-001','Scan requires resolved dataset and schema',n)
     else
+      local relation=table_name(d,source)
+      if n.slice or n.count_name then
+        local fields='*'
+        if n.count_name then
+          local counts={}
+          for i,name in ipairs(n.count_sources) do
+            counts[i]='(SELECT COUNT(*) FROM '..table_name(d,name)..')'
+          end
+          fields=fields..', CAST('..table.concat(counts,' + ')..' AS DOUBLE) AS '..quote(d,n.count_name)
+        end
+        relation='(SELECT '..fields..' FROM '..relation
+        local slice=n.slice
+        if slice then
+          if slice.condition then
+            local bindings={}
+            for _,c in ipairs(cols) do bindings[version(c.version_id)]=c.source_name or c.name end
+            local test=p:predicate(slice.condition,{bindings=bindings},n)
+            if not test then return end
+            relation=relation..' WHERE '..test
+          end
+          local keys={}
+          for i,key in ipairs(slice.keys) do
+            local value=d.render_partition_key(quote(d,key.name),key.type)
+            keys[i]=value..(key.descending and ' DESC NULLS LAST' or ' ASC NULLS FIRST')
+          end
+          if #keys>0 then relation=relation..' ORDER BY '..table.concat(keys,', ') end
+          if slice.limit then relation=relation..' LIMIT '..slice.limit end
+          if slice.offset>0 then relation=relation..' OFFSET '..slice.offset end
+        end
+        relation=relation..')'
+      end
       local f,out,bound={}, {}, {}
       local q=quote(d,'src')
       for _,c in ipairs(cols) do
@@ -1310,9 +1342,9 @@ render=function(p,n,expected)
             values[col.alias]=quote(d,col.alias)
           end
           st={columns=out,bindings=bindings,order=n.order,
-            block={from=' FROM '..table_name(d,source),where={},values=values,computed={},
+            block={from=' FROM '..relation,where={},values=values,computed={},
               label=p.readable and 'read_'..(source:match('[^.]+$') or source):lower():gsub('[^%w_]+','_'):sub(1,36)}}
-        else st=p:stage('SELECT '..table.concat(f,', ')..' FROM '..table_name(d,source)..' '..q,out,n.order) end
+        else st=p:stage('SELECT '..table.concat(f,', ')..' FROM '..relation..' '..q,out,n.order) end
       end
     end
   elseif n.kind=='Filter' then
@@ -2355,7 +2387,7 @@ function M.dataframe(graph, ctx, tables)
     local names,projection,bindings={},{},{}
     for i,child in ipairs(n.inputs) do
       local scan=child.input
-      if child.kind~='Project' or child.phase~='set_alignment' or not scan or scan.kind~='Scan' or
+      if child.kind~='Project' or child.phase~='set_alignment' or not scan or scan.kind~='Scan' or scan.slice or scan.count_name or
           #child.columns~=#n.schema then return end
       local versions={}
       for _,source in ipairs(scan.columns) do versions[source.version_id]=source.source_name or source.name end
@@ -2392,7 +2424,17 @@ function M.dataframe(graph, ctx, tables)
       transform('merge',call('rows.select',fields))
       return {bindings=bindings}
     elseif n.kind=='Scan' then
-      transform('source',python.input(ctx,n.dataset,table_name(d,n.dataset)))
+      local options={}
+      if n.slice and n.slice.condition and not column_builder then
+        local refs={}
+        for _,c in ipairs(n.columns) do refs[version(c.version_id)]=c.source_name or c.name end
+        local sql=p:predicate(n.slice.condition,{bindings=refs},n)
+        if not sql then return end
+        options.predicate='F.expr('..expression(sql)..')'
+      end
+      local frame=python.scan(ctx,n,table_name(d,n.dataset),options)
+      if not frame then return end
+      transform('source',frame)
       local fields,bindings={},{}
       for i,c in ipairs(n.columns) do
         local physical=c.source_name or c.name

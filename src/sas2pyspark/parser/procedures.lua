@@ -143,6 +143,8 @@ local HEADER = {
   SUMMARY={DATA='value',N='flag',NMISS='flag',SUM='flag',MEAN='flag',MIN='flag',MAX='flag',STD='flag',VAR='flag',MEDIAN='flag',NOPRINT='flag',PRINT='flag',MISSING='flag',NWAY='flag',MAXDEC='value',FW='value',ALPHA='value'},
   FREQ={DATA='value',ORDER='value',NOPRINT='flag',NLEVELS='flag',MISSING='flag'},
   TRANSPOSE={DATA='value',OUT='value',PREFIX='value',SUFFIX='value',NAME='value',LABEL='value',DELIMITER='value',LET='flag'},
+  DELETE={}, DATASETS={},
+  EXPORT={DATA='value',OUTFILE='value',DBMS='value',REPLACE='flag',LABEL='flag'},
   APPEND={BASE='value',DATA='value',FORCE='flag'},
   FORMAT={},
 }
@@ -153,6 +155,8 @@ local BODY = {
   SUMMARY={CLASS=true,VAR=true,BY=true,WEIGHT=true,OUTPUT=true,WAYS=true,TYPES=true,ID=true,FREQ=true,WHERE=true},
   FREQ={TABLES=true,TABLE=true,BY=true,WEIGHT=true,OUTPUT=true,WHERE=true,EXACT=true},
   TRANSPOSE={BY=true,ID=true,VAR=true,IDLABEL=true,COPY=true,WHERE=true},
+  DELETE={}, DATASETS={DELETE=true,CHANGE=true},
+  EXPORT={PUTNAMES=true,SHEET=true,DELIMITER=true},
   APPEND={},
   FORMAT={VALUE=true,INVALUE=true},
 }
@@ -279,7 +283,12 @@ local function statement(s,a,b,proc,diagnostics)
   local kind=known and 'ProcStatement' or 'UnsupportedProcStatement'
   local st=node(kind,s,a,b,{name=identifier(toks[1]),items={},options={}})
   if proc=='FORMAT' then st.format_tokens=toks end
-  if name=='BY' then
+  if proc=='DATASETS' then st.tokens=toks
+  elseif proc=='EXPORT' and known then
+    if #toks~=3 or toks[2].raw~='=' then
+      diagnostics[#diagnostics+1]=diag('PAR-231','Expected '..name..'=value',s,a,b)
+    else st.value=toks[3].raw end
+  elseif name=='BY' then
     st.items=parse_by(s,toks)
     local by,_,issues=statements.by_statement(s,toks[1].start,{statement_end=b})
     st.variables,st.notsorted=by.variables,by.notsorted
@@ -355,11 +364,12 @@ local function parse(source,pos,opts)
   end
   local header_end,terminated=scan_stmt(source,pos)
   local ht=tokenize(source,name_end,terminated and header_end-1 or header_end)
-  local options=parse_options(source,ht,1,#ht,HEADER[name],diagnostics,'PROC '..name)
+  local management=name=='DELETE' or name=='DATASETS'
+  local options=management and {} or parse_options(source,ht,1,#ht,HEADER[name],diagnostics,'PROC '..name)
   local supported=BODY[name]~=nil
   local step=node(supported and 'ProcStep' or 'UnsupportedProcStep',source,pos,header_end,
     {name=identifier({raw=source:sub(name_start,name_end-1)}),procedure=name,
-     options=options,statements={},terminator=nil,header_span=span(source,pos,header_end),
+     management=management and ht or nil,options=options,statements={},terminator=nil,header_span=span(source,pos,header_end),
      support_status=supported and 'unvalidated' or 'unsupported'})
   if not terminated then
     diagnostics[#diagnostics+1]=diag('PAR-201','Unterminated PROC header',source,pos,header_end,'error')
@@ -378,15 +388,20 @@ local function parse(source,pos,opts)
     if keyword=='RUN' or keyword=='QUIT' then
       step.terminator=keyword
       cursor=finish
-      break
-    end
-    if supported then
-      local st=statement(source,cursor,finish,name,diagnostics)
-      if st then step.statements[#step.statements+1]=st end
+      if name~='DATASETS' or keyword=='QUIT' then break end
+      local next_pos=skip_space(source,cursor)
+      if next_pos>#source or boundary(source,next_pos) then break end
+      local next_word=upper(first_word(source,next_pos,scan_stmt(source,next_pos)))
+      if next_word~='DELETE' and next_word~='CHANGE' and next_word~='QUIT' then break end
     else
-      step.statements[#step.statements+1]=node('UnsupportedProcStatement',source,cursor,finish)
+      if supported then
+        local st=statement(source,cursor,finish,name,diagnostics)
+        if st then step.statements[#step.statements+1]=st end
+      else
+        step.statements[#step.statements+1]=node('UnsupportedProcStatement',source,cursor,finish)
+      end
+      cursor=finish
     end
-    cursor=finish
     if not complete then
       diagnostics[#diagnostics+1]=diag('PAR-203','Unterminated procedure statement',source,step.statements[#step.statements].span.start_offset,finish,'error')
       break
