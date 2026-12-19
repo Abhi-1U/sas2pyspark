@@ -504,7 +504,9 @@ def pad_group(value, width):
 
 def datetime():
     """Local wall-clock seconds since 1960-01-01 in the Spark session zone."""
-    return F.expr("timestampdiff(MICROSECOND, TIMESTAMP_NTZ '1960-01-01 00:00:00', localtimestamp()) / 1000000D")
+    now = F.localtimestamp()
+    days = _sas_days(now.cast("date"))
+    return dhms(days, F.hour(now), F.minute(now), F.date_part(F.lit("SECOND"), now))
 
 
 def time():
@@ -576,6 +578,57 @@ def smallest(rank, *values):
     return _rank(rank, values, False)
 
 
+def class_position(value, family, start=1):
+    """ANY/NOT functions return a 1-based byte offset, even after UTF-8 text."""
+    # Map each byte to one code point before indexing or reversing the source.
+    data = F.decode(F.encode(_text(value), "UTF-8"), "ISO-8859-1")
+    members = _characters._CLASSES[family[3:]]
+    prefix = "[^" if family.startswith("not") else "["
+    pattern = prefix + "".join(f"\\x{ord(c):02x}" for c in members) + "]"
+    if not isinstance(start, Column) and start == 1:
+        return F.regexp_instr(data, F.lit(pattern))
+    pos = F.when(_number(start).between(-2147483647, 2147483647), _number(start).cast("int"))
+    limit = F.least(-pos, F.length(data))
+    search = F.when(pos < 0, F.reverse(data.substr(F.lit(1), limit))).otherwise(
+        F.call_function("substring", data, pos)
+    )
+    match = F.regexp_instr(search, F.lit(pattern))
+    return (F.when(_number(start).isNull(), F.lit(None).cast("double"))
+            .when((pos == 0) | (match == 0), 0)
+            .when(pos < 0, limit - match + 1).otherwise(match + pos - 1))
+
+
+def _align(value, width, right):
+    source = _text(value)
+    trimmed = F.rtrim(source) if right else F.ltrim(source)
+    size = F.octet_length(source) if width is None else _column(width).cast("int")
+    pad = F.call_function("space", F.greatest(size - F.octet_length(trimmed), F.lit(0)))
+    return F.concat(pad, trimmed) if right else F.concat(trimmed, pad)
+
+
+def left(value, width=None):
+    return _align(value, width, False)
+
+
+def right(value, width=None):
+    return _align(value, width, True)
+
+
+def klength(value):
+    return F.greatest(F.lit(1), F.length(F.rtrim(_text(value))))
+
+
+def klengthb(value):
+    return F.greatest(F.lit(1), F.octet_length(F.rtrim(_text(value))))
+
+
+def reverse(value, width=None):
+    source = _text(value)
+    if width is not None:
+        source = F.concat(source, F.call_function("space", F.greatest(_column(width).cast("int") - F.octet_length(source), F.lit(0))))
+    return F.reverse(source)
+
+
 def tranwrd(value, target, replacement):
     source, needle, repl = map(_text, (value, target, replacement))
     repl = F.when(repl == "", F.lit(" ")).otherwise(repl)
@@ -587,8 +640,18 @@ def transtrn(value, target, replacement):
 
 
 def find(value, target, third=None, fourth=None):
-    if third is None and fourth is None:
-        return F.when(_text(target) == "", F.lit(0)).otherwise(index(value, target))
+    if fourth is None and (third is None or isinstance(third, str)):
+        flags = _characters._flags(third)
+        if not set(flags) - set("it"):
+            source, needle = _text(value), _text(target)
+            if "t" in flags:
+                source, needle = F.rtrim(source), F.rtrim(needle)
+            if "i" in flags:
+                # SAS byte-level case folding leaves non-ASCII bytes unchanged.
+                upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                source = F.translate(source, upper, upper.lower())
+                needle = F.translate(needle, upper, upper.lower())
+            return F.when(needle == "", F.lit(0)).otherwise(index(source, needle))
     return _characters.find(value, target, third, fourth)
 
 
@@ -596,9 +659,15 @@ def _word_parts(value, delimiters, modifiers):
     if not isinstance(delimiters, str) or not isinstance(modifiers, str):
         return None
     flags = _characters._flags(modifiers)
-    if set(flags) - set("mo") or not delimiters or not delimiters.isascii():
+    if set(flags) - _characters._MODIFIERS.keys() - set("imok") or not delimiters.isascii():
         return None
-    pattern = "[" + "".join(f"\\x{ord(c):02x}" for c in delimiters) + "]"
+    members = _characters._members(delimiters, flags, "m")
+    if "i" in flags:
+        members |= {s for c in members for s in (c.upper(), c.lower())}
+    if not members or not all(c.isascii() for c in members):
+        return None
+    prefix = "[^" if "k" in flags else "["
+    pattern = prefix + "".join(f"\\x{ord(c):02x}" for c in sorted(members)) + "]"
     parts = F.split(_text(value), pattern, -1)
     return parts if "m" in flags else F.filter(parts, lambda w: w != "")
 
@@ -680,7 +749,7 @@ def uuidgen(max_warnings=1, binary_result=0):
     """Generate a UUID. Spark controls warning logging."""
     if isinstance(binary_result, Column):
         raise ValueError("UUIDGEN binary flag must be constant")
-    uuid = F.expr("uuid()")
+    uuid = F.call_function("uuid")
     return F.unhex(F.regexp_replace(uuid, "-", "")) if binary_result else uuid
 
 

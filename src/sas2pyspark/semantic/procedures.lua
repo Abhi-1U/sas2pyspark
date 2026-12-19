@@ -326,6 +326,7 @@ function M.build(ast,ctx,api)
   for _,col in ipairs(input) do scope[col.name:lower()]=col end
   local method=({RANK=rank,MEANS=means,SUMMARY=means,FREQ=freq,APPEND=append,TRANSPOSE=transpose})[kind]
   local plan,columns=method(ast,source,scope,opts,ctx,api,input)
+  plan.procedure_name=kind
   if kind~='APPEND' and symbols.dataset_key(plan.target)==symbols.dataset_key(source) then
     api.reject(ast,'SEM-OVERWRITE','Procedure output cannot overwrite its input')
   end

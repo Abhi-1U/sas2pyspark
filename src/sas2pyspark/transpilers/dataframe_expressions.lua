@@ -100,6 +100,87 @@ local function parameter_value(ctx,node)
   return 'sql_parameters['..literal(key)..']'
 end
 
+-- Scalar kernels share the signatures already checked by semantic analysis.
+-- Keep literal options on the driver so helpers can build Catalyst expressions.
+local runtime=require('sas2pyspark.dialects.spark_runtime')
+local temporal=require('sas2pyspark.dialects.spark_temporal').functions
+local function runtime_call(node,ctx,resolve)
+  local id=node.function_id
+  local spec=runtime.specs[id]
+  if id=='SAS_NORMAL' then return 'F.randn()' end
+  if id=='SAS_UNIFORM' then return 'F.rand()' end
+  if id=='SAS_UUID_BINARY' then return 'SAS.uuidgen(binary_result=1)' end
+  if id=='UUIDGEN' then return 'SAS.uuidgen()' end
+  local interval=id=='INTNX' or id=='INTCK' or id=='SAS_INTNX_DYNAMIC' or id=='SAS_INTCK_DYNAMIC'
+  if not (spec or temporal[id] or id=='INDEX') then return end
+  local args=args_of(node.args,ctx,resolve)
+  if not args then return end
+  local function option(i)
+    local arg=node.args[i]
+    if arg and arg.kind=='literal' and type(arg.value)=='string' then
+      if arg.macro_parts and ctx.macro_parameters then args[i]=parameter_value(ctx,arg)
+      else args[i]=literal(arg.value,true) end
+    end
+  end
+  local name=spec and spec.kernel or id:lower()
+  -- These K variants share the runtime's Unicode implementations.
+  if id=='KUPCASE' or id=='KLOWCASE' or id=='KTRIM' or id=='KTRIMN' or id=='KLEFT' or id=='KRIGHT' or
+      id=='KSTRIP' or id=='KTRANWRD' or id=='KCOUNTW' then name=name:sub(2) end
+  local signature=node.resolved_signature
+  if id:match('^ANY') or id:match('^NOT') then
+    table.insert(args,2,literal(name))
+    return python.call('SAS.class_position',args)
+  elseif interval then
+    name=id:find('INTNX',1,true) and 'intnx' or 'intck'
+    option(1)
+    option(4)
+  elseif id=='SCAN' or id=='COUNTW' or id=='KCOUNTW' or id=='COMPRESS' then
+    local start=id=='SCAN' and 3 or 2
+    option(start)
+    option(start+1)
+  elseif id=='FIND' then
+    option(3)
+    option(4)
+  elseif id=='PRXPARSE' then
+    local patterns=ctx.dialect.runtime_patterns
+    local index=patterns and patterns.index[node.args[1].value]
+    if not index then return end
+    table.insert(args,1,'F.lit('..index..')')
+  elseif id=='PRXMATCH' or id=='PRXCHANGE' then
+    if node.args[1].type.kind=='numeric' then
+      name=name..'_handle'
+    else
+      option(1)
+      if id=='PRXCHANGE' and require('sas2pyspark.functions.numeric').constant_numeric(node.args[2])==-1
+          and not node.args[2].macro_parts and not (node.args[2].operand and node.args[2].operand.macro_parts) then
+        args[2]='-1'
+      end
+    end
+  elseif id=='RAND' then
+    option(1)
+  elseif (id=='YYQ' or id=='JULDATE' or id=='DATEJUL') and ctx.options.yearcutoff then
+    args[#args+1]=tostring(ctx.options.yearcutoff)
+  elseif id=='PUTN' and ctx.options.locale then
+    args[#args+1]='locale='..literal(ctx.options.locale)
+  elseif id=='INPUTN' then
+    args[#args+1]='datestyle='..literal(ctx.options.datestyle or 'MDY')
+    args[#args+1]='yearcutoff='..(ctx.options.yearcutoff or 1926)
+  elseif spec and spec.metadata and signature and signature.length then
+    args[#args+1]=tostring(signature.length)
+  end
+  -- Numeric PRX handles refer to this job's registered pattern table.
+  if id:match('^SAS_PRX') or name:match('_handle$') then
+    table.insert(args,1,literal('sasrt_'..name))
+    return python.call('F.call_udf',args)
+  end
+  local value=python.call('SAS.'..name,args)
+  if id=='SCAN' and signature and signature.character_native then
+    return python.call('F.substring',{value,'1','200'})
+  end
+  if id=='DAY' or id=='WEEKDAY' then return value..'.cast("double")' end
+  return value
+end
+
 local function text_literal(node)
   if node.kind=='literal' and not node.macro_parts and type(node.value)=='string' then
     return literal(node.value:gsub(' +$',''),true)
@@ -370,40 +451,14 @@ emit=function(node,ctx,resolve)
     elseif id=='YEAR' then
       local args=args_of(node.args,ctx,resolve)
       if args then return python.call('SAS.year',args) end
-    elseif ctx.options.spark_fidelity=='idiomatic' and (id=='INTCK' or id=='INTNX') and
-        spec and spec.interval then
-      local interval=node.args[1]
-      local option=node.args[4]
-      if interval.kind~='literal' or interval.macro_parts or
-          (option and (option.kind~='literal' or option.macro_parts)) then return end
-      local unit=interval.value:lower()
-      if unit~='month' and unit~='year' and unit~='day' then return end
-      local args=args_of({node.args[2],node.args[3]},ctx,resolve)
-      if not args then return end
-      table.insert(args,1,literal(unit))
-      if option then args[4]=literal(option.value:lower()) end
-      return python.call('SAS.'..id:lower(),args)
-    elseif ctx.options.spark_fidelity=='idiomatic' and (id=='DAY' or id=='WEEKDAY') then
-      local args=args_of(node.args,ctx,resolve)
-      if args then return python.call('SAS.'..id:lower(),args)..'.cast("double")' end
+    elseif ctx.options.spark_fidelity=='idiomatic' and (id=='INTNX' or id=='INTCK' or id=='UUIDGEN') then
+      return runtime_call(node,ctx,resolve)
     elseif id=='INTNX' then
       local interval,date,step,alignment=table.unpack(node.args)
       if interval.kind~='literal' or interval.macro_parts or interval.value:lower()~='month' or
           not alignment or alignment.kind~='literal' or alignment.macro_parts or alignment.value:lower()~='same' then return end
       local args=args_of({date,step},ctx,resolve)
       if args then return python.call('SAS.intnx',{literal(interval.value),args[1],args[2],literal(alignment.value)}) end
-    elseif id=='COMPRESS' and ctx.options.spark_fidelity=='idiomatic' then
-      local args=args_of(node.args,ctx,resolve)
-      if not args then return end
-      -- Literal character lists let the runtime build a native regexp_replace.
-      for i=2,#args do
-        local arg=node.args[i]
-        if arg.kind=='literal' and not arg.macro_parts then args[i]=literal(arg.value,true) end
-      end
-      return python.call('SAS.compress',args)
-    elseif id=='PROPCASE' and ctx.options.spark_fidelity=='idiomatic' then
-      local args=args_of(node.args,ctx,resolve)
-      if args then return python.call('SAS.propcase',args) end
     elseif (id=='COALESCEC' or (id=='COALESCE' and node.type.kind=='character' and
         ctx.options.spark_fidelity=='idiomatic')) and ctx.options.native_columns then
       local args=args_of(node.args,ctx,resolve)
@@ -437,6 +492,8 @@ emit=function(node,ctx,resolve)
         args[2]='width='..spec.length
       end
       if args then return python.call('SAS.'..column_helpers[id],args) end
+    elseif ctx.options.spark_fidelity=='idiomatic' then
+      return runtime_call(node,ctx,resolve)
     end
   elseif kind=='aggregate' and aggregates[node.function_id] then
     local fn=aggregates[node.function_id]

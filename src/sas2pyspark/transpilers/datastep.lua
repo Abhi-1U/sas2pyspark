@@ -1954,15 +1954,19 @@ local function stage_merge(p,graph,groups)
     cleanup={sql='DROP TABLE '..quoted..';',kind='stage_drop',source_span=sp}}
 end
 
--- Use the same typed expression emitter and SSA bindings in DataFrame plans.
 -- A graph is either emitted in full here or left to the SQL emitter.
 function M.dataframe(graph, ctx, tables)
-  if #graph.roots~=1 or #tables~=1 or ctx.options.spark_output_policy=='replace' then return end
+  if #graph.roots==0 or #tables==0 or ctx.options.spark_output_policy=='replace' then return end
   local root=graph.roots[1]
   local project=root.input
-  if root.kind~='Emit' or root.guard or project.kind~='Project' or
+  if root.kind~='Emit' or project.kind~='Project' or
       project.phase~='final_output' then return end
-  local source=project.input
+  local source,outputs=project.input
+  if root.guard or #graph.roots>1 or #tables>1 then
+    if ctx.options.spark_fidelity~='idiomatic' then return end
+    source,outputs=require('sas2pyspark.ir.idiomatic').snapshots(graph,tables)
+    if not source then return end
+  end
   if ctx.options.spark_fidelity~='idiomatic' and ctx.options.spark_loop_strategy=='auto' and source.kind=='LoopRows' and
       expansion(source.input.plan,source,project.columns) then return end
   local p=planner(ctx,graph,{})
@@ -1971,7 +1975,7 @@ function M.dataframe(graph, ctx, tables)
   local clean=ctx.options.spark_code_style=='clean'
   local delta=ctx.options.spark_profile=='minio-delta'
   p.native_names=ctx.options.spark_fidelity=='idiomatic'
-  local required=p.native_names and require('sas2pyspark.ir.idiomatic').required(project)
+  local required=p.native_names and not outputs and require('sas2pyspark.ir.idiomatic').required(project)
   local column_builder=(delta or ctx.options.native_columns) and clean and require('sas2pyspark.transpilers.dataframe_expressions')
   local unsupported=false
   local lines={}
@@ -2421,19 +2425,68 @@ function M.dataframe(graph, ctx, tables)
     end
     return state
   end
-  local state=relation(project.input)
+  local state=relation(source)
   if not state then return end
   flush(state)
+  if unsupported then return end
+  local function native_field(c,output)
+    local name=state.bindings[version(c.version_id)]
+    if not name then return end
+    local value=col(name)
+    if not native_inputs[c.version_id] then value=value..'.cast('..py_literal(output.spark_type:lower())..')' end
+    return value..'.alias('..python.identifier(ctx.macro_parameters,'columns',output.name)..')'
+  end
+  if outputs then
+    local function resolve(node)
+      local name=state.bindings[version(node.version_id)]
+      if name then return col(name) end
+    end
+    -- Build each predicate after materializing the common window columns.
+    -- Project only the versions visible at that particular OUTPUT site.
+    for _,item in ipairs(outputs) do
+      local snapshots={}
+      for _,emit in ipairs(item.sites) do
+        local condition
+        if emit.guard then
+          condition=column_builder.predicate(emit.guard,ctx,resolve)
+          if not condition then return end
+        end
+        local fields={}
+        for i,c in ipairs(emit.input.columns) do
+          fields[i]=native_field(c,item.schema.columns[i])
+          if not fields[i] then return end
+        end
+        if #item.sites==1 then
+          local frame=condition and call(current..'.filter',{condition}) or current
+          item.frame=call(frame..'.select',fields)
+        else
+          local snapshot=call('F.struct',fields)
+          snapshots[#snapshots+1]=condition and call('F.when',{condition,snapshot}) or snapshot
+        end
+      end
+      if #snapshots>0 then
+        -- Emit in site order per observation without running its windows
+        -- twice. A non-null struct with all missing fields is still a row.
+        local rows=call('F.filter',{call('F.array',snapshots),'lambda row: row.isNotNull()'})
+        item.frame=call(current..'.select',{call('F.explode',{rows})..'.alias("snapshot")'})..'.select("snapshot.*")'
+      end
+    end
+    local cache=#outputs>1 and not ctx.options.spark_lazy_work
+    if cache then add(current..' = '..current..'.persist()');add('try:') end
+    for _,item in ipairs(outputs) do
+      local write=python.write(ctx,item.frame,item.name,table_name(d,item.name))
+      add(cache and '    '..write:gsub('\n','\n    ') or write)
+    end
+    if cache then add('finally:\n    '..current..'.unpersist()') end
+    return lines
+  end
   local fields={}
   for i,c in ipairs(project.columns) do
     local expr=p:ref(state,c.version_id,project)
     if not expr then return end
     local output=tables[1].columns[i]
     if p.native_names then
-      local name=state.bindings[version(c.version_id)]
-      local value=col(name)
-      if not native_inputs[c.version_id] then value=value..'.cast('..py_literal(output.spark_type:lower())..')' end
-      fields[i]=value..'.alias('..python.identifier(ctx.macro_parameters,'columns',output.name)..')'
+      fields[i]=native_field(c,output)
     elseif native_inputs[c.version_id] then
       local alias=quote(d,output.name)
       fields[i]=expr==alias and expr or expr..' AS '..alias

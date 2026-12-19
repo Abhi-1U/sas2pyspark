@@ -196,6 +196,149 @@ local function append(d,plan)
   return insert..'\nSELECT '..table.concat(fields,', ')..'\nFROM '..table_name(d,plan.source)
 end
 
+-- Keep grouping keys separate from analysis variables. SAS classifies a
+-- blank string and a null string together, ignoring trailing padding.
+local py=require('sas2pyspark.transpilers.python')
+local lit,call=py.literal,py.call
+local function col(name) return 'F.col('..lit(name)..')' end
+local function alias(value,name) return value..'.alias('..lit(name)..')' end
+local function source_column(ctx,key)
+  return col(physical(ctx.dialect,key))
+end
+local function group_key(ctx,key)
+  local value=source_column(ctx,key)
+  if key.type.kind=='character' then return 'F.rtrim(F.coalesce('..value..', F.lit("")))' end
+  return value
+end
+
+local function frame_means(plan,ctx,lines,groups,fields)
+  local stats,defaults,analysis={},{},{}
+  local function aggregate(fn,key,name)
+    local value=source_column(ctx,key)
+    value=analysis[value] or value
+    if fn=='NMISS' then fn,value='COUNT','F.when('..value..'.isNull(), 1)' end
+    local result='F.'..fn:lower()..'('..value..')'
+    if fn=='SUM' then result='F.coalesce('..result..', F.lit(0.0))' end
+    stats[#stats+1]=alias(result..'.cast("double")',name)
+  end
+  local mask=(1 << #plan.class)-1
+  local cube=mask>0 and not plan.nway
+  local grouped='rows'
+  if #groups>0 then
+    -- A single struct keeps BY columns together when generating subtotals.
+    if cube then
+      local keys,dimensions={},{}
+      if #plan.by>0 then
+        local by={}
+        for i=1,#plan.by do
+          by[i]=groups[i]
+          fields[i]=col('by_keys')..'['..lit('key_'..i)..']'
+        end
+        keys[1]=alias(call('F.struct',by),'by_keys')
+        dimensions[1]=col('by_keys')
+      end
+      for i=#plan.by+1,#groups do
+        keys[#keys+1]=groups[i]
+        dimensions[#dimensions+1]=fields[i]
+      end
+      local function project(key)
+        local value=source_column(ctx,key)
+        if not analysis[value] then
+          local name='value_'..(#keys+1)
+          keys[#keys+1]=alias(value,name)
+          analysis[value]=col(name)
+        end
+      end
+      for _,stat in ipairs(plan.stats) do project(stat.column) end
+      for _,key in ipairs(plan.default_variables or {}) do project(key) end
+      lines[#lines+1]='rows = '..call('rows.select',keys)
+      stats[#stats+1]='F.grouping_id().alias("group_id")'
+      grouped=call('rows.cube',dimensions)
+    else grouped=call('rows.groupBy',groups) end
+  end
+  fields[#fields+1]=cube and '(F.lit('..mask..') - F.col("group_id"))' or 'F.lit('..mask..')'
+  stats[#stats+1]='F.count(F.lit(1)).alias("frequency")'
+  fields[#fields+1]=col('frequency')
+  for i,stat in ipairs(plan.stats) do
+    aggregate(stat.stat,stat.column,'stat_'..i)
+    fields[#fields+1]=col('stat_'..i)
+  end
+  if plan.default_variables then
+    -- Aggregate once and expand five rows per group for default OUTPUT.
+    for i,stat in ipairs{{'N','COUNT'},{'MIN','MIN'},{'MAX','MAX'},{'MEAN','AVG'},{'STD','STDDEV_SAMP'}} do
+      local values={alias('F.lit('..lit(stat[1])..')','label')}
+      for j,key in ipairs(plan.default_variables) do
+        local name='stat_'..i..'_'..j
+        aggregate(stat[2],key,name)
+        values[#values+1]=alias(col(name),'v'..j)
+      end
+      defaults[i]=call('F.struct',values)
+    end
+  end
+  lines[#lines+1]='summary = '..call(grouped..'.agg',stats)
+  if cube and #plan.by>0 then
+    lines[#lines+1]='summary = summary.filter(F.col("group_id") <= '..mask..')'
+  end
+  if #defaults>0 then
+    lines[#lines+1]='summary = '..call('summary.withColumn',{lit('statistic'),call('F.explode',{call('F.array',defaults)})})
+    fields[#fields+1]='F.col("statistic.label")'
+    for j in ipairs(plan.default_variables) do fields[#fields+1]=col('statistic.v'..j) end
+  end
+end
+
+local function frame_freq(plan,lines,groups,fields)
+  lines[#lines+1]='summary = '..call('rows.groupBy',groups)..'.agg(F.count(F.lit(1)).alias("frequency"))'
+  local function percent(key)
+    return 'F.try_divide(F.col("frequency") * 100.0, F.sum("frequency").over(Window.partitionBy('..(key or '')..')))'
+  end
+  fields[#fields+1]=col('frequency')
+  fields[#fields+1]=percent()
+  if plan.outpct then
+    fields[#fields+1]=percent()
+    fields[#fields+1]=percent(fields[1])
+    fields[#fields+1]=percent(fields[2])
+  end
+end
+
+function M.dataframe(plan,ctx,schema)
+  if plan.kind~='means' and plan.kind~='freq' then return end
+  local source=py.input(ctx,plan.source,table_name(ctx.dialect,plan.source))
+  local groups,fields,keys,filters={},{},{},{}
+  local function group(key,exclude)
+    local value=group_key(ctx,key)
+    local name='key_'..(#groups+1)
+    groups[#groups+1]=alias(value,name)
+    fields[#fields+1]=col(name)
+    keys[#keys+1]=key
+    if exclude and not plan.include_missing then
+      filters[#filters+1]=key.type.kind=='character' and '('..value..' != "")' or value..'.isNotNull()'
+    end
+  end
+  for _,key in ipairs(plan.by or {}) do group(key,false) end
+  for _,key in ipairs(plan.dims or plan.class) do group(key,true) end
+  local lines={'rows = '..source}
+  if #filters>0 then lines[#lines+1]='rows = '..call('rows.filter',{table.concat(filters,' & ')}) end
+  if plan.kind=='means' then frame_means(plan,ctx,lines,groups,fields)
+  else frame_freq(plan,lines,groups,fields) end
+  for i,field in ipairs(fields) do
+    local key,output=keys[i],schema.columns[i]
+    if key and key.type.kind=='character' then
+      field='SAS.pad_group(F.coalesce('..field..', F.lit("")), '..key.type.length..')'
+    end
+    fields[i]=alias(field..'.cast('..lit(output.spark_type:lower())..')',output.name)
+  end
+  lines[#lines+1]='result = '..call('summary.select',fields)
+  if plan.kind=='freq' then
+    -- Window partitioning can reorder the rows, so apply ORDER=INTERNAL last.
+    local order={}
+    for i in ipairs(plan.dims) do
+      order[i]=col(ctx.dialect.quote_identifier(schema.columns[i].name))..'.asc_nulls_first()'
+    end
+    lines[#lines+1]='result = '..call('result.orderBy',order)
+  end
+  return lines,'result'
+end
+
 function M.emit(plan,ctx)
   local d=ctx.dialect
   if plan.kind=='append' then

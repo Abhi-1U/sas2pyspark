@@ -270,8 +270,23 @@ local function emit_python(steps,bundle,clean,profile)
       i=i+1
     end
   end
+  -- Planning SQL registers candidate kernels even when the final job calls
+  -- a Column helper directly. Register only kernels referenced by the job.
+  local functions=bundle.runtime_functions
+  if functions and bundle.native_columns then
+    local referenced,needed={},{}
+    for _,block in ipairs(rendered) do
+      for _,line in ipairs(block) do
+        for kernel in line:gmatch('sasrt_([%w_]+)') do referenced[kernel]=true end
+      end
+    end
+    for _,name in ipairs(functions) do
+      if referenced[name] then needed[#needed+1]=name end
+    end
+    functions=#needed>0 and needed or nil
+  end
   return python.emit(rendered,clean,bundle.requires_python,profile,bundle.macro_parameters,bundle.macro_helpers,
-    bundle.runtime_functions,bundle.runtime_patterns,bundle.temporary_views,bundle.native_columns)
+    functions,bundle.runtime_patterns,bundle.temporary_views,bundle.native_columns)
 end
 
 function M.emit(ir, ctx)
@@ -432,6 +447,7 @@ function M.emit(ir, ctx)
     end
     if python_steps then
       local operation=root and (root.procedure or root.input and root.input.procedure)
+      if root and root.input and root.input.kind=='Procedure' then operation=root.input.plan.procedure_name or operation end
       local line=graph.origin.span.start_line
       local label=line and ('# SAS line %d: %s'):format(line,
         graph.source_kind=='data_step' and 'DATA step' or 'PROC '..(operation or 'SQL'):upper())
@@ -456,33 +472,35 @@ function M.emit(ir, ctx)
         end
         if not native then
           native,frame=data.dataframe(graph,(columns or names) and emission_context or ctx,tables)
-          if delta_builder and native then
+          if delta_builder and native and frame then
             native[#native]=nil
             target=root.target.name
           else frame=nil end
         end
       elseif columns and root and ctx.options.spark_output_policy~='replace' then
         local query=root.kind=='RelationalQuery' and root or root.input
-        if query and query.kind=='RelationalQuery' then
+        if query and query.kind=='Procedure' and ctx.options.spark_fidelity=='idiomatic' and tables then
+          native,frame=procedures.dataframe(query.plan,emission_context,tables[1])
+        elseif query and query.kind=='RelationalQuery' then
           native,frame,reads=dataframe_query.emit(query.plan,emission_context,tables and tables[1])
-          if native then
-            if root.kind=='Emit' then
-              target=table.concat(tables[1].name_parts,'.')
-              if not delta_builder then
-                local parts={}
-                for i,part in ipairs(tables[1].name_parts) do parts[i]=ctx.dialect.quote_identifier(part) end
-                native[#native+1]=python.write(emission_context,frame,target,table.concat(parts,'.'))
-              end
-            elseif root.macro_capture then
-              local macro=root.macro_capture_name or 'value'
-              local name='macro_'..macro:gsub('[^%w_]','_')..'_'..root.macro_capture
-              native[#native+1]='# SELECT INTO :'..macro
-              native[#native+1]=name..' = '..frame..'.first()[0]'
-              if bundle.native_columns then native[#native+1]='macro_numbers['..root.macro_capture..'] = '..name end
-              native[#native+1]='macro_values['..root.macro_capture..'] = numeric_sql('..name..')'
-            elseif not root.noprint then
-              native[#native+1]='queries.append('..frame..')'
+        end
+        if native then
+          if root.kind=='Emit' then
+            target=table.concat(tables[1].name_parts,'.')
+            if not delta_builder then
+              local parts={}
+              for i,part in ipairs(tables[1].name_parts) do parts[i]=ctx.dialect.quote_identifier(part) end
+              native[#native+1]=python.write(emission_context,frame,target,table.concat(parts,'.'))
             end
+          elseif root.macro_capture then
+            local macro=root.macro_capture_name or 'value'
+            local name='macro_'..macro:gsub('[^%w_]','_')..'_'..root.macro_capture
+            native[#native+1]='# SELECT INTO :'..macro
+            native[#native+1]=name..' = '..frame..'.first()[0]'
+            if bundle.native_columns then native[#native+1]='macro_numbers['..root.macro_capture..'] = '..name end
+            native[#native+1]='macro_values['..root.macro_capture..'] = numeric_sql('..name..')'
+          elseif not root.noprint then
+            native[#native+1]='queries.append('..frame..')'
           end
         end
       end

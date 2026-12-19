@@ -142,9 +142,40 @@ local function ladder(expr,definitions,open)
   return result
 end
 
+-- Match by destination because DATA declarations and OUTPUT statements can
+-- be in different orders. Each snapshot retains its own SSA versions. Only
+-- assignments may extend an earlier site, never filters or window operators.
+function M.snapshots(graph,tables)
+  local schemas,outputs,targets={},{},{}
+  for _,schema in ipairs(tables) do
+    schemas[symbols.dataset_key(table.concat(schema.name_parts,'.'))]=schema
+  end
+  local function extends(node,prior)
+    while node~=prior and node.kind=='Compute' do node=node.input end
+    return node==prior
+  end
+  local source
+  for _,root in ipairs(graph.roots) do
+    local project=root.input
+    if root.kind~='Emit' or project.kind~='Project' or project.phase~='final_output' then return end
+    local key=symbols.dataset_key(root.target.name)
+    local schema=schemas[key]
+    if not schema or #project.columns~=#schema.columns then return end
+    if not targets[key] then
+      targets[key]={schema=schema,name=root.target.name,sites={}}
+      outputs[#outputs+1]=targets[key]
+    end
+    local sites=targets[key].sites
+    sites[#sites+1]=root
+    if not source or extends(project.input,source) then source=project.input
+    elseif not extends(source,project.input) then return end
+  end
+  if #outputs==#tables then return source,outputs end
+end
+
 function M.plan(graph,tables)
   if #graph.roots~=#tables or #tables==0 then return end
-  local live,definitions,steps,targets={},{},{},{}
+  local live,definitions,steps={},{},{}
   local function need(node)
     if type(node)~='table' then return end
     if node.kind=='variable' then live[node.version_id]=true;return end
@@ -152,30 +183,13 @@ function M.plan(graph,tables)
       if key~='origin' and key~='type' and key~='span' and key~='attributes' then need(child) end
     end
   end
-  -- DATA declarations determine schema order, OUTPUT statements determine
-  -- execution order. Match by destination even when the widths happen to agree.
-  local schemas,ordered={},{}
-  for _,schema in ipairs(tables) do
-    schemas[symbols.dataset_key(table.concat(schema.name_parts,'.'))]=schema
-  end
-  -- A later OUTPUT can see additional assignments. Each earlier snapshot
-  -- still references its own SSA versions. Never move a filter across OUTPUT.
-  local function extends(node,prior)
-    while node~=prior and node.kind=='Compute' do node=node.input end
-    return node==prior
-  end
-  local source
+  local source,outputs=M.snapshots(graph,tables)
+  if not source then return end
+  local ordered={}
   for i,root in ipairs(graph.roots) do
-    local project=root.input
-    if root.kind~='Emit' or project.kind~='Project' or project.phase~='final_output' then return end
-    local key=symbols.dataset_key(root.target.name)
-    local schema=schemas[key]
-    if not schema or targets[key] or #project.columns~=#schema.columns then return end
-    targets[key],ordered[i]=true,schema
-    if not source or extends(project.input,source) then source=project.input
-    elseif not extends(source,project.input) then return end
+    ordered[i]=outputs[i].schema
     need(root.guard)
-    for _,c in ipairs(project.columns) do live[c.version_id]=true end
+    for _,c in ipairs(root.input.columns) do live[c.version_id]=true end
   end
   local function visit(n)
     if n.kind=='Filter' or n.kind=='Compute' then

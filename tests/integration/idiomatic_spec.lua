@@ -144,7 +144,7 @@ describe('PySpark fidelity',function()
     assert.matches('spark.table("work." + sas_src).alias("orders")',job,1,true)
   end)
 
-  it('keeps joined wildcards through DISTINCT, preserved ordering and SQL fallback',function()
+  it('keeps joined wildcards through DISTINCT, preserved ordering and quarterly INTNX',function()
     local joins=[[
       from orders T1 left join orders T2 on T1.id=T2.id
       left join orders T3 on T1.id=T3.id]]
@@ -152,7 +152,7 @@ describe('PySpark fidelity',function()
       ..joins..'; quit;'
     local ordered='proc sql; create table joined as select T1.*, T2.amount as second, T3.amount+1 as third '
       ..joins..' order by second; quit;'
-    local fallback='proc sql; create table joined as select T1.*, T2.amount as second, put(intnx("qtr",T3.amount,1),date9.) as third '
+    local quarterly='proc sql; create table joined as select T1.*, T2.amount as second, put(intnx("qtr",T3.amount,1),date9.) as third '
       ..joins..'; quit;'
     for _,profile in ipairs{'generic','minio-hive','minio-delta'} do
       local function trusted(sql)
@@ -167,16 +167,16 @@ describe('PySpark fidelity',function()
       assert.matches('"T1.*"',job,1,true)
       assert.matches('.orderBy(',job,1,true)
       assert.matches('F.col("third").cast',job,1,true)
-      job=trusted(fallback)
-      assert.matches('`T1`.*',job,1,true)
-      assert.is_nil(job:find('`__sas_output`',1,true))
-      assert.matches('AS STRING) AS `third`',job,1,true)
+      job=trusted(quarterly)
+      assert.matches('"T1.*"',job,1,true)
+      assert.is_nil(job:find('Spark SQL fallback',1,true))
+      assert.matches('SAS.put(SAS.intnx("qtr"',job,1,true)
     end
     assert.is_nil(generate(distinct,'idiomatic',{spark_native_inputs=false}):find('"T1.*"',1,true))
-    assert.matches('`__sas_output`',generate(fallback,'idiomatic',{spark_native_inputs=false}),1,true)
+    assert.matches('SAS.intnx(',generate(quarterly,'idiomatic',{spark_native_inputs=false}),1,true)
   end)
 
-  it('keeps WORK lazy across DataFrames, SQL fallback and permanent outputs',function()
+  it('keeps WORK lazy across DataFrames, quarterly INTNX and permanent outputs',function()
     local job=generate([[
       data priced; set work.orders; net=amount*2; run;
       proc sql;
@@ -187,8 +187,8 @@ describe('PySpark fidelity',function()
       data reports.sales; set formatted; run;
     ]],'idiomatic',{spark_lazy_work=true,spark_native_inputs=true})
     for _,fragment in ipairs{'df_orders = io.read("orders")','df_priced = df_orders.withColumn',
-        'df_formatted = spark.sql(', 'FROM {df_priced} AS `a`',
-        'df_priced=df_priced','df_reports_sales = df_formatted','io.write(df_reports_sales, "reports.sales")',
+        'df_formatted = (', 'df_priced.alias("a")', 'SAS.put(SAS.intnx("qtr"',
+        'queries.append(df_formatted)','df_reports_sales = df_formatted','io.write(df_reports_sales, "reports.sales")',
         'return {"formatted": df_formatted, "priced": df_priced}, queries','--inputs','--outputs'} do
       assert.matches(fragment,job,1,true)
     end
@@ -197,7 +197,7 @@ describe('PySpark fidelity',function()
     end
   end)
 
-  it('chains named DataFrames through multiple DATA outputs, sort and aggregate SQL',function()
+  it('chains named DataFrames through multiple DATA outputs, sort and PROC MEANS',function()
     local job=generate([[
       data work.x work.y; set work.orders;
         if amount>2 then output work.x; else output work.y;
@@ -206,8 +206,10 @@ describe('PySpark fidelity',function()
       proc means data=work.sorted noprint; var amount; output out=summary sum=total; run;
     ]],'idiomatic',{spark_lazy_work=true})
     assert.matches('df_sorted = df_x.select(',job,1,true)
-    assert.matches('df_summary = spark.sql(',job,1,true)
-    assert.matches('df_sorted=df_sorted',job,1,true)
+    assert.matches('rows = df_sorted',job,1,true)
+    assert.matches('summary = rows.agg(',job,1,true)
+    assert.matches('df_summary = result',job,1,true)
+    assert.is_nil(job:find('spark.sql(',1,true))
     assert.is_nil(job:find('sas.write(',1,true))
     assert.is_nil(job:find('spark.table(',1,true))
   end)
@@ -1356,6 +1358,71 @@ describe('Native DATA step expressions',function()
     ]])
     for _,name in ipairs{'SAS.do_sequence(', 'SAS.do_rows(', 'SAS.do_final('} do
       assert.matches(name,code,1,true)
+    end
+  end)
+end)
+
+describe('Idiomatic shared expressions and procedure outputs',function()
+  local function job(source,options)
+    options=options or {spark_lazy_work=true}
+    local code=generate(source,'idiomatic',options)
+    for _,sql in ipairs{'spark.sql(', 'F.expr(', '.selectExpr('} do
+      assert.is_nil(code:find(sql,1,true),code)
+    end
+    return code
+  end
+
+  it('shares word and calendar helpers between DATA assignments, joins and filters',function()
+    local code=job([[
+      data tagged;set orders; text=put(amount,best12.);
+        token=scan(text,1,","); freq=countw(text,","); offset=find(text,"A","i");
+        quarter=intnx("qtr",amount,1); weeks=intck("week",amount,id);run;
+      proc sql;create table matches as
+        select a.id, scan(a.text,1,",") as field, month(a.amount) as m
+        from tagged a join tagged b on index(a.text,b.text)>0
+        where countw(a.text,",")>0 and find(b.text,"x","i")=0;quit;
+    ]])
+    for _,part in ipairs{'SAS.scan(', 'SAS.countw(', 'SAS.find(', 'SAS.index(', 'SAS.month(',
+        'SAS.intnx("qtr"', 'SAS.intck("week"'} do assert.matches(part,code,1,true) end
+    assert.is_nil(code:find('SAS.register_sql(',1,true))
+  end)
+
+  it('keeps a fallback for an unmapped aggregate while adjacent scalar steps stay native',function()
+    local code=generate([[
+      data tagged;set orders;m=month(amount);run;
+      proc sql;create table summary as select nmiss(m) as missing_count from tagged;quit;
+    ]],'idiomatic',{spark_lazy_work=true})
+    assert.matches('SAS.month(',code,1,true)
+    assert.matches('df_summary = spark.sql(',code,1,true)
+    assert.matches('df_tagged=df_tagged',code,1,true)
+  end)
+
+  it('projects guarded output after the window and snapshots repeated OUTPUT in order',function()
+    local code=job([[
+      data earlier later;set orders; prev=lag(amount);
+        if prev then output later;else output earlier;run;
+      data copies;set orders;by id;if first.id then output;amount=99;output;run;
+    ]],{spark_lazy_work=true,observation_order={key='amount',source='metadata',stable=true,
+      unique=true,sorted_by={'id'}}})
+    assert.matches('df_later = df.filter(',code,1,true)
+    assert.matches('df_earlier = df.filter(',code,1,true)
+    assert.matches('F.explode(',code,1,true)
+    assert.matches('lambda row: row.isNotNull()',code,1,true)
+    assert.is_nil(code:find('.unionByName(',1,true))
+  end)
+
+  it('renders MEANS, SUMMARY and two-way FREQ for all three profiles',function()
+    for _,profile in ipairs{'generic','minio-delta','minio-hive'} do
+      local code=job([[
+        proc means data=orders noprint;class id;var amount;
+          output out=stats nmiss=nmis median=middle;run;
+        proc summary data=orders nway;class id;var amount;output out=summary;run;
+        proc freq data=orders;tables id*amount / missing outpct out=freqs;run;
+      ]],{spark_profile=profile})
+      for _,part in ipairs{'rows.cube(', 'F.grouping_id()', 'F.median(', 'F.count(F.when(',
+          'rows.groupBy(', 'F.explode(', 'Window.partitionBy(', 'PCT_ROW', 'PCT_COL'} do
+        assert.matches(part,code,1,true)
+      end
     end
   end)
 end)

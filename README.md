@@ -163,14 +163,26 @@ returns `[]`. A statement failure stops the function. Tables already written
 remain visible to the caller.
 
 Idiomatic mode uses PySpark Columns for supported DATA step expressions,
-including character `COALESCE`, DAY/MONTH/YEAR `INTCK` and `INTNX`, and
+including character `COALESCE`, validated calendar intervals in `INTCK` and `INTNX`, and
 `PUT(INTNX('year',amount,1),date9.)`. Omitted alignment defaults to BEGINNING.
 DATALINES, aligned SET inputs, conditional output splits, numeric counted DO
 loops and supported windows can run as native DataFrame transformations.
 Simple index expansion uses `SAS.do_sequence`. Numeric state folds use
 `SAS.do_rows` for a final OUTPUT per iteration or `SAS.do_final` for the
 post-loop state. Use the matching `sas_runtime` package with generated jobs.
-Other plans can still use SQL expressions or Spark SQL.
+For conditional OUTPUT following FIRST./LAST., LAG or running totals, the
+compiler computes windows before filtering the destination rows. Repeated
+OUTPUT statements on one assignment chain expand the selected snapshots in
+statement order for each observation. Each snapshot uses the values available
+at its OUTPUT statement. Spark does not guarantee global row order on read.
+
+The shared expression renderer uses the same runtime helpers in DATA steps
+and PROC SQL. Literal SCAN and COUNTW delimiters, INDEX, common FIND forms,
+byte-position searches and calendar intervals can use native Spark expressions.
+Dynamic interval names, complex word modifiers, regex handles and other
+specialized functions can use Python kernels. A generated DataFrame call
+alone does not guarantee a JVM-only execution plan. Other plans can still use
+SQL expressions or Spark SQL.
 
 A final list PUT such as `data _null_; set orders; put 'order' id; run;`
 returns one `line` column in the query list. The caller can display the
@@ -1031,6 +1043,14 @@ sorted observations uniquely.
 | FREQ | One one-way or two-way `TABLES` request with `OUT=`; COUNT and PERCENT, optional MISSING and cross-tab OUTPCT. |
 | TRANSPOSE | Explicit `VAR`, one `ID`, optional BY and LET. Supply the ordered ID domain with final output column names. Spark checks unknown IDs and duplicate IDs within each group. LET selects the last occurrence using the declared observation order. |
 | APPEND | Appends DATA= to an existing BASE= with compatible descriptors. BASE= controls column order and storage attributes. BASE= variables absent from DATA= receive SAS missing values. |
+
+In idiomatic PySpark, MEANS and SUMMARY use DataFrame aggregates. CLASS
+subtotals use a cube with a grouping mask for `_TYPE_`. NWAY only groups by
+the full key. For default statistics the compiler aggregates once and expands
+the five `_STAT_` rows. FREQ computes counts before using windows for table,
+row and column percentages. A global percentage requires a window across
+the grouped counts. Both paths normalize trailing blanks and distinguish
+missing CLASS values from subtotals through `_TYPE_` where applicable.
 
 The procedure subset uses unformatted grouping keys for CLASS, FREQ, and
 TRANSPOSE ID. SAS options such as WEIGHT, FREQ weighting, multilabel formats,
