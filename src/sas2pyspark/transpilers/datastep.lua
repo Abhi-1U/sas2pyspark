@@ -1961,11 +1961,26 @@ function M.dataframe(graph, ctx, tables)
   local project=root.input
   if root.kind~='Emit' or project.kind~='Project' or
       project.phase~='final_output' then return end
-  local source,outputs=project.input
+  local source,outputs,loop_sites=project.input
   if root.guard or #graph.roots>1 or #tables>1 then
     if ctx.options.spark_fidelity~='idiomatic' then return end
     source,outputs=require('sas2pyspark.ir.idiomatic').snapshots(graph,tables)
-    if not source then return end
+    if not source then
+      local first=project.input
+      if first.kind~='LoopRows' then return end
+      source,loop_sites=first.input,{}
+      local schemas={}
+      for _,schema in ipairs(tables) do
+        schemas[lower(table.concat(schema.name_parts,'.'))]=schema
+      end
+      for _,site in ipairs(graph.roots) do
+        if site.guard or site.kind~='Emit' or site.input.kind~='Project' or
+            site.input.input.kind~='LoopRows' or site.input.input.input~=source then return end
+        local schema=schemas[lower(site.target.name)]
+        if not schema then return end
+        loop_sites[#loop_sites+1]={root=site,schema=schema}
+      end
+    end
   end
   if ctx.options.spark_fidelity~='idiomatic' and ctx.options.spark_loop_strategy=='auto' and source.kind=='LoopRows' and
       expansion(source.input.plan,source,project.columns) then return end
@@ -2120,6 +2135,15 @@ function M.dataframe(graph, ctx, tables)
       assign(plan.target,'F.count(F.lit(1)).over(Window.orderBy('..ordering..
         ').rowsBetween(Window.unboundedPreceding, Window.currentRow)).cast("double")')
       return state
+    elseif p.native_names and plan.kind=='retain' then
+      local guard=column_builder.predicate(plan.guard,ctx,resolve)
+      local initial,updated=value(plan.initial),value(plan.expression)
+      if not guard or not initial or not updated then return end
+      -- Ignore absent updates while preserving an update to a missing value.
+      local latest='F.last(F.when('..guard..', F.struct(('..updated..').alias("value"))), ignorenulls=True)'..
+        '.over(Window.orderBy('..ordering..').rowsBetween(Window.unboundedPreceding, Window.currentRow))'
+      assign(plan.target,'F.coalesce('..latest..', F.struct(('..initial..').alias("value")))["value"]')
+      return state
     elseif plan.kind=='running_sum' or plan.kind=='retain_sum' or plan.kind=='retain_fold' then
       local initial=plan.kind=='running_sum' and 'F.lit('..tostring(plan.initial)..')' or value(plan.initial)
       local amount=value(plan.expression)
@@ -2228,6 +2252,99 @@ function M.dataframe(graph, ctx, tables)
     end
     return state
   end
+  local function dataframe_fold(loop,state)
+    if not p.native_names or not column_builder then return end
+    local plan=loop.plan
+    local keys,slots,initial,schema={},{},{},{}
+    local function lookup(node)
+      local name=state.bindings[version(node.version_id)]
+      if name then return col(name) end
+    end
+    local function field(value,key) return value..'['..py_literal(key)..']' end
+    local function dtype(typ) return typ.kind=='character' and 'string' or 'double' end
+    local function typed(value,typ) return '('..value..').cast("'..dtype(typ)..'")' end
+    for i,entry in ipairs(plan.fields) do
+      local key='field_'..i
+      local value=lookup(entry.initial)
+      if not value then return end
+      keys[i],slots[lower(entry.final.name)]=key,key
+      initial[i]=typed(value,entry.final.type)..'.alias('..py_literal(key)..')'
+      schema[i]=key..':'..dtype(entry.final.type)
+    end
+    if plan.output_count>0 then
+      initial[#initial+1]='F.array().cast("array<struct<site:int,'..table.concat(schema,',')..'>>").alias("snapshots")'
+    end
+
+    local function fold(body_plan,seed,parent,definitions,name)
+      local args={}
+      for i,key in ipairs(bound_keys) do
+        args[i]=column_builder.emit(body_plan[key],ctx,parent)
+        if not args[i] then return end
+      end
+      local key=slots[lower(body_plan.index.name)]
+      if not key then return end
+      local old,item=name..'_state',name..'_item'
+      local body,refs={'updated = '..old},{}
+      local function resolve(node) return refs[version(node.version_id)] or parent(node) end
+      for _,entry in ipairs(body_plan.fields) do
+        local slot=slots[lower(entry.final.name)]
+        if not slot then return end
+        if not entry.index then refs[version(entry.initial.version_id)]=field(old,slot) end
+      end
+      refs[version(body_plan.index.version_id)]=item
+      for i,op in ipairs(body_plan.body) do
+        if op.site then
+          local fields={'F.lit('..op.site..').alias("site")'}
+          for j,slot in ipairs(keys) do fields[j+1]=field('updated',slot)..'.alias('..py_literal(slot)..')' end
+          local rows=field('updated','snapshots')
+          local append='F.concat('..rows..', F.array('..call('F.struct',fields)..'))'
+          if op.guard then
+            local test=column_builder.predicate(op.guard,ctx,resolve)
+            if not test then return end
+            append='F.when('..test..', '..append..').otherwise('..rows..')'
+          end
+          body[#body+1]='updated = updated.withField("snapshots", '..append..')'
+        elseif op.loop then
+          local value=fold(op.loop,'updated',resolve,body,name..'_'..i)
+          if not value then return end
+          local nested=name..'_nested_'..i
+          body[#body+1]=nested..' = '..value
+          body[#body+1]='updated = '..nested
+          for _,entry in ipairs(op.loop.fields) do
+            refs[version(entry.final.version_id)]=field(nested,slots[lower(entry.final.name)])
+          end
+        else
+          local value=column_builder.emit(op.expression,ctx,resolve)
+          if not value then return end
+          local variable=name..'_value_'..i
+          refs[version(op.target.version_id)]=variable
+          body[#body+1]=variable..' = '..typed(value,op.target.type)
+          if not op.temporary then
+            local slot=slots[lower(op.target.name)]
+            if not slot then return end
+            body[#body+1]='updated = updated.withField('..py_literal(slot)..', '..variable..')'
+          end
+        end
+      end
+      body[#body+1]='return updated'
+      definitions[#definitions+1]='def '..name..'('..old..', '..item..'):\n    '..table.concat(body,'\n'):gsub('\n','\n    ')
+      args[4],args[5],args[6]=seed,name,py_literal(key)
+      return call('SAS.do_fold',args)
+    end
+    local definitions={}
+    local value=fold(plan,call('F.struct',initial),lookup,definitions,'advance_'..(sequence+1))
+    if not value then return end
+    for _,definition in ipairs(definitions) do add(definition) end
+    local result=p:unique('do_result')
+    transform('loop',call(current..'.withColumn',{py_literal(result),value}))
+    return result,keys
+  end
+  local function loop_rows(frame,result,site,name)
+    local snapshots=col(result)..'["snapshots"]'
+    local test=type(site)=='table' and 'row["site"].isin('..table.concat(site,', ')..')' or 'row["site"] == '..site
+    local rows=call('F.filter',{snapshots,'lambda row: '..test})
+    return call(frame..'.withColumn',{py_literal(name),call('F.explode',{rows})})
+  end
   local function aligned_scans(n)
     local names,projection,bindings={},{},{}
     for i,child in ipairs(n.inputs) do
@@ -2252,7 +2369,23 @@ function M.dataframe(graph, ctx, tables)
   end
   local native_inputs={}
   local function relation(n,expected)
-    if n.kind=='Scan' then
+    if p.native_names and n.kind=='MatchMerge' then
+      local refs,fields,bindings={},{},{}
+      local merge=require('sas2pyspark.transpilers.idiomatic').merge
+      if not merge(n,ctx,lines,refs) then return end
+      local function project(c)
+        local name=p:alias(c.version_id,c.name)
+        fields[#fields+1]=refs[c.version_id]..'.alias('..py_literal(name)..')'
+        bindings[c.version_id]=name
+      end
+      for _,field in ipairs(n.plan.fields) do project(field.target) end
+      for i=1,2 do
+        local flag=n.plan.markers and n.plan.markers[i]
+        if flag then project(flag) end
+      end
+      transform('merge',call('rows.select',fields))
+      return {bindings=bindings}
+    elseif n.kind=='Scan' then
       transform('source',python.input(ctx,n.dataset,table_name(d,n.dataset)))
       local fields,bindings={},{}
       for i,c in ipairs(n.columns) do
@@ -2311,6 +2444,21 @@ function M.dataframe(graph, ctx, tables)
       if not state then return end
       flush(state)
       if counted_rows(loop,snapshots and n or nil,state) then return state end
+      local folded,fields=dataframe_fold(loop,state)
+      if folded then
+        if snapshots then
+          local row=p:unique('do_row')
+          transform('expanded',loop_rows(current,folded,n.site,row))
+          for i,c in ipairs(n.columns) do
+            bind_column(state,c,nil,true,col(row)..'['..py_literal(fields[i])..']')
+          end
+        else
+          for i,entry in ipairs(loop.plan.fields) do
+            bind_column(state,entry.final,nil,true,col(folded)..'['..py_literal(fields[i])..']')
+          end
+        end
+        return state
+      end
       local expr,keys=counted_loop_expression(p,loop,state)
       if not expr then return end
       local result=p:unique('do_result')
@@ -2424,6 +2572,49 @@ function M.dataframe(graph, ctx, tables)
       state.bindings=bindings
     end
     return state
+  end
+  if loop_sites then
+    local state=relation(source.input)
+    if not state then return end
+    flush(state)
+    local result,keys=dataframe_fold(source,state)
+    if not result or unsupported then return end
+    local targets,by_target={},{}
+    local snapshot=p:unique('do_row')
+    for _,site in ipairs(loop_sites) do
+      local emit=site.root
+      local rows=emit.input.input
+      local refs,fields={},{}
+      for i,c in ipairs(rows.columns) do refs[c.version_id]=keys[i] end
+      for i,c in ipairs(emit.input.columns) do
+        local id=version(c.version_id)
+        local key=refs[id]
+        local value=key and col(snapshot)..'['..py_literal(key)..']' or state.bindings[id] and col(state.bindings[id])
+        if not value then return end
+        local output=site.schema.columns[i]
+        fields[i]=value..'.cast('..py_literal(output.spark_type:lower())..
+          ').alias('..python.identifier(ctx.macro_parameters,'columns',output.name)..')'
+      end
+      local name=emit.target.name
+      local target=by_target[name]
+      if not target then
+        target={name=name,fields=fields,sites={}}
+        targets[#targets+1]=target
+        by_target[name]=target
+      else
+        for i,field in ipairs(fields) do if target.fields[i]~=field then return end end
+      end
+      target.sites[#target.sites+1]=rows.site
+    end
+    local cache=#targets>1 and not ctx.options.spark_lazy_work
+    if cache then add(current..' = '..current..'.persist()');add('try:') end
+    for _,target in ipairs(targets) do
+      local frame=call(loop_rows(current,result,target.sites,snapshot)..'.select',target.fields)
+      local write=python.write(ctx,frame,target.name,table_name(d,target.name))
+      add(cache and '    '..write:gsub('\n','\n    ') or write)
+    end
+    if cache then add('finally:\n    '..current..'.unpersist()') end
+    return lines
   end
   local state=relation(source)
   if not state then return end

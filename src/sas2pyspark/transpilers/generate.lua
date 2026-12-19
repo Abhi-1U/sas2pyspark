@@ -31,6 +31,7 @@ local datalines_csv = require('sas2pyspark.transpilers.datalines_csv')
 local macro_parameters=require('sas2pyspark.transpilers.macro_parameters')
 local dataframe_query=require('sas2pyspark.transpilers.dataframe_query')
 local list_macro=require('sas2pyspark.transpilers.list_macro')
+local dataset_key=require('sas2pyspark.semantic.symbols').dataset_key
 local M = {}
 
 local function hive_query(statement)
@@ -132,7 +133,12 @@ local function input_relations(graph,dialect)
     seen[node]=true
     if node.kind=='Scan' then add(node.dataset)
     elseif node.kind=='RelationalQuery' then query(node.plan)
-    elseif node.kind=='Procedure' and type(node.plan.source)=='string' then add(node.plan.source)
+    elseif node.kind=='Procedure' and type(node.plan.source)=='string' then
+      local plan=node.plan
+      add(plan.source)
+      if plan.kind=='append' and (not plan.target:find('.',1,true) or plan.target:lower():match('^work%.')) then
+        add(plan.target)
+      end
     else
       visit(node.input)
       for _,input in ipairs(node.inputs or {}) do visit(input) end
@@ -321,7 +327,7 @@ function M.emit(ir, ctx)
       bundle.macro_parameters.lazy_work={schema=ctx.options.spark_schema,used={},inputs={},outputs={},reads={},work={}}
     end
   end
-  local manifest_positions={}
+  local manifest_positions,replaced,appended={},{},{}
   if ctx.dialect.name=='pyspark' then
     bundle.output_manifest={version=1,dialect='spark',tables={}}
   end
@@ -332,6 +338,23 @@ function M.emit(ir, ctx)
     local root=graph.roots[1]
     if root and root.macro_capture then bundle.requires_python=true end
     local is_sort=root and root.input and root.input.kind=='Sort'
+    local procedure=root and root.input and root.input.kind=='Procedure' and root.input.plan
+    local is_append=procedure and procedure.kind=='append' and ctx.options.spark_fidelity=='idiomatic'
+      and ctx.options.spark_output_policy~='replace' and profile~='minio-hive'
+    if is_append and ctx.options.spark_lazy_work and names and names.tables[procedure.target:lower()] then
+      return nil,{{code='DELTA-APPEND-DYNAMIC-BASE',severity='error',span=graph.origin.span,
+        message='Lazy PROC APPEND requires a fixed BASE dataset name'}}
+    end
+    if is_append and profile=='minio-delta' then
+      local key=dataset_key(procedure.target)
+      if not ctx.options.spark_lazy_work or not key:match('^work%.') then
+        if replaced[key] then
+          return nil,{{code='DELTA-APPEND-BASE-REPLACED',severity='error',span=graph.origin.span,
+            message='A replayable Delta PROC APPEND requires a BASE table that the job does not replace'}}
+        end
+        appended[key]=true
+      end
+    end
     local emission_context=ctx
     local delta_queries,delta_targets={},{}
     if bundle.output_manifest and graph.output_schemas and #graph.output_schemas>0 then
@@ -352,6 +375,14 @@ function M.emit(ir, ctx)
       emission_context.dialect=dialect
       emission_context.stage_step=index
       for _,table_schema in ipairs(tables) do
+        local key=dataset_key(table.concat(table_schema.name_parts,'.'))
+        if not is_append then
+          if appended[key] then
+            return nil,{{code='DELTA-APPEND-BASE-REPLACED',severity='error',span=graph.origin.span,
+              message='A replayable Delta PROC APPEND requires a BASE table that the job does not replace'}}
+          end
+          replaced[key]=true
+        end
         if profile=='minio-delta' then
           local quoted={}
           for i,part in ipairs(table_schema.name_parts) do
@@ -369,6 +400,23 @@ function M.emit(ir, ctx)
         bundle.output_manifest.tables[i]=table_schema
         manifest_positions[name]=i
       end
+    end
+    if is_append and not tables then
+      local schema={name_parts={},columns={}}
+      for part in procedure.target:gmatch('[^.]+') do
+        if profile=='minio-delta' and not part:match('^[a-zA-Z_][a-zA-Z_0-9]*$') then
+          return nil,{{code='DELTA-TARGET-NAME',severity='error',span=graph.origin.span,
+            message='Delta dataset names require ordinary catalog identifiers'}}
+        end
+        schema.name_parts[#schema.name_parts+1]=part
+      end
+      for i,field in ipairs(procedure.fields) do
+        local c=field.target
+        schema.columns[i]=spark_output.map_column({name=c.name,type=c.type.kind,
+          length=c.type.length,semantic_kind=c.type.semantic_kind},ctx.options.spark_fidelity)
+      end
+      tables={schema}
+      emission_context=setmetatable({stage_step=index},{__index=ctx})
     end
     emission_context.macro_parameters=bundle.macro_parameters
     if graph.source_kind=='data_step' then
@@ -430,7 +478,7 @@ function M.emit(ir, ctx)
       if write and delta_targets[write.target] then
         stmt.write_target=delta_targets[write.target]
         stmt.sql=write.query..";"
-      elseif profile=='minio-delta' and tables then
+      elseif profile=='minio-delta' and tables and not is_append then
         return nil,{{code='DELTA-WRITE-PLAN',severity='error',span=graph.origin.span,
           message='Delta output requires a resolved write target and SELECT query'}}
       end
@@ -461,7 +509,11 @@ function M.emit(ir, ctx)
       local native,frame,target,reads
       local delta_builder=clean and profile=='minio-delta' and not ctx.options.spark_lazy_work
       local columns=delta_builder or bundle.native_columns
-      if graph.source_kind=='data_step' and root and root.target.properties and root.target.properties.put_record
+      if is_append then
+        local frame,quoted=procedures.append_dataframe(procedure,emission_context,tables[1])
+        native={'append_rows = '..frame,
+          python.append(emission_context,'append_rows',procedure.target,quoted,tables[1])}
+      elseif graph.source_kind=='data_step' and root and root.target.properties and root.target.properties.put_record
           and ctx.options.spark_fidelity=='idiomatic' then
         native=data.dataframe(graph,emission_context,{{columns={{name='line',spark_type='STRING'}}}})
       elseif graph.source_kind=='data_step' and tables and (not bound or columns) then

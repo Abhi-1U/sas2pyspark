@@ -132,7 +132,7 @@ end
 
 -- Each pair is many-to-one. Project intermediate pairs before joining the
 -- next lookup so right-only keys and IN= values survive a full match.
-local function merge(node,ctx,lines,refs,live)
+function M.merge(node,ctx,lines,refs,live)
   local plan=node.plan
   local fields,tests,keys={},{},{}
   local left=plan.left_only and not plan.left_marker
@@ -140,9 +140,13 @@ local function merge(node,ctx,lines,refs,live)
   for i,scan in ipairs(node.inputs) do
     local side=i==1 and 'master' or 'lookup'
     local projection={}
+    local filter
+    if scan.kind=='Filter' and scan.phase=='input_where' then
+      filter,scan=scan.condition,scan.input
+    end
     if i==1 and scan.kind=='MatchMerge' then
       local prior={}
-      if not merge(scan,ctx,lines,prior) then return end
+      if not M.merge(scan,ctx,lines,prior) then return end
       local function carry(c)
         local name='field_'..c.version_id
         projection[#projection+1]=prior[c.version_id]..'.alias('..lit(name)..')'
@@ -152,13 +156,20 @@ local function merge(node,ctx,lines,refs,live)
       for j=1,2 do if scan.plan.markers[j] then carry(scan.plan.markers[j]) end end
       add('master = '..py.call('rows.select',projection))
     elseif scan.kind=='Scan' then
+      local columns={}
       for _,c in ipairs(scan.columns) do
         local name=c.source_name or c.name
         if name:lower()=='__matched' then return end
-        projection[#projection+1]=column(name)
+        columns[c.version_id]=column(name)
+        projection[#projection+1]=columns[c.version_id]
         fields[c.version_id]=side..'['..lit(name)..']'
       end
       local input=py.input(ctx,scan.dataset,table_name(ctx,scan.dataset))
+      if filter then
+        local test=expr.predicate(filter,ctx,function(c) return columns[c.version_id] end)
+        if not test then return end
+        input=py.call(input..'.filter',{test})
+      end
       add(side..' = '..py.call(input..'.select',projection))
     else return end
   end
@@ -376,7 +387,7 @@ function M.emit(graph,context,tables)
     else lines[1]='rows = '..aligned end
   elseif source.kind=='OneRow' then
     lines[1]='rows = spark.range(1)'
-  elseif source.kind~='MatchMerge' or not merge(source,ctx,lines,refs,plan.live) then return end
+  elseif source.kind~='MatchMerge' or not M.merge(source,ctx,lines,refs,plan.live) then return end
   local function resolve(node) return refs[node.version_id] end
   local function bind(step)
     local flag=step.name=='IF condition' and step.expr.kind=='conditional'

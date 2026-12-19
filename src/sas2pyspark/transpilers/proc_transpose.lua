@@ -372,4 +372,110 @@ function M.emit(spec, ctx)
   return bundle, diagnostics
 end
 
+--- Emit the validated Spark subset using Columns and a fixed ID schema.
+function M.dataframe(spec,ctx,schema)
+  local py=require('sas2pyspark.transpilers.python')
+  local literal,call=py.literal,py.call
+  local function col(name) return 'F.col('..literal(name)..')' end
+  local function input(name) return col(q(ctx.dialect,name)) end
+  local function alias(value,name) return value..'.alias('..literal(name)..')' end
+  local function text(value) return 'F.coalesce('..value..', F.lit(""))' end
+  local function key(name,kind)
+    local value=input(name)
+    if kind=='character' then return 'F.rtrim('..text(value)..')' end
+    return value
+  end
+  local function id_value(value)
+    if type(value)=='string' then return literal(value,true) end
+    local number=('%.17g'):format(value)
+    return number:find('[.eE]') and number or number..'.0'
+  end
+
+  local groups,inputs,vars,order,domain={},{},{},{},{}
+  for i,by in ipairs(spec.by) do
+    local name='key_'..i
+    groups[i]=col(name)
+    inputs[i]=alias(key(by.name,by.type.kind),name)
+  end
+  inputs[#inputs+1]=alias(key(spec.id.name,spec.id.type.kind),'pivot_id')
+  for i,var in ipairs(spec.vars) do
+    local name='value_'..i
+    vars[i]=alias(input(var.name),name)
+  end
+  inputs[#inputs+1]=alias(call('F.struct',vars),'observation')
+  for i,term in ipairs(spec.order and spec.order.parts or {}) do
+    local name='order_'..i
+    local value=input(term.name)
+    if term.type.kind=='character' then
+      value='F.rpad('..text(value)..', '..term.type.length..', " ")'
+    end
+    inputs[#inputs+1]=alias(value,name)
+    order[i]=col(name)..(term.descending and '.asc_nulls_first()' or '.desc_nulls_last()')
+  end
+  local source=py.input(ctx,table.concat(spec.source.parts,'.'),source_sql(ctx.dialect,spec.source))
+  local lines={'rows = '..source,'rows = '..call('rows.select',inputs)}
+  local id=col('pivot_id')
+  for i,entry in ipairs(spec.id_domain) do domain[i]=id_value(entry.value) end
+  local missing=spec.id.type.kind=='character' and id..' == ""' or id..'.isNull()'
+  lines[#lines+1]='rows = rows.filter(F.when('..missing..', False)\n'..
+    '    .when('..call(id..'.isin',domain)..', True)\n'..
+    '    .otherwise(F.raise_error(F.lit("Unexpected PROC TRANSPOSE ID")).cast("boolean")))'
+  if #order>0 then
+    local partition={table.unpack(groups)}
+    partition[#partition+1]=id
+    lines[#lines+1]='last_observation = '..call('Window.partitionBy',partition)..'.orderBy('..join(order)..')'
+    lines[#lines+1]='rows = rows.withColumn("observation_rank", F.row_number().over(last_observation))\n'..
+      'rows = rows.filter(F.col("observation_rank") == 1)'
+  end
+
+  -- Aggregate one observation struct per ID, then expand the VAR rows.
+  local aggregates,duplicates={},{},{}
+  for i,value in ipairs(domain) do
+    local match=id..' == '..value
+    aggregates[#aggregates+1]=alias('F.max(F.when('..match..', F.col("observation")))','cell_'..i)
+    if spec.check_unique then
+      local count='count_'..i
+      aggregates[#aggregates+1]=alias('F.count(F.when('..match..', 1))',count)
+      duplicates[i]='('..col(count)..' > 1)'
+    end
+  end
+  -- A constant grouping key also gives zero rows for an empty no-BY input.
+  local grouped=call('rows.groupBy',#groups>0 and groups or {'F.lit(1)'})
+  lines[#lines+1]='wide = '..call(grouped..'.agg',aggregates)
+  if #duplicates>0 then
+    lines[#lines+1]='wide = wide.filter(F.when(\n    '..join(duplicates,' |\n    ')..',\n'..
+      '    F.raise_error(F.lit("Duplicate PROC TRANSPOSE ID")).cast("boolean"),\n).otherwise(True))'
+  end
+  local expanded={}
+  for i,var in ipairs(spec.vars) do
+    local fields={alias('F.lit('..literal(var.output_name)..')','var_name')}
+    for j in ipairs(domain) do
+      fields[j+1]=alias(col('cell_'..j..'.value_'..i),'value_'..j)
+    end
+    expanded[i]=call('F.struct',fields)
+  end
+  lines[#lines+1]='long_rows = '..call('wide.withColumn',{
+    literal('variable'),call('F.explode',{call('F.array',expanded)})})
+  local fields={}
+  for i,by in ipairs(spec.by) do
+    local value=groups[i]
+    if by.type.kind=='character' then value='F.rpad('..value..', '..by.type.length..', " ")' end
+    fields[i]=value
+  end
+  fields[#fields+1]=col('variable.var_name')
+  for i in ipairs(domain) do
+    local value=col('variable.value_'..i)
+    if spec.result_type.kind=='character' then
+      value='F.coalesce('..value..', F.lit('..literal(string.rep(' ',spec.result_type.length))..'))'
+    end
+    fields[#fields+1]=value
+  end
+  for i,value in ipairs(fields) do
+    local output=schema.columns[i]
+    fields[i]=alias(value..'.cast('..literal(output.spark_type:lower())..')',output.name)
+  end
+  lines[#lines+1]='result = '..call('long_rows.select',fields)
+  return lines,'result'
+end
+
 return M

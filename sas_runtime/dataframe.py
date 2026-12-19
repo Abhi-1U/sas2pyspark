@@ -117,6 +117,16 @@ def finite(value):
     return F.when(F.abs(value) <= sys.float_info.max, value)
 
 
+def array_index(value, lower, upper):
+    """Translate a SAS subscript into a checked, one-based Spark index."""
+    value = number(value)
+    low = value >= lower if lower > 0 else value > lower - 1
+    high = value <= upper if upper < 0 else value < upper + 1
+    return F.when(low & high, (value.cast("long") - lower + 1).cast("int")).otherwise(
+        F.raise_error(F.lit("SAS array subscript out of range")).cast("int")
+    )
+
+
 def _loop_bound(value, label, *, nonzero=False):
     value = number(value)
     valid = value.between(-(2**53 - 1), 2**53 - 1) & (value == F.floor(value))
@@ -159,6 +169,21 @@ def do_final(start, stop, increment, initial, advance, index):
         return pack({**updates, index: next_index})
 
     return F.aggregate(items, pack({**initial, index: start}), iterate)
+
+
+def do_fold(start, stop, increment, initial, advance, index):
+    """Fold a typed PDV with nested loops and optional OUTPUT snapshots."""
+    items, step = _loop_items(start, stop, increment)
+
+    def iterate(state, item):
+        current = item.cast("double")
+        updated = advance(state.withField(index, current), current)
+        next_index = F.when(F.abs(item + step) <= 2**53, (item + step).cast("double")).otherwise(
+            F.raise_error(F.lit("SAS DO index exceeds exact integer range")).cast("double")
+        )
+        return updated.withField(index, next_index)
+
+    return F.aggregate(items, initial.withField(index, number(start)), iterate)
 
 
 def do_rows(start, stop, increment, initial, advance, index):

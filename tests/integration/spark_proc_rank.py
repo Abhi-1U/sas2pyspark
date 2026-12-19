@@ -44,11 +44,22 @@ ROWS = [(1, "A", 10, 2), (2, "B", 20, None), (3, "A ", 10, 3), (4, "A", 25, None
         (9, "B", 5, None), (10, None, 7, 3), (11, " ", 8, 3), (12, "C", None, 1)]
 
 
-def compile_step(source, python=False):
+def compile_step(source, python=False, lazy=False):
     lua = LUA.replace("result.sql.statements[1].sql", "result.sql.python") if python else LUA
+    if lazy:
+        lua = lua.replace("dialect='pyspark',", "dialect='pyspark',spark_lazy_work=true,")
     code = subprocess.check_output(["lua", "-e", lua], input=source, cwd=ROOT, text=True)
     assert "sasrt_" not in code and "register_sql" not in code and "NTILE(" not in code
+    if python:
+        assert all(token not in code for token in ("spark.sql(", "F.expr(", ".selectExpr(")), code
     return code
+
+
+def native_rank(spark, source, src):
+    scope = {}
+    exec(compile_step(source, python=True, lazy=True), scope)
+    frames, _ = scope["run"](spark, inputs={"src": src})
+    return frames["ranked"]
 
 
 def reference(row, idx, method, ties, descending, by):
@@ -72,6 +83,7 @@ def reference(row, idx, method, ties, descending, by):
 def verify(spark):
     src = spark.createDataFrame([(*row, 777) for row in ROWS], "id long,team string,score long,cost long,__sas_dense_1 long")
     src.createOrReplaceTempView("src")
+    src_with_extra_column = src.select("*", src.id.alias("__sas_dense_1_"))
     cases = 0
     for method in ("", "GROUPS=4", "FRACTION", "PERCENT", "NPLUS1"):
         for option in ("", "LOW", "HIGH", "MEAN", "DENSE"):
@@ -81,7 +93,7 @@ def verify(spark):
             source = f"""proc rank data=src out=ranked {method}
                 {'ties='+option if option else ''} {'descending' if descending else ''};
                 {'by team;' if by else ''} var score cost; ranks rs rc; run;"""
-            df = spark.sql(compile_step(source))
+            df = native_rank(spark, source, src_with_extra_column if ties == "DENSE" else src)
             plan = df._jdf.queryExecution().executedPlan().toString()
             assert "Window" in plan and "Python" not in plan, plan
             results = sorted(df.collect(), key=lambda r: r.id)
@@ -94,13 +106,19 @@ def verify(spark):
                                                math.isclose(val, expected)), (source,row,actual,expected)
             cases += 1
 
-    original = spark.sql(compile_step("proc rank data=src out=ranked; var score; run;"))
+    original = native_rank(spark, "proc rank data=src out=ranked; var score; run;", src)
     assert original.columns == src.columns
     assert sorted(original.collect(), key=lambda r: r.id)[0].score == reference(ROWS[0],2,"","MEAN",False,False)
-    all_vars = spark.sql(compile_step("proc rank data=src out=ranked descending; run;"))
+    all_vars = native_rank(spark, "proc rank data=src out=ranked descending; run;", src)
     assert all_vars.columns == src.columns and max(r.id for r in all_vars.collect()) == len(ROWS)
-    src.limit(0).createOrReplaceTempView("src")
-    assert not spark.sql(compile_step("proc rank data=src out=ranked percent; var score; run;")).collect()
+    percent = "proc rank data=src out=ranked percent; var score; run;"
+    assert not native_rank(spark, percent, src.limit(0)).collect()
+    with_nan = spark.createDataFrame([(1, "A", float("nan"), 1, 777), (2, "A", 10.0, 1, 777)],
+                                     "id long,team string,score double,cost long,__sas_dense_1 long")
+    with_nan.createOrReplaceTempView("src")
+    expected = spark.sql(compile_step(percent)).orderBy("id").collect()
+    assert native_rank(spark, percent, with_nan).orderBy("id").collect() == expected
+    assert [r.score for r in expected] == [None, 100.0]
     src.createOrReplaceTempView("src")
 
     # Run the actual generated Python writer and read back through a downstream PROC SQL.

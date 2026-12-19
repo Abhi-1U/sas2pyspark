@@ -111,10 +111,12 @@ class SasSession:
     def read(self, dataset):
         return self.spark.table(".".join(map(_identifier, self._resolve(dataset))))
 
-    def write(self, frame, dataset, *, mode="create"):
-        """Create or fully replace a Delta table. Scope and retries are per table."""
-        if mode not in {"create", "replace"}:
+    def write(self, frame, dataset, *, mode="create", txn_id=None):
+        """Create, replace or append to a Delta table."""
+        if mode not in {"create", "replace", "append"}:
             raise ValueError(f"Unsupported SAS Delta write mode: {mode!r}")
+        if mode == "append" and (not isinstance(txn_id, str) or not txn_id.strip()):
+            raise ValueError("Delta PROC APPEND requires a transaction ID")
         schema, table = self._resolve(dataset)
         target = ".".join(map(_identifier, (schema, table)))
         configured_keys = self._partitions.get((schema.lower(), table.lower()))
@@ -123,6 +125,8 @@ class SasSession:
             raise ValueError(f"Ambiguous output columns for {dataset}")
         if target_exists and mode == "create":
             raise ValueError(f"Target dataset already exists: {dataset}")
+        if not target_exists and mode == "append":
+            raise ValueError(f"PROC APPEND BASE dataset must already exist: {dataset}")
         if target_exists:
             detail = self.spark.sql(f"DESCRIBE DETAIL {target}").first()
             if detail is None or detail["format"] != "delta":
@@ -134,8 +138,11 @@ class SasSession:
             existing = self.spark.table(target)
             if existing.dtypes != frame.dtypes:
                 raise ValueError(f"Existing Delta column names, order or types differ for {dataset}")
-            (frame.write.format("delta").mode("overwrite")
-             .option("partitionOverwriteMode", "static").save(detail["location"]))
+            writer = frame.write.format("delta")
+            if mode == "append":
+                writer.mode("append").option("txnAppId", txn_id).option("txnVersion", 0).save(detail["location"])
+            else:
+                writer.mode("overwrite").option("partitionOverwriteMode", "static").save(detail["location"])
             self.spark.catalog.refreshTable(target)
             return
         self.spark.sql(f"CREATE SCHEMA IF NOT EXISTS {_identifier(schema)}")
@@ -235,3 +242,9 @@ class JobIO:
             self.work[key.split(".", 1)[1]] = frame
             return
         self._delta.write(frame, self._outputs.get(key, key if self._schema else name), mode="replace")
+
+    def append(self, frame, name, *, txn_id):
+        key = self._key(name)
+        target = self._outputs.get(key, key if self._schema else name)
+        self._delta.write(frame, target, mode="append", txn_id=txn_id)
+        return self._delta.read(target)

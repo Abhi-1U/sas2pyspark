@@ -20,7 +20,7 @@
 -- OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 -- SOFTWARE.
 
---- Spark SQL emission for the tabular procedure plans.
+--- Spark SQL and PySpark DataFrame emission for the tabular procedure plans.
 local transpose=require('sas2pyspark.transpilers.proc_transpose')
 local M={}
 
@@ -211,6 +211,75 @@ local function group_key(ctx,key)
   return value
 end
 
+function M.append_dataframe(plan,ctx,schema)
+  local fields={}
+  for i,field in ipairs(plan.fields) do
+    local output=schema.columns[i]
+    local value
+    if field.input then value=source_column(ctx,field.input)
+    elseif field.target.type.kind=='character' then
+      value='F.lit('..lit(string.rep(' ',field.target.type.length))..')'
+    else value='F.lit(None)' end
+    fields[i]=alias(value..'.cast('..lit(output.spark_type:lower())..')',output.name)
+  end
+  local source=py.input(ctx,plan.source,table_name(ctx.dialect,plan.source))
+  return call(source..'.select',fields),table_name(ctx.dialect,plan.target)
+end
+
+local function frame_rank(plan,ctx,schema,source)
+  local lines={'rows = '..source}
+  local keys,values,inputs,used={},{},{},{}
+  for i,key in ipairs(plan.by) do keys[i]=group_key(ctx,key) end
+  lines[#lines+1]='rank_group = '..call('Window.partitionBy',keys)
+  for i,key in ipairs(plan.input) do
+    inputs[i]=source_column(ctx,key)
+    used[(key.source_name or key.name):lower()]=true
+  end
+  local outputs={table.unpack(inputs)}
+  for i,field in ipairs(plan.fields) do
+    local value='rank_value_'..i
+    local order='rank_order_'..i
+    local direction=plan.descending and '.desc_nulls_last()' or '.asc_nulls_last()'
+    lines[#lines+1]=value..' = F.nanvl('..source_column(ctx,field.column)..'.cast("double"), F.lit(None).cast("double"))'
+    lines[#lines+1]=order..' = rank_group.orderBy('..value..direction..')'
+    local low='F.rank().over('..order..')'
+    -- A cumulative RANGE includes every peer even when the peer order is arbitrary.
+    local high='F.count('..value..').over('..order..'.rangeBetween(Window.unboundedPreceding, Window.currentRow))'
+    local position=({LOW=low,HIGH=high,MEAN='(('..low..' + '..high..') / 2.0)',
+      DENSE='F.dense_rank().over('..order..')'})[plan.ties]
+    local present=value..'.isNotNull()'
+    if plan.method then
+      local population='F.count('..value..').over(rank_group)'
+      if plan.ties=='DENSE' then
+        -- Stage the nonmissing dense ranks before taking their maximum.
+        local name='__sas_dense_'..i
+        while used[name] do name=name..'_' end
+        used[name]=true
+        values[#values+1]=alias('F.when('..present..', '..position..')',name)
+        position=col(name)
+        population='F.max('..position..').over(rank_group)'
+      end
+      local denominator=population
+      if plan.groups or plan.method=='NPLUS1' then denominator='('..population..' + 1.0)' end
+      local multiplier=plan.groups or (plan.method=='PERCENT' and 100)
+      if multiplier then position=position..' * '..multiplier..'.0' end
+      position='F.try_divide('..position..', '..denominator..')'
+      if plan.groups then position='F.floor('..position..')' end
+    end
+    outputs[field.position]='F.when('..present..', '..position..')'
+  end
+  if #values>0 then
+    for _,value in ipairs(values) do inputs[#inputs+1]=value end
+    lines[#lines+1]='rows = '..call('rows.select',inputs)
+  end
+  for i,value in ipairs(outputs) do
+    local output=schema.columns[i]
+    outputs[i]=alias(value..'.cast('..lit(output.spark_type:lower())..')',output.name)
+  end
+  lines[#lines+1]='result = '..call('rows.select',outputs)
+  return lines,'result'
+end
+
 local function frame_means(plan,ctx,lines,groups,fields)
   local stats,defaults,analysis={},{},{}
   local function aggregate(fn,key,name)
@@ -301,8 +370,10 @@ local function frame_freq(plan,lines,groups,fields)
 end
 
 function M.dataframe(plan,ctx,schema)
-  if plan.kind~='means' and plan.kind~='freq' then return end
+  if plan.kind=='transpose' then return transpose.dataframe(plan.spec,ctx,schema) end
+  if plan.kind~='rank' and plan.kind~='means' and plan.kind~='freq' then return end
   local source=py.input(ctx,plan.source,table_name(ctx.dialect,plan.source))
+  if plan.kind=='rank' then return frame_rank(plan,ctx,schema,source) end
   local groups,fields,keys,filters={},{},{},{}
   local function group(key,exclude)
     local value=group_key(ctx,key)
@@ -342,7 +413,7 @@ end
 function M.emit(plan,ctx)
   local d=ctx.dialect
   if plan.kind=='append' then
-    if ctx.options and ctx.options.spark_profile=='minio-delta' then
+    if ctx.options and ctx.options.spark_profile=='minio-delta' and ctx.options.spark_fidelity~='idiomatic' then
       return nil,{{code='DELTA-APPEND',severity='error',
         message='PROC APPEND requires a Delta append and replay policy'}}
     end

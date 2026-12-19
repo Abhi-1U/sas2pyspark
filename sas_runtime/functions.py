@@ -28,6 +28,7 @@ to pass a column by name. Ordinary numeric missing values use Spark NULL.
 
 import builtins
 import re
+import sys
 
 from pyspark.sql import Column, functions as F
 
@@ -41,7 +42,10 @@ from .intervals import intck, intnx
 from ._scalar import PUBLIC as _PUBLIC, register_sql, strict_errors
 from . import calendar as _calendar, characters as _characters, numeric as _numeric, prx as _prx
 from .prx import prxparse
-from .dataframe import align_column_schema, assert_unique, do_final, do_rows, do_sequence, finite, with_running_state
+from .dataframe import (
+    align_column_schema, array_index, assert_unique, do_final, do_fold, do_rows,
+    do_sequence, finite, with_running_state,
+)
 from .session import macro_items, macro_tables
 
 
@@ -519,8 +523,8 @@ def cmiss(*values):
     return builtins.sum(missing(v).cast("int") for v in values)
 
 
-def _moment(values, finish):
-    """Sample variance across nonmissing arguments using Welford's recurrence."""
+def _array_moment(items, finish):
+    """Evaluate Welford's recurrence over an array of nonmissing doubles."""
     zero = F.struct(F.lit(0).alias("n"), F.lit(0.0).alias("avg"), F.lit(0.0).alias("m2"))
 
     def update(state, x):
@@ -529,12 +533,19 @@ def _moment(values, finish):
         avg = state.avg + delta / count
         return F.struct(count.alias("n"), avg.alias("avg"), (state.m2 + delta * (x - avg)).alias("m2"))
 
-    return F.aggregate(F.array_compact(F.array(*_numbers(values))), zero, update,
-                       finish)
+    return F.aggregate(items, zero, update, finish)
+
+
+def _moment(values, finish):
+    return _array_moment(F.array_compact(F.array(*_numbers(values))), finish)
+
+
+def array_variance(items):
+    return _array_moment(items, lambda s: F.when(s.n > 1, s.m2 / (s.n - 1)))
 
 
 def var(*values):
-    return _moment(values, lambda s: F.when(s.n > 1, s.m2 / (s.n - 1)))
+    return array_variance(F.array_compact(F.array(*_numbers(values))))
 
 
 def css(*values):
@@ -554,12 +565,16 @@ def _sorted(values):
     return F.array_sort(F.array_compact(F.array(*_numbers(values))))
 
 
-def median(*values):
-    items = _sorted(values)
+def array_median(items):
+    items = F.array_sort(items)
     length = F.size(items)
     lower = F.get(items, F.floor((length - 1) / 2).cast("int"))
     upper = F.get(items, F.floor(length / 2).cast("int"))
     return F.when(lower == upper, lower).otherwise(lower / 2 + upper / 2)
+
+
+def median(*values):
+    return array_median(F.array_compact(F.array(*_numbers(values))))
 
 
 def _rank(rank, values, descending):
@@ -622,6 +637,46 @@ def klengthb(value):
     return F.greatest(F.lit(1), F.octet_length(F.rtrim(_text(value))))
 
 
+def ksubstr(value, start, count=None):
+    source = _text(value)
+    start = _number(start)
+    pos = start.cast("int")
+    if count is None:
+        result = F.call_function("substring", source, pos)
+    else:
+        count = _number(count)
+        width = F.least(F.greatest(count, F.lit(0.0)), F.length(source)).cast("int")
+        result = F.when(count.isNotNull(), source.substr(pos, width))
+    return (F.when(start.isNull(), F.lit(None).cast("string"))
+            .when(~start.between(1, 2147483647), F.lit("")).otherwise(result))
+
+
+def kindex(value, target):
+    target = _text(target)
+    return F.call_function("instr", _text(value), F.when(target == "", " ").otherwise(target))
+
+
+def _unicode_member_position(value, members, negate):
+    source = _text(value)
+    chars = F.concat(*map(_text, members))
+    length = F.length(source)
+    positions = F.when(length > 0, F.sequence(F.lit(1), length)).otherwise(F.array().cast("array<int>"))
+
+    def matches(pos):
+        found = F.call_function("instr", chars, source.substr(pos, F.lit(1))) > 0
+        return ~found if negate else found
+
+    return F.coalesce(F.get(F.filter(positions, matches), 0), F.lit(0))
+
+
+def kindexc(value, *members):
+    return _unicode_member_position(value, members, False)
+
+
+def kverify(value, *members):
+    return _unicode_member_position(value, members, True)
+
+
 def reverse(value, width=None):
     source = _text(value)
     if width is not None:
@@ -655,19 +710,20 @@ def find(value, target, third=None, fourth=None):
     return _characters.find(value, target, third, fourth)
 
 
-def _word_parts(value, delimiters, modifiers):
+def _word_parts(value, delimiters, modifiers, *, unicode=False):
     if not isinstance(delimiters, str) or not isinstance(modifiers, str):
         return None
     flags = _characters._flags(modifiers)
-    if set(flags) - _characters._MODIFIERS.keys() - set("imok") or not delimiters.isascii():
+    if (set(flags) - _characters._MODIFIERS.keys() - set("imok")
+            or (unicode and "i" in flags) or (not unicode and not delimiters.isascii())):
         return None
     members = _characters._members(delimiters, flags, "m")
     if "i" in flags:
         members |= {s for c in members for s in (c.upper(), c.lower())}
-    if not members or not all(c.isascii() for c in members):
+    if not members or not unicode and not all(c.isascii() for c in members):
         return None
     prefix = "[^" if "k" in flags else "["
-    pattern = prefix + "".join(f"\\x{ord(c):02x}" for c in sorted(members)) + "]"
+    pattern = prefix + "".join(f"\\x{{{ord(c):x}}}" for c in sorted(members)) + "]"
     parts = F.split(_text(value), pattern, -1)
     return parts if "m" in flags else F.filter(parts, lambda w: w != "")
 
@@ -679,13 +735,92 @@ def countw(value, delimiters=_characters._DELIMITERS, modifiers=""):
     return F.size(parts)
 
 
-def scan(value, count, delimiters=_characters._DELIMITERS, modifiers=""):
-    parts = _word_parts(value, delimiters, modifiers)
-    if parts is None:
-        return _characters.scan(value, count, delimiters, modifiers)
+def _word_at(parts, count):
     n = _number(count)
     pos = F.when(n.between(-2147483647, 2147483647), n.cast("int"))
     return _text(F.try_element_at(parts, F.when(pos != 0, pos)))
+
+
+def scan(value, count, delimiters=_characters._DELIMITERS, modifiers=""):
+    parts = _word_parts(value, delimiters, modifiers)
+    return (_characters.scan(value, count, delimiters, modifiers)
+            if parts is None else _word_at(parts, count))
+
+
+def kscan(value, count, delimiters=_characters._DELIMITERS, modifiers=""):
+    parts = _word_parts(value, delimiters, modifiers, unicode=True)
+    return (_characters.kscan(value, count, delimiters, modifiers)
+            if parts is None else _word_at(parts, count))
+
+
+def native_divide(numerator, denominator):
+    return finite(F.try_divide(_number(numerator), _number(denominator)))
+
+
+def native_fuzz(value):
+    value = _number(value)
+    nearest = F.bround(value)
+    return finite(F.when(F.abs(value - nearest) <= 1e-12, nearest).otherwise(value))
+
+
+def native_compfuzz(left, right, tolerance=1024, scale=None):
+    left, right, tolerance = map(_number, (left, right, tolerance))
+    scale = F.greatest(F.abs(left), F.abs(right)) if scale is None else F.abs(_number(scale))
+    epsilon = sys.float_info.epsilon
+    valid = (tolerance >= 0) & (tolerance < 1 / epsilon) & left.isNotNull() & right.isNotNull() & scale.isNotNull()
+    tol = F.when(tolerance >= 1, tolerance * epsilon).otherwise(tolerance)
+    result = F.when(F.abs(left - right) <= tol * scale, 0.0).when(left < right, -1.0).otherwise(1.0)
+    return F.when(valid, result)
+
+
+def native_npv(rate, frequency, *flows):
+    rate, frequency = _number(rate) / 100.0, _number(frequency)
+    growth = F.when(frequency == 0, rate).otherwise(F.try_divide(F.log1p(rate), frequency))
+    discount = F.exp(-growth)
+    values = F.array(*[F.coalesce(_number(flow), F.lit(0.0)) for flow in reversed(flows)])
+    result = F.aggregate(values, F.lit(0.0), lambda total, value: total * discount + value)
+    return F.when(frequency >= 0, finite(result))
+
+
+def native_compound(present, future, rate, periods):
+    present, future, rate, periods = map(_number, (present, future, rate, periods))
+    unknowns = builtins.sum(x.isNull().cast("int") for x in (present, future, rate, periods))
+    valid = (unknowns == 1) & (rate >= 0)
+    for value in (present, future, periods):
+        valid &= value.isNull() | (value >= 0)
+    log_rate = F.log1p(rate)
+    growth = finite(F.exp(periods * log_rate))
+    result = (F.when(periods.isNull(), F.try_divide(F.log(F.try_divide(future, present)), log_rate))
+              .when(present.isNull(), F.try_divide(future, growth))
+              .otherwise(present * growth))
+    return F.when(valid, finite(result))
+
+
+def native_annuity(amount, payment, rate, periods, *, saving=False):
+    amount, payment, rate, periods = map(_number, (amount, payment, rate, periods))
+    unknowns = builtins.sum(x.isNull().cast("int") for x in (amount, payment, periods))
+    log_rate = F.log1p(rate)
+    ratio = F.try_divide(amount, payment)
+    if saving:
+        factor = F.try_divide(F.expm1(periods * log_rate), -F.expm1(-log_rate))
+        duration = F.try_divide(F.log1p(F.try_divide(ratio * rate, 1 + rate)), log_rate)
+    else:
+        factor = F.try_divide(-F.expm1(-periods * log_rate), F.expm1(log_rate))
+        duration = F.try_divide(-F.log1p(-ratio * rate), log_rate)
+    factor = F.when(rate == 0, periods).otherwise(finite(factor))
+    duration = F.when(rate == 0, ratio).otherwise(duration)
+    result = (F.when(periods.isNull(), duration).when(amount.isNull(), payment * factor)
+              .otherwise(F.try_divide(amount, factor)))
+    return F.when((unknowns == 1) & (rate > -1), finite(result))
+
+
+def literal_constant(*args):
+    """Resolve a validated SAS CONSTANT call once on the driver."""
+    try:
+        result = _numeric.constant.__wrapped__(*args)
+    except (ArithmeticError, TypeError, ValueError):
+        result = None
+    return F.lit(result).cast("double")
 
 
 def compress(value, characters=" ", modifiers=""):
@@ -700,6 +835,19 @@ def compress(value, characters=" ", modifiers=""):
                     f"\\x{ord(c):02x}" for c in sorted(members)) + "]"
                 return F.regexp_replace(_text(value), pattern, "")
     return _characters.compress(value, characters, modifiers)
+
+
+def kcompress(value, characters=" ", modifiers=""):
+    if isinstance(characters, str) and isinstance(modifiers, str):
+        flags = _characters._flags(modifiers)
+        if not set(flags) - _characters._MODIFIERS.keys() - set("ko"):
+            members = _characters._members(characters, flags, "")
+            if not members:
+                return F.lit("") if "k" in flags else _text(value)
+            pattern = "[" + ("^" if "k" in flags else "") + "".join(
+                f"\\x{{{ord(c):x}}}" for c in sorted(members)) + "]"
+            return F.regexp_replace(_text(value), pattern, "")
+    return _characters.kcompress(value, characters, modifiers)
 
 
 def substr(value, start, length=None):

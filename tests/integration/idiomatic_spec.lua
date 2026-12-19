@@ -1387,14 +1387,15 @@ describe('Idiomatic shared expressions and procedure outputs',function()
     assert.is_nil(code:find('SAS.register_sql(',1,true))
   end)
 
-  it('keeps a fallback for an unmapped aggregate while adjacent scalar steps stay native',function()
+  it('uses DataFrame columns for aggregate NMISS and adjacent scalar steps',function()
     local code=generate([[
       data tagged;set orders;m=month(amount);run;
       proc sql;create table summary as select nmiss(m) as missing_count from tagged;quit;
     ]],'idiomatic',{spark_lazy_work=true})
     assert.matches('SAS.month(',code,1,true)
-    assert.matches('df_summary = spark.sql(',code,1,true)
-    assert.matches('df_tagged=df_tagged',code,1,true)
+    assert.matches('F.count(F.when(',code,1,true)
+    assert.is_nil(code:find('spark.sql(',1,true))
+    assert.matches('df_tagged = df_orders.withColumn',code,1,true)
   end)
 
   it('projects guarded output after the window and snapshots repeated OUTPUT in order',function()

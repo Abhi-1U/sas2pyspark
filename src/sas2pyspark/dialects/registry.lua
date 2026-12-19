@@ -165,6 +165,24 @@ function M.resolve(name,context)
         local sum='AGGREGATE('..values..', CAST(NULL AS DOUBLE), (s, v) -> COALESCE(s, 0D) + v)'
         return fn=='SUM' and sum or 'TRY_DIVIDE('..sum..', SIZE('..values..'))'
       end
+      if distinct and (fn=='STDDEV_SAMP' or fn=='VAR_SAMP') then
+        local values='COLLECT_SET(CAST('..arg..' AS DOUBLE))'..over
+        local delta='(x - s.avg)'
+        local count='(s.n + 1)'
+        local mean='(s.avg + '..delta..' / '..count..')'
+        local finish='CASE WHEN s.n > 1 THEN s.m2 / (s.n - 1) END'
+        if fn=='STDDEV_SAMP' then finish='SQRT('..finish..')' end
+        return 'AGGREGATE('..values..", NAMED_STRUCT('n', 0, 'avg', 0D, 'm2', 0D),"..
+          " (s, x) -> NAMED_STRUCT('n', "..count..", 'avg', "..mean..", 'm2', s.m2 + "..
+          delta..' * (x - '..mean..')), s -> '..finish..')'
+      end
+      if distinct and fn=='MEDIAN' then
+        local values='ARRAY_SORT(COLLECT_SET(CAST('..arg..' AS DOUBLE))'..over..')'
+        return 'AGGREGATE(ARRAY('..values..'), CAST(NULL AS DOUBLE), (s, xs) -> '..
+          'CASE WHEN SIZE(xs) % 2 = 1 THEN GET(xs, CAST(FLOOR(SIZE(xs) / 2) AS INT)) ELSE '..
+          'GET(xs, CAST(FLOOR(SIZE(xs) / 2) AS INT)) / 2D + '..
+          'GET(xs, CAST(FLOOR((SIZE(xs) - 1) / 2) AS INT)) / 2D END)'
+      end
       return fn..'('..arg..')'..over
     end
     adapter.render_partition_key=function(sql,typ)

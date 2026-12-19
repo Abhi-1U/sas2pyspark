@@ -37,7 +37,7 @@ local column_helpers={
 for id in pairs(require('sas2pyspark.dialects.spark_native')) do
   if not id:match('^SAS_') then column_helpers[id]=id:lower() end
 end
-local aggregates={MIN='min',MAX='max',SUM='sum',AVG='avg',COUNT='count',
+local aggregates={MIN='min',MAX='max',SUM='sum',AVG='avg',COUNT='count',NMISS='count',
   STDDEV_SAMP='stddev_samp',VAR_SAMP='var_samp',MEDIAN='median'}
 local comparison={['=']=true,['<>']=true,['^=']=true,['~=']=true,['!=']=true,
   ['<']=true,['<=']=true,['>']=true,['>=']=true}
@@ -134,8 +134,8 @@ local function runtime_call(node,ctx,resolve)
     name=id:find('INTNX',1,true) and 'intnx' or 'intck'
     option(1)
     option(4)
-  elseif id=='SCAN' or id=='COUNTW' or id=='KCOUNTW' or id=='COMPRESS' then
-    local start=id=='SCAN' and 3 or 2
+  elseif id=='SCAN' or id=='KSCAN' or id=='COUNTW' or id=='KCOUNTW' or id=='COMPRESS' or id=='KCOMPRESS' then
+    local start=(id=='SCAN' or id=='KSCAN') and 3 or 2
     option(start)
     option(start+1)
   elseif id=='FIND' then
@@ -158,6 +158,18 @@ local function runtime_call(node,ctx,resolve)
     end
   elseif id=='RAND' then
     option(1)
+  elseif id=='DIVIDE' or id=='FUZZ' or id=='COMPFUZZ' or id=='NPV' or id=='COMPOUND' then
+    name='native_'..name
+  elseif (id=='MORT' or id=='SAVING') and node.args[3].kind=='literal' and not node.args[3].macro_parts then
+    name='native_annuity'
+    if id=='SAVING' then args[#args+1]='saving=True' end
+  elseif id=='CONSTANT' then
+    local constants={}
+    for i,arg in ipairs(node.args) do
+      if arg.kind~='literal' or arg.macro_parts then break end
+      constants[i]=type(arg.value)=='number' and numeric_literal(arg.value) or literal(arg.value,true)
+    end
+    if #constants==#args then return python.call('SAS.literal_constant',constants) end
   elseif (id=='YYQ' or id=='JULDATE' or id=='DATEJUL') and ctx.options.yearcutoff then
     args[#args+1]=tostring(ctx.options.yearcutoff)
   elseif id=='PUTN' and ctx.options.locale then
@@ -368,7 +380,18 @@ emit=function(node,ctx,resolve)
   elseif kind=='call' then
     local id=node.function_id
     local spec=node.resolved_signature
-    if id=='SAS_PUT_LIST' then
+    if ctx.options.native_columns and (id=='SAS_ARRAY_INDEX' or id=='SAS_ARRAY_GET') then
+      local args=args_of(node.args,ctx,resolve)
+      if not args then return end
+      if id=='SAS_ARRAY_INDEX' then
+        return python.call('SAS.array_index',{args[1],tostring(spec.lower),tostring(spec.upper)})
+      end
+      local items={}
+      for i=2,#args do
+        items[#items+1]=node.type.kind=='numeric' and '('..args[i]..').cast("double")' or args[i]
+      end
+      return python.call('F.element_at',{python.call('F.array',items),'('..args[1]..').cast("int")'})
+    elseif id=='SAS_PUT_LIST' then
       local args=args_of(node.args,ctx,resolve)
       if not args then return end
       for i,arg in ipairs(args) do
@@ -387,21 +410,45 @@ emit=function(node,ctx,resolve)
       if spec.yearcutoff and spec.yearcutoff~=1926 then args[#args+1]='yearcutoff='..spec.yearcutoff end
       if spec.locale and spec.locale~='en_US' then args[#args+1]='locale='..literal(spec.locale) end
       return python.call('SAS.'..id:lower(),args)
-    elseif id=='PUT' and spec and spec.custom and spec.format_name and spec.custom.input_type=='numeric' then
+    elseif spec and spec.custom and spec.format_name then
       local value=emit(node.args[1],ctx,resolve)
       if not value then return end
-      local rules={}
+      local custom=spec.custom
+      local input=custom.input_type=='character' and text_key(value) or '('..value..')'
+      local function entry(item)
+        if item.missing then return 'F.lit(None).cast("double")' end
+        local raw=type(item.value)=='number' and numeric_literal(item.value) or literal(item.value,true)
+        return 'F.lit('..raw..')'
+      end
+      local rules,conditions={},{}
+      local simple=id=='PUT' and custom.input_type=='numeric'
       for _,rule in ipairs(spec.custom.rules) do
         local lo,hi=rule.low,rule.high
         local key=lo.missing and 'None' or tostring(lo.value)
+        local test
         if hi then
-          if lo.bound or hi.bound or lo.open or hi.open then return end
+          if lo.bound or hi.bound or lo.open or hi.open then simple=false end
           key='('..key..', '..tostring(hi.value)..')'
+          local lower=lo.bound and input..'.isNotNull()' or
+            '('..input..(lo.open and ' > ' or ' >= ')..entry(lo)..')'
+          local upper=hi.bound and input..'.isNotNull()' or
+            '('..input..(hi.open and ' < ' or ' <= ')..entry(hi)..')'
+          test=lower..' & '..upper
+        else
+          test=input..'.eqNullSafe('..entry(lo)..')'
         end
-        rules[#rules+1]=key..': '..literal(rule.label.value,true)
+        conditions[#conditions+1]='when('..test..', '..entry(rule.label)..')'
+        if simple then rules[#rules+1]=key..': '..literal(rule.label.value,true) end
       end
-      if spec.custom.other then rules[#rules+1]='...: '..literal(spec.custom.other.value,true) end
-      return python.call('SAS.put',{value,literal(spec.format_name),'rules={'..table.concat(rules,', ')..'}'})
+      if simple then
+        if custom.other then rules[#rules+1]='...: '..literal(custom.other.value,true) end
+        return python.call('SAS.put',{value,literal(spec.format_name),'rules={'..table.concat(rules,', ')..'}'})
+      end
+      local fallback=custom.other and entry(custom.other) or
+        custom.result_type=='numeric' and 'F.lit(None).cast("double")' or
+        'F.coalesce('..input..'.cast("string"), F.lit("."))'
+      if #conditions==0 then return fallback end
+      return 'F.'..table.concat(conditions,'.')..'.otherwise('..fallback..')'
     elseif id=='SAS_RESIZE' and spec and spec.binary then
       local value=emit(node.args[1],ctx,resolve)
       if value then return python.call('SAS.fixed_bytes',{value,tostring(spec.length)}) end
@@ -498,7 +545,7 @@ emit=function(node,ctx,resolve)
   elseif kind=='aggregate' and aggregates[node.function_id] then
     local fn=aggregates[node.function_id]
     if ctx.options.spark_fidelity~='idiomatic' and
-        (node.partition_by or node.distinct or node.sas_character_count or
+        (node.partition_by or node.distinct or node.sas_character_count or node.function_id=='NMISS' or
          fn=='stddev_samp' or fn=='var_samp' or fn=='median') then return end
     local value=node.star and 'F.lit(1)' or emit(node.args[1],ctx,resolve)
     if not value then return end
@@ -506,6 +553,7 @@ emit=function(node,ctx,resolve)
       local trimmed='F.rtrim('..value..')'
       value='F.when('..trimmed..' != F.lit(""), '..trimmed..')'
     end
+    if node.function_id=='NMISS' then value='F.when(('..value..').isNull(), 1)' end
     local over=''
     if node.partition_by then
       local keys=args_of(node.partition_by,ctx,resolve)
@@ -523,7 +571,12 @@ emit=function(node,ctx,resolve)
         local values='F.collect_set('..value..')'..over
         local sum='F.aggregate('..values..', F.lit(None).cast("double"), lambda s, x: F.coalesce(s, F.lit(0.0)) + x)'
         return fn=='avg' and 'F.try_divide('..sum..', F.size('..values..'))' or sum
-      else return end
+      else
+        local values='F.collect_set(('..value..').cast("double"))'..over
+        if fn=='median' then return 'SAS.array_median('..values..')' end
+        local variance='SAS.array_variance('..values..')'
+        return fn=='var_samp' and variance or 'F.sqrt('..variance..')'
+      end
     end
     return python.call('F.'..fn,{value})..over
   end

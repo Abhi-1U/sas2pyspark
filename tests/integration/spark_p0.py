@@ -34,6 +34,10 @@ local r=require('sas2pyspark').transpile(io.read('*a'), {
   dialect='pyspark',spark_lazy_work=true,
   schema_provider={src={{name='seq',type='numeric'},{name='id',type='numeric'},
     {name='code',type='character',length=8},{name='amount',type='numeric'}}},
+  transpose_domains={src={
+    id={{value=2,column_name='two'},{value=1,column_name='one'},{value=3,column_name='three'}},
+    code={{value='A',column_name='A.value'},{value='B',column_name='B_value'}},
+  }},
   observation_order={src={key='seq',stable=true,unique=true,source='metadata',sorted_by={'id'}}}
 })
 for _,d in ipairs(r.diagnostics) do io.stderr:write(d.code,' ',d.message,'\\n') end
@@ -80,8 +84,10 @@ quit;
 """
 
 
-def compile_job():
-    code = subprocess.check_output(["lua", "-e", LUA], input=SOURCE, text=True, cwd=ROOT)
+def compile_job(source=SOURCE, lazy=True):
+    options = "spark_profile='minio-delta',spark_fidelity='idiomatic',"
+    lua = LUA if lazy else LUA.replace("spark_lazy_work=true,", options)
+    code = subprocess.check_output(["lua", "-e", lua], input=source, text=True, cwd=ROOT)
     for token in ("spark.sql(", "F.expr(", ".selectExpr("):
         assert token not in code, code
     scope = {}
@@ -140,6 +146,55 @@ def verify(spark, run, directory):
     assert spark.read.format("delta").load(path).count() == 3
 
 
+def verify_transpose(spark):
+    schema = "seq double, id double, code string, amount double"
+    src = spark.createDataFrame([
+        (1., 1., "A", 10.), (2., 1., "A ", None), (3., 1., "B", 20.),
+        (4., 2., "B ", 40.), (5., 2., " ", 99.), (6., 2., None, 98.),
+    ], schema).repartition(2)
+    source = """
+    proc transpose data=src out=wide let name=metric; by id; id code; var amount seq; run;
+    """
+    run = compile_job(source)
+    wide = run(spark, inputs={"src": src})[0]["wide"]
+    assert wide.columns == ["id", "metric", "A.value", "B_value"], wide.columns
+    assert [tuple(r) for r in wide.orderBy("id", "metric").collect()] == [
+        (1., "amount", None, 20.), (1., "seq", 2., 3.),
+        (2., "amount", None, 40.), (2., "seq", None, 4.),
+    ]
+    assert "Python" not in wide._jdf.queryExecution().executedPlan().toString()
+
+    plain = "proc transpose data=src out=wide; id id; var code; run;"
+    run = compile_job(plain)
+    unique = spark.createDataFrame([(1., 1., "A", 10.), (2., 2., None, None), (3., None, "C", 0.)], schema)
+    result = run(spark, inputs={"src": unique})[0]["wide"]
+    assert result.columns == ["_NAME_", "two", "one", "three"]
+    assert tuple(result.first()) == ("code", " "*8, "A", " "*8)
+    assert not run(spark, inputs={"src": unique.limit(0)})[0]["wide"].collect()
+    assert not run(spark, inputs={"src": unique.filter("id is null")})[0]["wide"].collect()
+
+    sql = LUA.replace("r.sql.python", "r.sql.statements[1].sql")
+    reference_sql = subprocess.check_output(["lua", "-e", sql], input=plain, text=True, cwd=ROOT)
+    unique.createOrReplaceTempView("src")
+    expected = spark.sql(reference_sql).collect()
+    assert result.collect() == expected
+    compile_job(plain, lazy=False)(spark, partitions={})
+    assert spark.sql("DESCRIBE DETAIL wide").first().format == "delta"
+    assert spark.table("wide").collect() == expected
+
+    bad_inputs = [
+        (src.filter("id = 1"), "Duplicate PROC TRANSPOSE ID"),
+        (spark.createDataFrame([(1., 4., "A", 10.)], schema), "Unexpected PROC TRANSPOSE ID"),
+    ]
+    for data, message in bad_inputs:
+        try:
+            run(spark, inputs={"src": data})[0]["wide"].count()
+        except Exception as error:
+            assert message in str(error), error
+        else:
+            raise AssertionError(f"Missing runtime error for {message}")
+
+
 if __name__ == "__main__":
     run = compile_job()
     with TemporaryDirectory() as tmp:
@@ -154,6 +209,7 @@ if __name__ == "__main__":
         session.sparkContext.setLogLevel("ERROR")
         try:
             verify(session, run, tmp)
+            verify_transpose(session)
             print("Native procedures, windows and functions passed", session.version)
         finally:
             session.stop()

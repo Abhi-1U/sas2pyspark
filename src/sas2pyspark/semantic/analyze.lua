@@ -3296,7 +3296,7 @@ local function spark_sql_statement(st,ctx,noprint)
       end
       for aggregate in pairs(summaries) do
         local fn=aggregate.function_id
-        if aggregate.distinct and (fn=='STDDEV_SAMP' or fn=='VAR_SAMP') then
+        if not idiomatic and aggregate.distinct and (fn=='STDDEV_SAMP' or fn=='VAR_SAMP') then
           reject(aggregate,'SEM-SQL-REMERGE-DISTINCT','Remerge DISTINCT for STD and VAR is unsupported')
         end
         aggregate.partition_by=plan.group_by

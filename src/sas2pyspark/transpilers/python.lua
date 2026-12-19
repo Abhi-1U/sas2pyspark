@@ -173,6 +173,34 @@ function M.write(ctx,frame,name,quoted)
     ').mode("error").saveAsTable('..M.identifier(ctx.macro_parameters,'tables',name,quoted)..')'
 end
 
+function M.append(ctx,frame,name,quoted,schema)
+  local macros=ctx.macro_parameters
+  local lazy=macros and macros.lazy_work
+  local key=dataset_key(name)
+  if lazy and not key:find('.',1,true) then
+    local base=assert(lazy.sources[key],'Missing PROC APPEND BASE input')
+    local columns={}
+    for i,output in ipairs(schema.columns) do
+      local quoted=ctx.dialect.quote_identifier(output.name)
+      columns[i]='F.col('..M.literal(quoted)..').cast('..M.literal(output.spark_type:lower())..
+        ').alias('..M.literal(output.name)..')'
+    end
+    return M.output_call('minio-delta',M.call(M.call(base..'.select',columns)..'.unionByName',{frame}),name,macros)
+  end
+  local target=M.identifier(macros,'tables',name,lazy and key or name)
+  if ctx.options.spark_profile=='minio-delta' then
+    macros.append_runtime=true
+    local transaction='append_run_id + ":'..ctx.stage_step..'"'
+    local args={frame,target, 'txn_id='..transaction}
+    if lazy then
+      return assert(lazy.outputs[key])..' = '..M.call('io.append',args)
+    end
+    args[#args+1]='mode="append"'
+    return M.call('sas.write',args)
+  end
+  return frame..'.write.mode("append").insertInto('..M.identifier(macros,'tables',name,quoted)..')'
+end
+
 function M.emit(steps,clean,runtime,profile,macros,helpers,functions,patterns,temporary_views,native_columns)
   local lazy=macros and macros.lazy_work
   local deployment=profile=='minio-hive' or profile=='minio-delta'
@@ -215,6 +243,12 @@ function M.emit(steps,clean,runtime,profile,macros,helpers,functions,patterns,te
     local constant=parameter.name:upper()
     defaults[#defaults+1]=constant..': '..parameter.type..' = '..parameter.default
     signature[#signature+1]=parameter.name..': '..parameter.type..' = '..constant
+  end
+  local append=macros and macros.append_runtime
+  if append then
+    signature[#signature+1]='append_run_id=None'
+    checks[#checks+1]='    if not isinstance(append_run_id, str) or not append_run_id.strip():'
+    checks[#checks+1]='        raise ValueError("Delta PROC APPEND requires append_run_id")'
   end
   local block=#defaults>0 and '# Editable job defaults. CLI flags override them for one run.\n'..
     table.concat(defaults,'\n')..'\n\n\n' or ''
@@ -299,7 +333,7 @@ def create_session() -> SparkSession:
   end
   if macros and macros.identifiers then lines[1]='import re\n'..lines[1] end
   for _,check in ipairs(checks) do lines[#lines+1]=check end
-  if #parameters>0 then
+  if #parameters>0 or append then
     local bindings=macros.parameters
     local names={}
     -- Native MDY reads the date argument directly. Only SQL fallback and
@@ -399,13 +433,16 @@ def create_session() -> SparkSession:
     lines[#lines+1]='\n\n'..(clean and '# %% Command-line entry point (skip this cell in notebooks)\n' or '')..
       'if __name__ == "__main__":'
     local arguments='session'
-    if #parameters>0 or lazy then
+    if #parameters>0 or lazy or append then
       table.insert(lines,1,'import argparse')
       if lazy then table.insert(lines,1,'import json') end
       lines[#lines+1]='    parser = argparse.ArgumentParser(description="Run the generated SAS job")'
       if lazy then
         lines[#lines+1]='    parser.add_argument("--inputs", type=json.loads, help="JSON mapping of SAS inputs to Delta tables")'
         lines[#lines+1]='    parser.add_argument("--outputs", type=json.loads, help="JSON mapping of permanent outputs to Delta tables")'
+      end
+      if append then
+        lines[#lines+1]='    parser.add_argument("--append-run-id", required=True, help="Reuse the same ID on retry")'
       end
       for _,parameter in ipairs(parameters) do
         local name,typ=parameter.name,parameter.type

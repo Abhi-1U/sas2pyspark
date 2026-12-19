@@ -327,7 +327,13 @@ outputs through `SasSession.write`. Generated output replaces the entire
 target table, including when the result is empty. The writer checks the
 existing Delta schema and any declared partition layout. Each commit covers
 one table. Use a single writer per target with this profile. PROC APPEND in
-generated Delta jobs is deferred pending a replay policy.
+idiomatic Delta jobs appends to an existing table. For a persistent append,
+pass `append_run_id` to the generated `run` function or use
+`--append-run-id` when executing the generated Python file. Use a unique ID
+for each new logical run and reuse that ID with the same inputs and job on
+retry. Each append step uses a separate Delta transaction identifier. Keep
+the BASE table outside the job's replacement outputs. With lazy WORK,
+appending to a fixed WORK member uses a DataFrame union and needs no run ID.
 
 On Trino 474, configure a catalog with `connector.name=delta_lake`,
 `hive.metastore.uri`, `fs.native-s3.enabled=true`, and the S3 endpoint,
@@ -1038,7 +1044,7 @@ sorted observations uniquely.
 | Procedure | Spark output |
 | --- | --- |
 | SORT | `DATA=`, optional `OUT=`, ordinary `BY` or `BY _ALL_`, and stable `NODUPKEY`, `NODUP` or `NODUPRECS`. With a verified sequence, NODUPKEY keeps the first row per key. NODUP compares adjacent records in sorted order. Optional `DUPOUT=` stores removed observations. `TAGSORT` emits a warning. |
-| RANK | Native Spark ranking with BY groups, multiple numeric columns, four tie policies, descending order, GROUPS=, PERCENT, FRACTION and NPLUS1. |
+| RANK | Spark windows with BY groups, multiple numeric columns, four tie policies, descending order, GROUPS=, PERCENT, FRACTION and NPLUS1. |
 | MEANS and SUMMARY | Explicit `VAR` and `OUTPUT OUT=` with optional BY, CLASS, NWAY, and MISSING. Provide output names for N, NMISS, SUM, MEAN, MIN, MAX, STD, VAR, and MEDIAN. With no explicit output statistics, the table includes default statistics under `_STAT_`. The table includes `_TYPE_` and `_FREQ_`. |
 | FREQ | One one-way or two-way `TABLES` request with `OUT=`; COUNT and PERCENT, optional MISSING and cross-tab OUTPCT. |
 | TRANSPOSE | Explicit `VAR`, one `ID`, optional BY and LET. Supply the ordered ID domain with final output column names. Spark checks unknown IDs and duplicate IDs within each group. LET selects the last occurrence using the declared observation order. |
@@ -1056,6 +1062,26 @@ The procedure subset uses unformatted grouping keys for CLASS, FREQ, and
 TRANSPOSE ID. SAS options such as WEIGHT, FREQ weighting, multilabel formats,
 and APPEND FORCE receive diagnostics. [SAS PROC SORT duplicate behavior](https://support.sas.com/kb/1/566.html)
 
+Idiomatic PROC SQL uses Columns for aggregate NMISS and DISTINCT STD, VAR,
+and MEDIAN. DISTINCT statistics use the distinct values in each group or
+remerge partition. Character and numeric custom formats, including open
+ranges and LOW/HIGH endpoints, use Column conditions in DATA and PROC SQL.
+
+Validated conditional RETAIN updates and ordered state following MERGE can
+use DataFrame windows. Dynamic SAS array subscripts are checked at execution.
+Counted DO can fold typed state across nested iterations and capture rows at
+guarded OUTPUT sites. Each source observation accumulates its own snapshots,
+so large loops with many OUTPUT operations can require substantial memory.
+
+Idiomatic scalar calls use Spark expressions for DIVIDE, FUZZ, COMPFUZZ,
+NPV, COMPOUND, and the known-literal-rate forms of MORT and SAVING. Literal
+CONSTANT calls are resolved on the driver. Multibyte KSUBSTR, KINDEX,
+KINDEXC, KVERIFY, and supported literal KSCAN and KCOMPRESS options use
+Spark string operations. Rate solving in IRR and other specialized functions
+still uses the existing scalar kernels. Unsupported constructs such as
+DO WHILE, conditional LAG, and cross-observation writes to temporary arrays
+retain their compiler diagnostics.
+
 #### PROC RANK on Spark–Delta
 
 ```sas
@@ -1071,8 +1097,9 @@ region. Each variable has its own population. Missing values receive NULL
 and contribute to neither ranks nor denominators. Rows tied on a variable
 stay together, so some group numbers may be absent.
 
-The compiler emits native Spark SQL windows with an explicit `DATA=` source
-and a separate `OUT=` target. No Python UDF or prior physical sort is needed.
+The compiler emits PySpark DataFrame windows in idiomatic mode and Spark SQL
+windows in strict mode. Supply an explicit `DATA=` source and a separate
+`OUT=` target. No Python UDF or prior physical sort is needed.
 Ordinary `BY` values define the partitions. Trailing blanks in character
 keys are ignored. `BY NOTSORTED` is unsupported. Without `BY`, a global
 window can move the entire population to one Spark partition. Delta tables
@@ -1218,8 +1245,19 @@ Spark targets accept `TAGSORT` with the warning `SEM-SORT-TAGSORT`.
 Spark manages sort memory and disk spilling. The option leaves the generated
 sort unchanged and provides no guarantee about temporary storage.
 
-For PROC TRANSPOSE, give the Lua API a map keyed by normalized source dataset
-and ID column.
+Idiomatic PySpark compiles PROC TRANSPOSE to DataFrame aggregations and an
+observation-order window for LET. Supply `DATA=`, `OUT=`, one `ID`, and an
+explicit `VAR` list. All VAR columns must share a SAS type and character VAR
+columns must have the same length. Optional BY grouping uses the existing
+sort metadata rules. Spark excludes missing IDs and checks for undeclared
+nonmissing IDs when the job executes. Duplicate IDs within a BY group fail
+unless LET is specified with a verified observation order.
+
+The pivot schema is determined at compilation from the supplied ID values
+and output column names. Automatic ID discovery, formatted-ID naming, and
+multi-ID transposes are outside this subset. A wide ID domain increases the
+number of aggregate expressions and output columns. Give the Lua API a map
+keyed by normalized source dataset and ID column.
 
 ```lua
 transpose_domains = {

@@ -23,9 +23,9 @@
 local compiler=require('sas2pyspark')
 
 describe('Spark-Delta PROC RANK',function()
-  local function compile(header,body,tail)
+  local function compile(header,body,tail,fidelity)
     return compiler.transpile('proc rank data=src out=ranked '..header..'; '..body..' run; '..(tail or ''),{
-      dialect='pyspark',spark_profile='minio-delta',
+      dialect='pyspark',spark_profile='minio-delta',spark_fidelity=fidelity,
       schema_provider={src={{name='id',type='numeric'},{name='team',type='character',length=6},
         {name='score',type='numeric'},{name='other',type='numeric'}}}})
   end
@@ -59,6 +59,15 @@ describe('Spark-Delta PROC RANK',function()
     assert.matches('DENSE_RANK()',sql,1,true)
     assert.matches('MAX(',sql,1,true)
     assert.is_nil(sql:find('COUNT(DISTINCT',1,true))
+  end)
+  it('emits idiomatic DataFrame windows and retains the strict SQL path',function()
+    local body='by team; var score; ranks r;'
+    local native=compile('ties=dense fraction',body,nil,'idiomatic').sql.python
+    assert.matches('F.dense_rank().over(',native,1,true)
+    assert.matches('F.max(',native,1,true)
+    assert.is_nil(native:find('spark.sql(',1,true))
+    local strict=compile('ties=dense fraction',body,nil,'strict').sql.python
+    assert.matches('spark.sql(',strict,1,true)
   end)
   it('rejects ambiguous options, bad variable lists and output collisions',function()
     for _,bad in ipairs{'groups=0','groups=-1','groups=1.5','ties=average','ties=low ties=high',
