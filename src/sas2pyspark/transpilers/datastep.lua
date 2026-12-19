@@ -1058,6 +1058,12 @@ local function counted_loop_expression(p,n,base)
     return walk_expression(expression,function(e)
       if e.kind~='call' or not runtime.specs[e.function_id] or runtime.native[e.function_id] or
           e.resolved_signature and e.resolved_signature.character_native then return true end
+      if p.ctx.options and p.ctx.options.spark_fidelity=='idiomatic' and
+          p.ctx.options.spark_output_policy~='replace' and
+          require('sas2pyspark.transpilers.column_capabilities').column_fold(e) then
+        p.ctx.requires_column_fold=true
+        return true
+      end
       p:err('SPARK-DO-UDF','Python SAS runtime calls inside a counted DO fold require a native Spark expression',e)
       return false
     end)

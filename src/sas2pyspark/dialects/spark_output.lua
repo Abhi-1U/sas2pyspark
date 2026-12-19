@@ -44,6 +44,11 @@ local function format_kind(format,fidelity)
   return name and format_kinds[name]
 end
 
+-- SAS stores digests as character variables, but Spark must compare raw bytes.
+function M.is_text(typ)
+  return typ.kind=='character' and typ.semantic_kind~='digest'
+end
+
 function M.map_column(column,fidelity)
   local sas={type=column.type,length=column.length,label=column.label,format=column.format,informat=column.informat}
   if column.type=='numeric' then

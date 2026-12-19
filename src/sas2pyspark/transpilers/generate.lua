@@ -418,6 +418,7 @@ function M.emit(ir, ctx)
       tables={schema}
       emission_context=setmetatable({stage_step=index},{__index=ctx})
     end
+    emission_context.requires_column_fold=false
     emission_context.macro_parameters=bundle.macro_parameters
     if graph.source_kind=='data_step' then
       result,issues=data.emit(graph,emission_context)
@@ -494,6 +495,7 @@ function M.emit(ir, ctx)
       bundle.statements[#bundle.statements+1]=stmt
     end
     if python_steps then
+      if ctx.options.spark_fidelity=='idiomatic' then emission_context.udf_candidates={} end
       local operation=root and (root.procedure or root.input and root.input.procedure)
       if root and root.input and root.input.kind=='Procedure' then operation=root.input.plan.procedure_name or operation end
       local line=graph.origin.span.start_line
@@ -583,6 +585,10 @@ function M.emit(ir, ctx)
           bundle.macro_helpers[name]=helper
         end
       end
+      if emission_context.requires_column_fold and (not native or table.concat(native,'\n'):find('F.expr(',1,true)) then
+        return nil,{{code='SPARK-DO-UDF',severity='error',span=graph.origin.span,
+          message='Counted DO requires a complete native DataFrame fold for these functions'}}
+      end
       -- A failed DataFrame attempt may have registered names before falling
       -- back to static SQL. Do not expose a partial override across steps.
       if names and not native then
@@ -599,6 +605,26 @@ function M.emit(ir, ctx)
       local warnings={}
       for code,message in pairs(graph.warnings or {}) do
         warnings[#warnings+1]='# WARNING '..code..' '..message:gsub('[\r\n]',' ')
+      end
+      if emission_context.udf_candidates then
+        -- Discard candidates from abandoned emission paths and pruned assignments.
+        local code=table.concat(native or {},'\n')..'\n'..(frame or '')
+        local used={}
+        for kernel,id in pairs(emission_context.udf_candidates) do
+          if code:find('SAS.'..kernel..'(',1,true) or code:find('sasrt_'..kernel,1,true) then used[id]=true end
+        end
+        if not native then
+          for j=first,#bundle.statements do
+            for kernel in bundle.statements[j].sql:gmatch('sasrt_([%w_]+)%(') do used[kernel:upper()]=true end
+          end
+        end
+        local ids={}
+        for id in pairs(used) do ids[#ids+1]=id end
+        table.sort(ids)
+        if #ids>0 then
+          warnings[#warnings+1]='# WARNING SAS-UDF-001 Python UDF execution possible for '..table.concat(ids,', ')..
+            '. Review the Spark physical plan for high-volume inputs.'
+        end
       end
       table.sort(warnings)
       python_steps[index]={first=first,last=#bundle.statements,root=root,label=label,names=names,

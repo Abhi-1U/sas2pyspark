@@ -30,11 +30,12 @@ from pyspark.sql.types import ArrayType, DoubleType, StructField, StructType
 from ._columns import char_pad, number
 
 
-def align_column_schema(frames, *, character=None, numeric=(), dates=(), datetimes=(), resize=None,
+def align_column_schema(frames, *, character=None, numeric=(), dates=(), datetimes=(), binary=(), resize=None,
                         positional=False):
     """Stack inputs, preserving duplicates. SET matches by name and SQL UNION ALL
     matches by position using the first SELECT's names.
 
+    Binary columns retain their exact bytes and use typed NULL for absent fields.
     Character widths are in bytes. Only inputs listed in resize (by zero-based
     position) need width conversion. Spark dates and timestamps use SAS units
     in the resulting DOUBLE columns. Already aligned frames need no projection.
@@ -45,7 +46,7 @@ def align_column_schema(frames, *, character=None, numeric=(), dates=(), datetim
     character = character or {}
     resize = resize or {}
     targets = {}
-    for kind, names in (("string", character), ("double", numeric),
+    for kind, names in (("string", character), ("double", numeric), ("binary", binary),
                         ("date", dates), ("datetime", datetimes)):
         for name in names:
             key = name.lower()
@@ -78,16 +79,16 @@ def align_column_schema(frames, *, character=None, numeric=(), dates=(), datetim
         changes = {}
         for key, (name, kind) in order.items():
             field = fields.get(key)
-            target = "string" if kind == "string" else "double"
+            target = kind if kind in ("string", "binary") else "double"
             if field is None:
-                missing = F.lit(" " * character[name]) if kind == "string" else F.lit(None).cast("double")
+                missing = F.lit(" " * character[name]) if kind == "string" else F.lit(None).cast(target)
                 changes[key] = missing.alias(name)
                 continue
             actual = field.dataType.typeName()
             if actual == target and field.name == name and name not in widths:
                 continue
             value = ref(field.name)
-            if name in widths:
+            if name in widths and kind == "string":
                 value = char_pad(value, character[name])
             elif kind == "date" and actual == "date":
                 value = F.datediff(value, F.lit("1960-01-01")).cast("double")

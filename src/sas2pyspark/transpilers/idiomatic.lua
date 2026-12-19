@@ -61,14 +61,14 @@ end
 function M.align_columns(frames,columns,options)
   options=options or {}
   local resize=options.resize
-  local groups={character={},numeric={},dates={},datetimes={}}
+  local groups={character={},numeric={},dates={},datetimes={},binary={}}
   for _,field in ipairs(columns) do
-    if field.spark_type=='BINARY' then return end
     local sas=field.sas
     local temporal=sas.temporal and sas.temporal.kind
     local value=(options.identifier or lit)(field.name)
     local group=groups.numeric
-    if sas.type=='character' then
+    if field.spark_type=='BINARY' then group=groups.binary
+    elseif sas.type=='character' then
       group=groups.character
       value=value..': '..sas.length
     elseif temporal=='date' then group=groups.dates
@@ -77,7 +77,7 @@ function M.align_columns(frames,columns,options)
   end
   local args={type(frames)=='table' and collection(frames) or frames}
   if options.positional then args[#args+1]='positional=True' end
-  for _,key in ipairs{'character','numeric','dates','datetimes'} do
+  for _,key in ipairs{'character','numeric','dates','datetimes','binary'} do
     if #groups[key]>0 then args[#args+1]=key..'='..collection(groups[key],key=='character') end
   end
   if resize and #resize>0 then args[#args+1]='resize='..collection(resize,true) end

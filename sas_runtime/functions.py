@@ -42,6 +42,10 @@ from .intervals import intck, intnx
 from ._scalar import PUBLIC as _PUBLIC, register_sql, strict_errors
 from . import calendar as _calendar, characters as _characters, numeric as _numeric, prx as _prx
 from .prx import prxparse
+from .characters import findc as scalar_findc
+from .native_text import (propcase, propcase as kpropcase, translate, translate as ktranslate,
+                          repeat, verify, indexc, findc, indexw, findw, count, countc)
+from .native_calendar import yyq, datejul, juldate, juldate7, week, datdif, yrdif, nwkdom, holiday
 from .dataframe import (
     align_column_schema, array_index, assert_unique, do_final, do_fold, do_rows,
     do_sequence, finite, with_running_state,
@@ -867,12 +871,45 @@ def char_fit(value, width):
     return F.when(F.octet_length(source) <= _number(width), source).otherwise(F.lit(""))
 
 
+def prxparse_compiled(number, expression):
+    if isinstance(expression, str):
+        compiled, _ = _prx._compiled(expression, expression.startswith("s/"))
+        if compiled is not None:
+            return _column(number).cast("double")
+    return _prx.prxparse_compiled(number, expression)
+
+
+def _spark_pattern(expression, substitution=False):
+    """Share validation with the scalar implementation. Keep dialect-specific syntax there."""
+    if not isinstance(expression, str):
+        return None
+    compiled, replacement = _prx._compiled(expression, substitution)
+    if compiled is None:
+        return None
+    pattern = compiled.pattern
+    if (not pattern or "(?" in pattern or "&&" in pattern or compiled.flags & (re.X | re.M)
+            or pattern.count("[") != pattern.count("]") or re.search(r"\[[^\]]*\[", pattern)
+            or re.search(r"\{(?!\d+(?:,\d*)?\})", pattern)
+            or (substitution and compiled.match(""))
+            or re.search(r"\\(?![dDsSwW./+*?^$(){}\[\]|\\-])", pattern)):
+        return None
+    flags = ("i" if compiled.flags & re.I else "") + ("s" if compiled.flags & re.S else "")
+    # UNIX_LINES restricts dot and end anchors to LF, as in the scalar kernel.
+    return "(?d" + flags + ":" + pattern + ")", replacement, compiled.groups
+
+
 def prxmatch(expression, source):
     if isinstance(expression, str):
         literal = re.fullmatch(r"m?/([a-zA-Z0-9_ ]+)/", expression)
         if literal:
             return index(source, literal[1])
-    return _prx.prxmatch(expression, source)
+    parsed = _spark_pattern(expression)
+    if parsed is None:
+        return _prx.prxmatch(expression, source)
+    pattern = parsed[0]
+    text = _text(source)
+    prefix = F.regexp_extract(text, r"\A((?s:.*?))(?=" + pattern + ")", 1)
+    return F.when(text.rlike(pattern), F.octet_length(prefix) + 1).otherwise(0).cast("double")
 
 
 def prxchange(expression, times, source):
@@ -880,7 +917,28 @@ def prxchange(expression, times, source):
         literal = re.fullmatch(r"s/([a-zA-Z0-9_ ]+)/([a-zA-Z0-9_ ]*)/", expression)
         if literal:
             return transtrn(source, literal[1], literal[2])
-    return _prx.prxchange(expression, times, source)
+    parsed = _spark_pattern(expression, True)
+    if parsed is None or isinstance(times, Column) or times not in (-1, 0, 1):
+        return _prx.prxchange(expression, times, source)
+    pattern, replacement, groups = parsed
+    if re.search(r"\\|\$(?![1-9](?!\d))", replacement):
+        return _prx.prxchange(expression, times, source)
+    if times == 1 and groups >= 9 and replacement[:1].isdigit():
+        return _prx.prxchange(expression, times, source)
+    if times == 0:
+        return _text(source)
+    # A single anchored match preserves the prefix and all subsequent matches.
+    shift = 1 if times == 1 else 0
+
+    def group(match):
+        n = builtins.int(match[1])
+        return "$" + str(n + shift) if n <= groups else ""
+
+    replacement = re.sub(r"\$([1-9])", group, replacement)
+    if shift:
+        pattern = r"\A((?s:.*?))" + pattern
+        replacement = "$1" + replacement
+    return F.regexp_replace(_text(source), pattern, replacement)
 
 
 def rand(distribution, *args):

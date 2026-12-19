@@ -462,12 +462,21 @@ end
 -- after ranking so that KEEP, DROP and RENAME cannot affect record identity.
 function M.key_dataframe(plan,ctx,tables)
   local opts=ctx.options
-  if opts.spark_fidelity~='idiomatic' or not opts.spark_native_inputs or
+  if opts.spark_fidelity~='idiomatic' or
       (plan.target.mode=='replace' and opts.spark_profile~='minio-delta') then return end
   local py=require('sas2pyspark.transpilers.python')
   local function col(name) return 'F.col('..py.literal(ctx.dialect.quote_identifier(name))..')' end
-  local function normalized(name,character)
+  local is_text=require('sas2pyspark.dialects.spark_output').is_text
+  local function input(name)
     local value=col(name)
+    if not opts.spark_native_inputs then
+      local kind=plan.input_types[name:lower()]
+      value=value..'.cast('..py.literal(kind=='character' and 'string' or kind=='binary' and 'binary' or 'double')..')'
+    end
+    return value
+  end
+  local function normalized(name,character)
+    local value=input(name)
     if character then return 'F.rtrim(F.coalesce('..value..', F.lit("")))' end
     return value
   end
@@ -481,9 +490,10 @@ function M.key_dataframe(plan,ctx,tables)
   for i,key in ipairs(plan.by) do
     if key.expr or key.partition_expr or key.missing and key.missing.rank_expr then return end
     local name=key.column.raw
-    local value=normalized(name,key.character_length)
+    local text_key=key.character_length and (not key.partition_type or is_text(key.partition_type))
+    local value=normalized(name,text_key)
     order[i]=ordered(value,key)
-    if simple and key.character_length then
+    if simple and (text_key or not opts.spark_native_inputs) then
       local helper=plan.window_column..string.rep('_',i)
       while used[helper] do helper=helper..'_' end
       used[helper]=true
@@ -498,10 +508,10 @@ function M.key_dataframe(plan,ctx,tables)
     local fields,project={},#branch.columns~=plan.input_width
     for i,c in ipairs(branch.columns) do
       local value=col(c.raw)
-      if not plan.unordered_key then
+      if not plan.unordered_key or not opts.spark_native_inputs then
         value=value..'.cast('..py.literal(tables[index].columns[i].spark_type:lower())..')'
       end
-      if c.raw~=c.alias or not plan.unordered_key then
+      if c.raw~=c.alias or not plan.unordered_key or not opts.spark_native_inputs then
         project=true
         value=value..'.alias('..py.literal(c.alias)..')'
       end
@@ -518,10 +528,10 @@ function M.key_dataframe(plan,ctx,tables)
   elseif plan.nodupkey or plan.record_columns then
     local ties={}
     if plan.unordered_key then
-      for i,name in ipairs(plan.tie_columns) do ties[i]=col(name) end
+      for i,name in ipairs(plan.tie_columns) do ties[i]=input(name) end
     else
       for i,key in ipairs(plan.stable_sequence.order_by) do
-        ties[i]=ordered(normalized(key.column.raw,key.character_length),key)
+        ties[i]=ordered(normalized(key.column.raw,key.character_length and (not key.partition_type or is_text(key.partition_type))),key)
       end
     end
     local rank=py.literal(plan.window_column)
@@ -529,7 +539,7 @@ function M.key_dataframe(plan,ctx,tables)
     local flag='F.row_number().over(survivors)'
     if plan.record_columns then
       local record={}
-      for i,c in ipairs(plan.record_columns) do record[i]=normalized(c.raw,c.type.kind=='character') end
+      for i,c in ipairs(plan.record_columns) do record[i]=normalized(c.raw,is_text(c.type)) end
       lines[#lines+1]='record = '..py.call('F.struct',record)
       -- A struct of null fields is non-null, unlike LAG on the first row.
       flag='record.eqNullSafe(F.lag(record).over(survivors))'

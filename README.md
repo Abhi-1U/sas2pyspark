@@ -179,6 +179,35 @@ at its OUTPUT statement. Spark does not guarantee global row order on read.
 The shared expression renderer uses the same runtime helpers in DATA steps
 and PROC SQL. Literal SCAN and COUNTW delimiters, INDEX, common FIND forms,
 byte-position searches and calendar intervals can use native Spark expressions.
+In idiomatic mode, `PROPCASE`, `TRANSLATE`, their K variants, `REPEAT`,
+`VERIFY`, `INDEXC` and common `INDEXW`, `FINDW`, `FINDC`, scalar `COUNT`
+and `COUNTC` calls build Spark Columns. Byte searches count UTF-8 bytes.
+Word searches with start offsets, backward searches or quoted-word rules
+can still use Python. A literal `PRXPARSE` handle is validated on the driver.
+Common literal `PRXMATCH` and `PRXCHANGE` patterns use Spark matching,
+including first-match and replace-all substitutions. Keep patterns portable
+between Java and Python. More complex patterns can require scalar evaluation.
+
+Calendar Column builders cover `YYQ`, `DATEJUL`, `JULDATE`, `JULDATE7`, `WEEK`,
+`NWKDOM`, `DATDIF`, literal-basis `YRDIF` and common named holidays. Dynamic
+holiday names and Easter use the scalar calendar implementation.
+
+Counted DO loops use the same function checks as the warning generator.
+For example, `PROPCASE`, `COUNTC`, simple `FINDW`, `WEEK` and literal
+`PRXMATCH` can run inside a Spark fold. A Python-dependent call in a fold
+produces `SPARK-DO-UDF`. A macro supplying a literal interval is a driver
+parameter, while an interval read from a column can require Python.
+
+Raw digest keys stay binary through PROC FREQ, PROC SORT and positional
+UNION operations. Grouped expressions that reuse a BY key name receive a
+private aggregate name until the final projection restores the output alias.
+
+Generated `# WARNING SAS-UDF-001` comments identify functions that may use
+Python in a step. These comments are static hints. Check the resulting
+DataFrame with `df.explain("formatted")` for `BatchEvalPython` or
+`ArrowEvalPython` when reviewing performance. Deploy the matching
+`sas_runtime` package with generated jobs.
+
 Dynamic interval names, complex word modifiers, regex handles and other
 specialized functions can use Python kernels. A generated DataFrame call
 alone does not guarantee a JVM-only execution plan. Other plans can still use
@@ -670,7 +699,7 @@ converted to SAS days and seconds using the Spark session time zone.
 Input options such as WHERE run before alignment. Use SAS numeric time units
 when a filter depends on those units.
 
-In idiomatic native mode, PROC SQL appends such as
+In idiomatic mode, PROC SQL appends such as
 `SELECT * FROM ORDER.NORTH UNION ALL SELECT * FROM ORDER.SOUTH` use the
 same helper with `positional=True`. The first SELECT supplies the output
 names. Later SELECTs match by position, even when aliases differ. Each
@@ -678,7 +707,19 @@ branch must have the same number of columns with compatible types.
 Filters, joins and expressions run before alignment. `UNION ALL` keeps
 duplicates. Each `UNION` normalizes character widths and applies
 `.distinct()` at that boundary, so a later `UNION ALL` can reintroduce
-duplicates. Unsupported DataFrame expressions can still use Spark SQL.
+duplicates. With `--no-spark-native-inputs`, UNION branches project the
+declared columns and align types at runtime. PROC SORT also casts keys and
+projects the declared output schema in this mode.
+
+A trailing ORDER BY sorts the combined UNION result using the first SELECT's
+output names. Idiomatic queries can order by arithmetic, functions, aggregate
+expressions and non-selected keys. Temporary ordering columns are removed
+before returning the result. With DISTINCT and non-selected ordering keys,
+`SAS-ORDER-003` flags that the first sorted occurrence of each projected
+tuple determines its position. Review this rule when duplicate outputs have
+different sort values. The write-order policy still applies to CREATE TABLE.
+Use an explicit ORDER BY on reads that require ordered Delta results.
+Unsupported DataFrame expressions can still use Spark SQL.
 
 For a single SET input, idiomatic mode treats an unconditional
 `ID = INPUT(ID,8.);` as a replacement of the character column with a
@@ -726,6 +767,10 @@ work.orders,order_id|quantity,order_id
 These are trusted facts. A unique key alone does not define observation
 order. Keep the existing `sequence` and `sorted_by` metadata where positional
 logic requires it. Never infer non-nullness from a sample.
+
+Run `PYTHONPATH=. python3 tests/integration/spark_binary_groups.py` with
+Lua, PySpark and Delta Lake to check binary keys, Delta round trips, grouped
+aliases and counted loops.
 
 Run `PYTHONPATH=. python3 tests/integration/spark_idiomatic.py` on a machine
 with Lua and PySpark to compare the two modes on seed rows, duplicates,
@@ -1640,8 +1685,8 @@ For a variable-length record, `data _null_; set src; put s $varying32. n; run;`
 returns a query DataFrame with one string column named `line`. The compiler
 supports one final [formatted PUT](https://support.sas.com/documentation/cdl/en/lrdict/64316/HTML/default/a000193609.htm)
 of this form. File output, pointer controls and scalar PUT calls with
-`$VARYING` are unsupported. The corresponding Column builder is
-`S.varying(F.col("s"), F.col("n"), 32)`. Lengths are clamped to the field
+`$VARYING` are unsupported. Idiomatic output uses the Column builder
+`SAS.varying(F.col("s"), F.col("n"), 32)`. Lengths are clamped to the field
 width in UTF-8 bytes. Supply lengths on character boundaries.
 
 `ANYDTDTE32.` accepts compact and separated numeric dates, English abbreviated
@@ -1737,7 +1782,8 @@ run;
 ```
 
 * `CALL SORTC` sorts distinct mutable character variables using their original
-  values. Retained targets are unsupported. In Python, `S.sortc(a,b)` returns
+  values. Idiomatic output uses Spark array sorting and zero-based element
+  access. Retained targets are unsupported. In Python, `S.sortc(a,b)` returns
   an array Column. Select its elements to assign the results together.
   `SCANQ` enables quoted words and `NLITERAL` quotes nonstandard SAS names.
 * `VNAME`, `VLABEL` and `VVALUE` use variable references. Labels may come from

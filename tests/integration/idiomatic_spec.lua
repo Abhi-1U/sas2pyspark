@@ -924,16 +924,15 @@ describe('Idiomatic PROC SQL UNION ALL',function()
     assert.matches('.alias("next_id")',job,1,true)
   end)
 
-  it('preserves distinct boundaries and leaves strict mode and native opt-out on SQL',function()
+  it('preserves distinct boundaries and projects explicit columns on native opt-out',function()
     local mixed=generate((sql:gsub('union all','union',1)),'idiomatic')
     assert.matches('.distinct()',mixed,1,true)
     assert.is_nil(mixed:find('spark.sql(',1,true))
-    for _,job in ipairs{
-      generate(sql,'strict'),
-      generate(sql,'idiomatic',{spark_native_inputs=false}),
-    } do
-      assert.is_nil(job:find('SAS.align_column_schema(',1,true))
-    end
+    assert.is_nil(generate(sql,'strict'):find('SAS.align_column_schema(',1,true))
+    local projected=generate(sql,'idiomatic',{spark_native_inputs=false})
+    assert.matches('SAS.align_column_schema(',projected,1,true)
+    assert.matches('.select(',projected,1,true)
+    assert.is_nil(projected:find('spark.sql(',1,true))
   end)
 end)
 
@@ -1372,6 +1371,84 @@ describe('Idiomatic shared expressions and procedure outputs',function()
     return code
   end
 
+  it('orders projected keys in displayed and persisted results without SQL',function()
+    for _,target in ipairs{'','create table dst as '} do
+      local code=job('proc sql; '..target..'select id from orders order by id desc;quit;',
+        {spark_lazy_work=true,spark_native_inputs=true,spark_write_order='preserve'})
+      assert.matches('.orderBy(',code,1,true)
+      assert.matches('.desc_nulls_last()',code,1,true)
+    end
+  end)
+
+  it('keeps distinct remerge statistics with calculated HAVING in DataFrames',function()
+    for _,stat in ipairs{'nmiss','std','median','var','count'} do
+      local code=job('proc sql; create table dst as select id,amount,'..stat..
+        '(distinct amount) as stat from orders group by id having calculated stat>0;quit;')
+      assert.matches('.filter(',code,1,true)
+    end
+  end)
+
+  it('combines nested counted loops with multiple snapshots and dynamic reads',function()
+    local code=job([[
+      data dst; set orders; array vals[2] id amount;
+        do i=1 to 2; do j=1 to i;
+          x=vals[i]; output; x=x+j; output;
+        end; end;
+      run;]])
+    assert.matches('SAS.array_index(',code,1,true)
+    assert.matches('SAS.do_fold(',code,1,true)
+  end)
+
+  it('binds trailing UNION sort expressions to the combined output',function()
+    for _,native in ipairs{true,false} do
+      for _,op in ipairs{'union','union all'} do
+        local code=job('proc sql;select id as k from orders '..op..
+          ' select amount from orders order by abs(k) desc,k+1;quit;',
+          {spark_lazy_work=true,spark_native_inputs=native})
+        local aligned=assert(code:find('positional=True',1,true))
+        local sorted=assert(code:find('.orderBy(',1,true))
+        assert.is_true(sorted>aligned)
+        assert.equals(1,select(2,code:gsub('%.orderBy%(','')))
+        assert.matches('.desc_nulls_last()',code,1,true)
+      end
+    end
+  end)
+
+  it('handles hidden ordering keys, DISTINCT and aggregate order expressions',function()
+    local code=job([[
+      proc sql;
+        select distinct id as __sas_order_1 from orders order by amount;
+        select id,sum(amount) as total from orders group by id order by sum(amount) desc;
+        select id from orders group by id order by max(amount);
+        create table dst as select id from orders order by abs(amount);
+      quit;]],{spark_lazy_work=true,spark_write_order='preserve'})
+    assert.matches('F.row_number()',code,1,true)
+    assert.matches('__sas_order_1_',code,1,true)
+    assert.matches('WARNING SAS-ORDER-003',code,1,true)
+    assert.matches('F.col("total").desc_nulls_last()',code,1,true)
+    assert.matches('F.max(',code,1,true)
+    assert.matches('.drop(',code,1,true)
+  end)
+
+  it('uses native character sorting and byte-width PUT',function()
+    local code=job([[
+      data chars;set orders;a=put(id,best12.);b=put(amount,best12.);call sortc(of a b);run;
+      data _null_;set chars;put a $varying8. id;run;]])
+    assert.matches('F.sort_array(',code,1,true)
+    assert.matches('F.get(',code,1,true)
+    assert.matches('SAS.varying(',code,1,true)
+  end)
+
+  it('keeps typed SORT projections and shared DUPOUT without native inputs',function()
+    local code=job([[
+      proc sort data=orders out=dst(rename=(amount=amt)) nodupkey dupout=dups;
+        by descending id;run;]],{spark_lazy_work=true,spark_native_inputs=false})
+    assert.matches('Window.partitionBy(',code,1,true)
+    assert.matches('.cast("double")',code,1,true)
+    assert.matches('.alias("amt")',code,1,true)
+    assert.matches('SAS-ORDER-001',code,1,true)
+  end)
+
   it('shares word and calendar helpers between DATA assignments, joins and filters',function()
     local code=job([[
       data tagged;set orders; text=put(amount,best12.);
@@ -1424,6 +1501,166 @@ describe('Idiomatic shared expressions and procedure outputs',function()
           'rows.groupBy(', 'F.explode(', 'Window.partitionBy(', 'PCT_ROW', 'PCT_COL'} do
         assert.matches(part,code,1,true)
       end
+    end
+  end)
+end)
+
+describe('Idiomatic scalar execution',function()
+  local function render(body)
+    return generate(body,'idiomatic',{spark_lazy_work=true})
+  end
+
+  it('passes literal search options, holidays and PRX counts to native helpers',function()
+    local code=render([[
+      data chars;set orders;s=put(id,best12.);
+        x=propcase(s,"-");y=translate(s,"ab","AB");z=findc(s,"a","ib");
+        w=countc(s,"a","i");u=verify(s,"ab");h=holiday("Christmas",id);
+        changed=prxchange("s/([a-z]+)/x/i",1,s);run;
+      proc sql;select indexw(s,"ab"),findw(s,"ab"," ","i"),week(id,"v"),
+        yrdif(id,amount,"ACT/ACT"),prxmatch("/[a-z]+/i",s) from chars;quit;]])
+    for _,part in ipairs{'SAS.propcase(', 'SAS.translate(', 'SAS.findc(', 'SAS.verify(',
+        'SAS.countc(', 'SAS.holiday("Christmas",','SAS.prxchange("s/([a-z]+)/x/i", 1,',
+        'SAS.indexw(', 'SAS.findw(', 'SAS.week(', 'SAS.yrdif(', 'SAS.prxmatch('} do
+      assert.matches(part,code,1,true)
+    end
+    for _,part in ipairs{'SAS-UDF-001','spark.sql(', 'F.expr(', 'F.call_udf('} do
+      assert.is_nil(code:find(part,1,true),code)
+    end
+  end)
+
+  it('deduplicates UDF warnings per step and leaves native steps clean',function()
+    local code=render([[
+      data a;set orders;x=gamma(amount);y=gamma(id);z=airy(id);run;
+      data b;set a;w=week(id);run;
+      proc sql;select irr(id,amount,id) as rate from b;quit;]])
+    assert.equals(2,select(2,code:gsub('WARNING SAS%-UDF%-001','')))
+    assert.matches('execution possible for AIRY, GAMMA.',code,1,true)
+    assert.matches('execution possible for IRR.',code,1,true)
+  end)
+
+  it('flags dynamic modifiers and handle-based PRX calls',function()
+    local code=render([[
+      data a;set orders;s=put(id,best12.);p=prxparse("/a/");
+        m=prxmatch(p,s);pos=findc(s,"a",s);day=holiday(s,id);run;]])
+    assert.matches('SAS.scalar_findc(',code,1,true)
+    assert.matches('F.call_udf(',code,1,true)
+    assert.matches('execution possible for FINDC, HOLIDAY, PRXMATCH.',code,1,true)
+  end)
+end)
+
+describe('Idiomatic grouped and binary output controls',function()
+  local function native_job(source,options)
+    local code=generate(source,'idiomatic',options or {spark_lazy_work=true})
+    for _,token in ipairs{'spark.sql(','.selectExpr(','F.expr('} do
+      assert.is_nil(code:find(token,1,true),code)
+    end
+    return code
+  end
+
+  it('keeps grouped calculations with distinct output names native across write policies',function()
+    for _,policy in ipairs{'skip','preserve'} do
+      local code=native_job([[
+        proc sql;create table dst as select id+1 as next_id,sum(amount) as total
+          from orders group by id order by next_id;quit;]],
+        {spark_lazy_work=true,spark_write_order=policy})
+      assert.matches('.groupBy(',code,1,true)
+      assert.matches('F.sum(',code,1,true)
+    end
+  end)
+
+  it('projects raw digest columns through an ordinary SELECT',function()
+    local code=native_job([[
+      data a;set orders;code=put(id,z8.);run;
+      proc sql;create table dst as select md5(code) as d1,sha256(code) as d2 from a;quit;]])
+    assert.matches('SAS.md5(',code,1,true)
+    assert.matches('SAS.sha256(',code,1,true)
+  end)
+
+  it('aligns formatted hex strings in both set operations',function()
+    for _,op in ipairs{'union','union all'} do
+      local code=native_job([[
+        data a;set orders;code=put(id,z8.);run;
+        proc sql;create table dst as select put(md5(code),$hex32.) as digest from a ]]..
+        op..[[ select put(md5(code),$hex32.) as other from a;quit;]])
+      assert.matches('SAS.align_column_schema(',code,1,true)
+    end
+  end)
+end)
+
+describe('Idiomatic binary keys, grouped aliases and loop capabilities',function()
+  local function compile(body)
+    return compiler.transpile('data a; set orders; code=put(id,z8.); k=md5(code); run; '..body,
+      {dialect='pyspark',schema_provider=schema,spark_fidelity='idiomatic',
+       spark_lazy_work=true,spark_write_order='preserve'})
+  end
+
+  local function native(body)
+    local result=compile(body)
+    assert.is_true(result.ok,result.diagnostics[1] and result.diagnostics[1].message)
+    local code=result.sql.python
+    for _,token in ipairs{'spark.sql(','.selectExpr(','F.expr(','F.call_udf(','SAS-UDF-001'} do
+      assert.is_nil(code:find(token,1,true),code)
+    end
+    return code
+  end
+
+  it('aligns positional digest columns without text conversion',function()
+    for _,op in ipairs{'union','union all'} do
+      local code=native('proc sql; select k from a '..op..' select md5(code) as other from a order by k; quit;')
+      assert.matches('binary=["k"]',code,1,true)
+    end
+  end)
+
+  it('uses raw byte keys for FREQ and ordered SORT',function()
+    local code=native('proc freq data=a; tables k / out=f; run; proc sort data=a out=b; by descending k; run;')
+    assert.matches('.groupBy(',code,1,true)
+    assert.matches('.orderBy(',code,1,true)
+    assert.is_nil(code:find('F.rtrim(F.coalesce(F.col("k")',1,true))
+  end)
+
+  it('reserves grouped keys and user aliases before naming aggregates',function()
+    local code=native([[proc sql;select sum(amount) as ID,count(*) as __sas_agg_1 from a
+      group by id having sum(amount)>0 order by ID;quit;]])
+    assert.matches('.alias("ID")',code,1,true)
+    assert.matches('.alias("__sas_agg_1")',code,1,true)
+    assert.matches('__sas_agg_1_',code,1,true)
+  end)
+
+  it('allows native Column helpers in counted loops with output',function()
+    local code=native([[data dst; set a; do i=1 to 2;
+      title=propcase(code);hits=countc(code,"a");pos=findw(code,"a");
+      wk=week(amount);m=prxmatch("/a/i",code);output;end;run;]])
+    for _,name in ipairs{'propcase','countc','findw','week','prxmatch'} do
+      assert.matches('SAS.'..name..'(',code,1,true)
+    end
+  end)
+
+  it('keeps Python-dependent functions out of counted folds',function()
+    for _,expr in ipairs{'gamma(amount)','substrn(code,1,2)','prxchange("s/a*/x/",-1,code)',
+        'findw(code,"a"," ","b")','prxmatch("/[/",code)','prxmatch("/[z-a]/",code)',
+        'prxmatch("/a**/",code)'} do
+      local result=compile('data dst; set a; do i=1 to 2; x='..expr..';output;end;run;')
+      assert.is_false(result.ok,expr)
+      assert.equals('SPARK-DO-UDF',result.diagnostics[1].code)
+    end
+  end)
+
+  it('distinguishes driver interval parameters from per-row intervals',function()
+    local code=generate([[%let unit=year;data dst;set orders;x=intnx("&unit",amount,1);run;]],
+      'idiomatic',{spark_lazy_work=true,retain_macros=true})
+    assert.matches('SAS.intnx(sql_parameters',code,1,true)
+    assert.is_nil(code:find('SAS-UDF-001',1,true))
+    local result=compile('data dst; set a; x=intnx(code,amount,1);run;')
+    assert.is_true(result.ok)
+    assert.matches('SAS-UDF-001',result.sql.python,1,true)
+  end)
+
+  it('warns for substring writes and non-native regex forms',function()
+    for _,stmt in ipairs{'substr(code,1,2)="XX"','x=prxmatch("/[/",code)',
+        'x=prxchange("s/a*/x/",-1,code)','x=prxchange("s/a/$&/",-1,code)'} do
+      local result=compile('data dst;set a;'..stmt..';run;')
+      assert.is_true(result.ok,stmt)
+      assert.matches('WARNING SAS-UDF-001',result.sql.python,1,true)
     end
   end)
 end)

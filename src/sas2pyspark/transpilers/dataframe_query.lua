@@ -55,7 +55,7 @@ function M.emit(query,ctx,table_schema,options)
     return 'F.col('..py.literal((alias and quote(alias)..'.' or '')..quote(name))..')'
   end
   local union=query.kind=='set_operation' and
-    ctx.options.spark_fidelity=='idiomatic' and ctx.options.spark_native_inputs
+    ctx.options.spark_fidelity=='idiomatic'
   local lazy=ctx.options.spark_lazy_work
   local function frame(label,value)
     if lazy then return value end
@@ -210,6 +210,7 @@ function M.emit(query,ctx,table_schema,options)
       end
       group_keys[key.column_id or name:lower()]=name
       group_names[name:lower()]=true
+      reserved[name:lower()]=true
     end
     if #groups>0 and next(dependencies) then return end
     -- DISTINCT and preserved ordering prevent fusing storage casts, but
@@ -255,7 +256,15 @@ function M.emit(query,ctx,table_schema,options)
       end
       return true
     end
+    local skip_sort=q==query and table_schema and ctx.options.spark_write_order=='skip'
+    local needs_order=not skip_sort and #(q.order_by or {})>0
     local direct=not q.having and direct_summary()
+    if direct and needs_order then
+      for _,key in ipairs(q.order_by) do
+        local name=identifier(key.expr)
+        if not name or not aliases[name:lower()] then direct=false;break end
+      end
+    end
     -- Global HAVING is a predicate over the single summary row.
     local having,condition
     if q.having and #groups==0 then
@@ -291,7 +300,6 @@ function M.emit(query,ctx,table_schema,options)
         value=column(name)
       end
       if #groups>0 then
-        if not key_name and group_names[names[i]:lower()] then return end
         if key_name then
           value=column(key_name)
           if width then
@@ -299,14 +307,21 @@ function M.emit(query,ctx,table_schema,options)
             if direct then updates[#updates+1]={field_name(key_name),value} end
           end
         else
-          summaries[value]=names[i]
+          -- Spark keeps grouping keys in agg(). Avoid ambiguous references
+          -- until the final SELECT restores the SAS output name.
+          local alias=names[i]
+          if group_names[alias:lower()] then
+            if ctx.options.spark_fidelity~='idiomatic' then return end
+            alias=private_name('__sas_agg_'..i)
+          end
+          summaries[value]=alias
           if direct and node.function_id=='COUNT' then
             value=value..'.cast("double")'
           elseif not direct then
             value='('..value..')'
           end
-          stats[#stats+1]=value..'.alias('..field_name(names[i])..')'
-          value=column(names[i])
+          stats[#stats+1]=value..'.alias('..field_name(alias)..')'
+          value=column(alias)
         end
         if direct then goto continue end
       end
@@ -337,11 +352,12 @@ function M.emit(query,ctx,table_schema,options)
       ::continue::
     end
     if having then fields[#fields+1]='('..condition..').alias('..py.literal(having)..')' end
+    local post
     if #groups>0 then
-      -- Resolve HAVING against grouped outputs. Reuse selected aggregates
+      -- Resolve HAVING and ORDER BY against grouped outputs. Reuse selected aggregates
       -- and introduce hidden columns only for additional summaries.
-      if q.having then
-        local post=setmetatable({}, {__index=ctx})
+      if q.having or needs_order then
+        post=setmetatable({}, {__index=ctx})
         post.grouped_value=function(node)
           if node.kind=='aggregate' then
             local value=expressions.emit(node,ctx,resolve)
@@ -357,9 +373,61 @@ function M.emit(query,ctx,table_schema,options)
           if not name and next(computed) then name=computed[expressions.emit(node,ctx,resolve)] end
           if name then return column(name) end
         end
-        condition=expressions.predicate(q.having,post,resolve)
-        if not condition then return end
+        if q.having then
+          condition=expressions.predicate(q.having,post,resolve)
+          if not condition then return end
+        end
       end
+    end
+    -- Sort on the projected row when possible. Carry non-selected keys
+    -- through the projection only until the final sort.
+    local order,hidden={},{}
+    if not skip_sort then
+      local projected={}
+      for i,field in ipairs(q.columns) do
+        if field.expr.column_id then projected[field.expr.column_id]=names[i] end
+      end
+      local function selected(node)
+        local name,qualifier=identifier(node)
+        if node.column_id then name=projected[node.column_id]
+        elseif qualifier then return end
+        if name and aliases[name:lower()] then return column(names[aliases[name:lower()]]) end
+      end
+      for i,key in ipairs(q.order_by or {}) do
+        local value=selected(key.expr)
+        if not value and ctx.options.spark_fidelity=='idiomatic' then
+          local missing=false
+          local function projected_key(node)
+            local ref=selected(node)
+            if not ref then missing=true end
+            return ref
+          end
+          local output=setmetatable({}, {__index=ctx})
+          output.grouped_value=function(node)
+            if node.kind=='aggregate' then
+              local summary=summaries[expressions.emit(node,ctx,resolve)]
+              if summary then return column(summary) end
+              missing=true
+            end
+          end
+          value=expressions.emit(key.expr,output,projected_key)
+          if missing or not value then
+            local name=private_name('__sas_order_'..i)
+            local source_value=expressions.emit(key.expr,post or ctx,resolve)
+            if not source_value then return end
+            fields[#fields+1]='('..source_value..').alias('..py.literal(name)..')'
+            hidden[#hidden+1]=py.literal(name)
+            value=column(name)
+          end
+        end
+        if not value then return end
+        local descending=key.direction and key.direction:lower()=='desc'
+        local nulls=key.nulls and key.nulls:lower() or (descending and 'last' or 'first')
+        if nulls~='first' and nulls~='last' then return end
+        order[i]=value..(descending and '.desc_nulls_' or '.asc_nulls_')..nulls..'()'
+      end
+    end
+    if #groups>0 then
       if #stats==0 then return end
       current=frame('summary',method(method(current,'groupBy',groups),'agg',stats))
       if condition then current=frame('filtered',method(current,'filter',{condition})) end
@@ -372,32 +440,28 @@ function M.emit(query,ctx,table_schema,options)
     if having then
       current=frame('filtered',method(current,'filter',{column(having)})..'.drop('..py.literal(having)..')')
     end
-    if q.distinct then current=frame('distinct_rows',method(current,'distinct',{})) end
-    local skip_sort=q==query and table_schema and ctx.options.spark_write_order=='skip'
-    if not skip_sort and #(q.order_by or {})>0 then
-      local order={}
-      for i,key in ipairs(q.order_by) do
-        local name,qualifier=identifier(key.expr)
-        if not name or not aliases[name:lower()] then return end
-        if key.expr.column_id or qualifier then
-          local projected=q.columns[aliases[name:lower()]].expr
-          local _,source_qualifier=identifier(projected)
-          if projected.column_id~=key.expr.column_id or source_qualifier~=qualifier then return end
-        end
-        local descending=key.direction and key.direction:lower()=='desc'
-        local nulls=key.nulls and key.nulls:lower() or (descending and 'last' or 'first')
-        if nulls~='first' and nulls~='last' then return end
-        order[i]=column(name)..(descending and '.desc_nulls_' or '.asc_nulls_')..nulls..'()'
-      end
-      current=frame('ordered',method(current,'orderBy',order))
-    end
+    if q.distinct and #hidden>0 then
+      -- Hidden sort values must not widen the DISTINCT key. Keep the
+      -- first occurrence in requested order for each projected tuple.
+      lines[#lines+1]='# WARNING SAS-ORDER-003 DISTINCT uses the first sorted row for each output tuple.'
+      lines[#lines+1]='# Review the sort rule if duplicate outputs have different hidden ordering keys.'
+      local keys={}
+      for i,name in ipairs(names) do keys[i]=column(name) end
+      local rank=private_name('__sas_order_rank')
+      local window=call(call('Window.partitionBy',keys)..'.orderBy',order)
+      current=frame('ranked',method(current,'withColumn',{py.literal(rank),'F.row_number().over('..window..')'}))
+      current=frame('distinct_rows',method(current,'filter',{column(rank)..' == 1'}))
+      hidden[#hidden+1]=py.literal(rank)
+    elseif q.distinct then current=frame('distinct_rows',method(current,'distinct',{})) end
+    if #order>0 then current=frame('ordered',method(current,'orderBy',order)) end
+    if #hidden>0 then current=frame('result',method(current,'drop',hidden)) end
     return current,names,native,direct
   end
 
   -- Flatten consecutive ALL arms only. A distinct boundary must be applied
   -- before any later UNION ALL, even for a set operation in a derived table.
   combine=function(root)
-    if ctx.options.spark_fidelity~='idiomatic' or not ctx.options.spark_native_inputs then return end
+    if ctx.options.spark_fidelity~='idiomatic' then return end
     local frames={}
     local columns=root==query and table_schema and table_schema.columns
     local function align()
@@ -413,7 +477,7 @@ function M.emit(query,ctx,table_schema,options)
           -- Normalize SAS character widths before eliminating duplicates.
           local pads={}
           for _,field in ipairs(columns) do
-            if field.sas.type=='character' then
+            if field.spark_type=='STRING' then
               pads[#pads+1]=field_name(field.name)..': SAS.char_pad('..column(field.name)..', '..field.sas.length..')'
             end
           end

@@ -205,9 +205,10 @@ local function alias(value,name) return value..'.alias('..lit(name)..')' end
 local function source_column(ctx,key)
   return col(physical(ctx.dialect,key))
 end
+local is_text=require('sas2pyspark.dialects.spark_output').is_text
 local function group_key(ctx,key)
   local value=source_column(ctx,key)
-  if key.type.kind=='character' then return 'F.rtrim(F.coalesce('..value..', F.lit("")))' end
+  if is_text(key.type) then return 'F.rtrim(F.coalesce('..value..', F.lit("")))' end
   return value
 end
 
@@ -382,7 +383,7 @@ function M.dataframe(plan,ctx,schema)
     fields[#fields+1]=col(name)
     keys[#keys+1]=key
     if exclude and not plan.include_missing then
-      filters[#filters+1]=key.type.kind=='character' and '('..value..' != "")' or value..'.isNotNull()'
+      filters[#filters+1]=is_text(key.type) and '('..value..' != "")' or value..'.isNotNull()'
     end
   end
   for _,key in ipairs(plan.by or {}) do group(key,false) end
@@ -393,7 +394,7 @@ function M.dataframe(plan,ctx,schema)
   else frame_freq(plan,lines,groups,fields) end
   for i,field in ipairs(fields) do
     local key,output=keys[i],schema.columns[i]
-    if key and key.type.kind=='character' then
+    if key and is_text(key.type) then
       field='SAS.pad_group(F.coalesce('..field..', F.lit("")), '..key.type.length..')'
     end
     fields[i]=alias(field..'.cast('..lit(output.spark_type:lower())..')',output.name)

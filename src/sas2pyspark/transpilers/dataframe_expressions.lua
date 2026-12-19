@@ -104,6 +104,7 @@ end
 -- Keep literal options on the driver so helpers can build Catalyst expressions.
 local runtime=require('sas2pyspark.dialects.spark_runtime')
 local temporal=require('sas2pyspark.dialects.spark_temporal').functions
+local capabilities=require('sas2pyspark.transpilers.column_capabilities')
 local function runtime_call(node,ctx,resolve)
   local id=node.function_id
   local spec=runtime.specs[id]
@@ -138,6 +139,20 @@ local function runtime_call(node,ctx,resolve)
     local start=(id=='SCAN' or id=='KSCAN') and 3 or 2
     option(start)
     option(start+1)
+  elseif id=='PROPCASE' or id=='KPROPCASE' or id=='TRANSLATE' or id=='KTRANSLATE'
+      or id=='INDEXC' or id=='VERIFY' or id=='FINDC' or id=='COUNT' or id=='COUNTC'
+      or id=='INDEXW' or id=='FINDW' or id=='WEEK' then
+    for i=2,#args do
+      option(i)
+      local arg=node.args[i]
+      if id=='FINDC' and i>=3 and arg.kind~='literal' and (arg.type or arg.value_type).kind=='character' then
+        name='scalar_findc'
+      end
+    end
+  elseif id=='DATDIF' or id=='YRDIF' then
+    option(3)
+  elseif id=='HOLIDAY' then
+    option(1)
   elseif id=='FIND' then
     option(3)
     option(4)
@@ -145,15 +160,17 @@ local function runtime_call(node,ctx,resolve)
     local patterns=ctx.dialect.runtime_patterns
     local index=patterns and patterns.index[node.args[1].value]
     if not index then return end
+    option(1)
     table.insert(args,1,'F.lit('..index..')')
   elseif id=='PRXMATCH' or id=='PRXCHANGE' then
     if node.args[1].type.kind=='numeric' then
       name=name..'_handle'
     else
       option(1)
-      if id=='PRXCHANGE' and require('sas2pyspark.functions.numeric').constant_numeric(node.args[2])==-1
+      local times=id=='PRXCHANGE' and require('sas2pyspark.functions.numeric').constant_numeric(node.args[2])
+      if (times==-1 or times==0 or times==1)
           and not node.args[2].macro_parts and not (node.args[2].operand and node.args[2].operand.macro_parts) then
-        args[2]='-1'
+        args[2]=tostring(math.tointeger(times))
       end
     end
   elseif id=='RAND' then
@@ -179,6 +196,9 @@ local function runtime_call(node,ctx,resolve)
     args[#args+1]='yearcutoff='..(ctx.options.yearcutoff or 1926)
   elseif spec and spec.metadata and signature and signature.length then
     args[#args+1]=tostring(signature.length)
+  end
+  if ctx.udf_candidates and capabilities.requires_python(node,name) then
+    ctx.udf_candidates[name]=interval and name:upper() or id:gsub('^SAS_','')
   end
   -- Numeric PRX handles refer to this job's registered pattern table.
   if id:match('^SAS_PRX') or name:match('_handle$') then
@@ -391,6 +411,14 @@ emit=function(node,ctx,resolve)
         items[#items+1]=node.type.kind=='numeric' and '('..args[i]..').cast("double")' or args[i]
       end
       return python.call('F.element_at',{python.call('F.array',items),'('..args[1]..').cast("int")'})
+    elseif ctx.options.spark_fidelity=='idiomatic' and (id=='SAS_SORTC' or id=='SAS_VARYING') then
+      local args=args_of(node.args,ctx,resolve)
+      if not args then return end
+      local constant=tostring(node.args[#args].value)
+      if id=='SAS_VARYING' then return python.call('SAS.varying',{args[1],args[2],constant}) end
+      table.remove(args)
+      for i,value in ipairs(args) do args[i]='F.rtrim(F.coalesce('..value..', F.lit("")))' end
+      return python.call('F.get',{'F.sort_array('..python.call('F.array',args)..')',constant})
     elseif id=='SAS_PUT_LIST' then
       local args=args_of(node.args,ctx,resolve)
       if not args then return end

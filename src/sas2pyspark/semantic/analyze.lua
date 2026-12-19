@@ -903,6 +903,12 @@ local function sort_statement(ast,ctx)
   end
   local plan={kind='ProcSort',span=ast.span,validated=true,support_level=1,
     source={name=source,alias='__sas_sort_input'},target={name=target},columns={},by={}}
+  if ctx.options.spark_fidelity=='idiomatic' and not ctx.options.spark_native_inputs then
+    plan.input_types={}
+    for _,field in ipairs(source_columns) do
+      plan.input_types[(field.source_name or field.name):lower()]=field.type.semantic_kind=='digest' and 'binary' or field.type.kind
+    end
+  end
   if in_place and mode then
     if ctx.options.spark_profile~='minio-delta' and ctx.options.spark_output_policy~='replace' then
       reject(ast,'SEM-SORT-REPLACE','In-place deduplication requires the minio-delta profile, Iceberg replacement or a distinct OUT=')
@@ -922,7 +928,7 @@ local function sort_statement(ast,ctx)
       if not col then sequence={};break end
       sequence[#sequence+1]={column={raw=col.source_name or col.name},qualifier=plan.source.alias,
         direction=term.descending and 'DESC' or 'ASC',descending=term.descending,
-        character_length=col.type.kind=='character' and col.type.length or nil}
+        character_length=col.type.kind=='character' and col.type.length or nil,partition_type=col.type}
     end
   elseif trusted and key and key.type.kind=='numeric' then
     sequence[1]={column={raw=key.source_name or key.name},qualifier=plan.source.alias,direction='ASC'}
@@ -2863,11 +2869,19 @@ local function spark_sql_statement(st,ctx,noprint)
   end
 
   local query
-  query=function(q)
+  query=function(q,set_input)
     if q.kind=='SetQuery' then
       local plan,cols=query(q.first)
-      for _,arm in ipairs(q.unions) do
-        local right,other=query(arm.query)
+      local order
+      for i,arm in ipairs(q.unions) do
+        local branch=arm.query
+        -- The parser consumes a trailing ORDER BY in the last SELECT.
+        -- Bind it in the first arm's output namespace, after all set operations.
+        if ctx.options.spark_fidelity=='idiomatic' and i==#q.unions and #branch.order_by>0 then
+          order=branch.order_by
+          branch=setmetatable({order_by={}},{__index=branch})
+        end
+        local right,other=query(branch)
         if #cols~=#other then reject(arm,'SEM-SQL-UNION','UNION requires equal column counts') end
         for i,col in ipairs(cols) do
           local t=other[i].type
@@ -2875,6 +2889,11 @@ local function spark_sql_statement(st,ctx,noprint)
           if t.kind=='character' and t.length>col.type.length then col.type=t end
         end
         plan={kind='set_operation',op=arm.all and 'union_all' or 'union',left=plan,right=right}
+      end
+      if order then
+        local source={kind='SubqueryTable',span=q.span}
+        return query({kind='SelectStatement',span=q.span,from={source},joins={},group_by={},
+          items={{expression={kind='Star'}}},order_by=order},{plan,cols})
       end
       return plan,cols
     end
@@ -2911,7 +2930,8 @@ local function spark_sql_statement(st,ctx,noprint)
     local function relation(src)
       local name,alias,inner,fields
       if idiomatic and src.kind=='SubqueryTable' then
-        inner,fields=query(src.query)
+        if set_input then inner,fields=table.unpack(set_input)
+        else inner,fields=query(src.query) end
         alias=src.alias and spelling(src.alias,ctx.options) or ('__sas_derived_'..(#relations+1))
       else
         if src.kind~='TableReference' or #src.dataset_options>0 then
