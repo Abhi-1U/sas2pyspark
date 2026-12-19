@@ -130,48 +130,70 @@ local function stack(node,ctx,refs)
   return M.align_columns(frames,fields,{resize=resize})
 end
 
--- Only a proven left match on numeric keys can use the direct join template.
--- The marker distinguishes a matched NULL key from an absent lookup row.
+-- Each pair is many-to-one. Project intermediate pairs before joining the
+-- next lookup so right-only keys and IN= values survive a full match.
 local function merge(node,ctx,lines,refs,live)
   local plan=node.plan
-  if not plan.left_only or plan.left_marker or #node.inputs~=2 then return end
-  local keys,fields={},{}
+  local fields,tests,keys={},{},{}
+  local left=plan.left_only and not plan.left_marker
+  local function add(line) lines[#lines+1]=line end
   for i,scan in ipairs(node.inputs) do
-    if scan.kind~='Scan' then return end
     local side=i==1 and 'master' or 'lookup'
     local projection={}
-    for _,c in ipairs(scan.columns) do
-      local name=c.source_name or c.name
-      if name:lower()=='__matched' then return end
-      projection[#projection+1]=column(name)
-      fields[c.version_id]=side..'['..lit(name)..']'
-    end
-    local input=py.input(ctx,scan.dataset,table_name(ctx,scan.dataset))
-    lines[#lines+1]=side..' = '..py.call(input..'.select',projection)
+    if i==1 and scan.kind=='MatchMerge' then
+      local prior={}
+      if not merge(scan,ctx,lines,prior) then return end
+      local function carry(c)
+        local name='field_'..c.version_id
+        projection[#projection+1]=prior[c.version_id]..'.alias('..lit(name)..')'
+        fields[c.version_id]=side..'['..lit(name)..']'
+      end
+      for _,f in ipairs(scan.plan.fields) do carry(f.target) end
+      for j=1,2 do if scan.plan.markers[j] then carry(scan.plan.markers[j]) end end
+      add('master = '..py.call('rows.select',projection))
+    elseif scan.kind=='Scan' then
+      for _,c in ipairs(scan.columns) do
+        local name=c.source_name or c.name
+        if name:lower()=='__matched' then return end
+        projection[#projection+1]=column(name)
+        fields[c.version_id]=side..'['..lit(name)..']'
+      end
+      local input=py.input(ctx,scan.dataset,table_name(ctx,scan.dataset))
+      add(side..' = '..py.call(input..'.select',projection))
+    else return end
   end
-  local tests={}
   for i,key in ipairs(plan.keys) do
-    if key.type.kind~='numeric' then return end
-    keys[i]=fields[key.right]
-    tests[i]=fields[key.left]..'.eqNullSafe('..keys[i]..')'
+    local function normalized(id)
+      local value=fields[id]
+      if key.type.kind=='character' then return 'F.rtrim(F.coalesce('..value..', F.lit("")))' end
+      return value
+    end
+    keys[i]=normalized(key.right)
+    tests[i]=normalized(key.left)..'.eqNullSafe('..keys[i]..')'
   end
   if plan.check_right_unique then
-    lines[#lines+1]='SAS.assert_unique(lookup, ['..table.concat(keys,', ')..'], '..lit(plan.check_right_unique)..')'
+    add('SAS.assert_unique(lookup, ['..table.concat(keys,', ')..'], '..lit(plan.check_right_unique)..')')
   end
-  lines[#lines+1]='lookup = lookup.withColumn("__matched", F.lit(1.0))'
-  lines[#lines+1]='rows = '..py.call('master.join',{'lookup',table.concat(tests,' & '),'"left"'})
+  if not left then add('master = master.withColumn("__matched", F.lit(1.0))') end
+  add('lookup = lookup.withColumn("__matched", F.lit(1.0))')
+  add('rows = '..py.call('master.join',{'lookup',table.concat(tests,' & '),left and '"left"' or '"full"'}))
   for _,f in ipairs(plan.fields) do
     local value=fields[f.left or f.right]
-    if not f.left and f.target.type.kind=='character' then
-      value='F.when(lookup["__matched"].isNull(), '..lit(string.rep(' ',f.target.type.length))..').otherwise('..value..')'
+    if f.indicator then
+      value='F.coalesce('..value..', F.lit(0.0))'
+    elseif f.left and f.right then
+      if not left then value='F.when(master["__matched"].isNull(), '..fields[f.right]..').otherwise('..value..')' end
+    elseif f.target.type.kind=='character' and (not left or not f.left) then
+      local side=f.left and 'master' or 'lookup'
+      value='F.when('..side..'["__matched"].isNull(), '..lit(string.rep(' ',f.target.type.length))..').otherwise('..value..')'
     end
     refs[f.target.version_id]=value
   end
   for i,flag in pairs(plan.markers or {}) do
-    if live[flag.version_id] then
-      if i==2 then ctx.predicates[flag.version_id]='lookup["__matched"].isNotNull()' end
-      refs[flag.version_id]=i==1 and 'F.lit(1.0)' or 'F.coalesce(lookup["__matched"], F.lit(0.0))'
-    end
+    local marker=(i==1 and 'master' or 'lookup')..'["__matched"]'
+    local always=i==1 and left
+    if live and live[flag.version_id] and not always then ctx.predicates[flag.version_id]=marker..'.isNotNull()' end
+    refs[flag.version_id]=always and 'F.lit(1.0)' or 'F.coalesce('..marker..', F.lit(0.0))'
   end
   return true
 end

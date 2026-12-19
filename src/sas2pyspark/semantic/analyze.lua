@@ -930,13 +930,14 @@ local function sort_statement(ast,ctx)
   local synthetic=metadata.synthetic_key or
     metadata.synthetic==true and type(metadata.key)=='string' and metadata.key
   if mode then
-    if #sequence==0 and mode=='key' and ctx.options.spark_fidelity=='idiomatic'
+    if #sequence==0 and ctx.options.spark_fidelity=='idiomatic'
         and not (metadata.sequence or metadata.key) then
       plan.unordered_key=true
       plan.input_width=#source_columns
       plan.tie_columns={}
       ctx.report({code='SEM-SORT-TIES',severity='warning',span=ast.span,
-        message='NODUPKEY on '..source..' has no observation sequence. '..(duplicates and
+        message=mode=='record' and ('NODUPRECS on '..source..' has no observation sequence. Ordering ties by row values can change adjacency and duplicate counts.') or
+          'NODUPKEY on '..source..' has no observation sequence. '..(duplicates and
           'Ranking by row values for DUPOUT' or 'Spark may keep any matching row')..
           ' instead of the first SAS observation. Supply --observation-order for stable SAS selection.'})
     elseif #sequence==0 then
@@ -987,7 +988,7 @@ local function sort_statement(ast,ctx)
       character_length=col.type.kind=='character' and col.type.length or nil}
   end
   if plan.unordered_key then
-    -- Use all physical values to break DUPOUT ties, including untrimmed keys.
+    -- Use row values for unsequenced ranking, including untrimmed keys.
     for i,col in ipairs(input) do plan.tie_columns[i]=col.source_name end
   end
   local function output(ref,branch)
@@ -1255,8 +1256,9 @@ local function spark_data_step(ast,ctx)
   local step_arrays,hidden={},{}
   bindings[array_scope]=step_arrays
   local records=#ast.outputs==1 and ast.outputs[1].name.key=='_null_' and
-    ctx.options.spark_profile=='minio-delta' and ast.statements[#ast.statements] and
-    ast.statements[#ast.statements].kind=='PutVarying'
+    ast.statements[#ast.statements] and
+    (ctx.options.spark_profile=='minio-delta' and ast.statements[#ast.statements].kind=='PutVarying' or
+     ctx.options.spark_fidelity=='idiomatic' and ast.statements[#ast.statements].kind=='PutList')
   local has_input=false
   local by_statement,by_position
   local self_updates={}
@@ -1544,8 +1546,14 @@ local function spark_data_step(ast,ctx)
     end
     step.by_plan={span=st.span,prefix=prefix,candidates=flags}
   end
+  local function warn(st,code,message)
+    step.warnings=step.warnings or {}
+    if step.warnings[code] then return end
+    step.warnings[code]=message
+    ctx.report({code=code,severity='warning',span=st.span,message=message})
+  end
   local single_set_schema
-  local function require_order(st,full_merge,sort_keys)
+  local function require_order(st,full_merge,sort_keys,queue)
     if step.inline then return step.inline.order end
     local first=step.inputs[1]
     if not first or #step.inputs~=1 and not step.merge then
@@ -1557,6 +1565,17 @@ local function spark_data_step(ast,ctx)
       if single_set_schema then
         local input=first
         local meta=order_metadata(input.name,input,ctx)
+        if queue and ctx.options.spark_fidelity=='idiomatic' and not meta.sequence and not meta.key then
+          -- A reproducible value order is reviewable, but cannot recover SAS row order.
+          sort_keys={}
+          for _,term in ipairs(meta.sorted_by or {}) do
+            sort_keys[#sort_keys+1]=type(term)=='table' and term or {name=term}
+          end
+          for _,col in ipairs(input.columns) do
+            sort_keys[#sort_keys+1]={name=col.source_name or col.name}
+          end
+          warn(st,'SAS-ORDER-003','LAG/DIF on '..input.name..' uses declared sort keys followed by input values. Verify the business sequence before use.')
+        end
         local needed={}
         if meta.sequence or sort_keys then
           for _,term in ipairs(meta.sequence or sort_keys) do needed[term.name:lower()]=true end
@@ -1700,7 +1719,7 @@ local function spark_data_step(ast,ctx)
         end
         local target=version('__sas_queue',name=='DIF' and numeric or expr.type)
         step.statements[#step.statements+1]={kind='ordered_value',mode='queue',span=call.span,
-          target=target,expr=expr,order=require_order(call),depth=depth,difference=name=='DIF'}
+          target=target,expr=expr,order=require_order(call,false,nil,true),depth=depth,difference=name=='DIF'}
         return {kind='variable',name=target.name,version_id=target.version_id,type=target.type,span=call.span}
       end
     end
@@ -1733,6 +1752,11 @@ local function spark_data_step(ast,ctx)
       if not accumulate or carry.reads~=1 or uses_old(accumulate) then
         reject(st,'SEM-RETAIN-UPDATE','Expected retained self-addition or subtraction with optional constant-unit ROUND')
       end
+    end
+    if expr.type.kind=='boolean' and ctx.options.spark_fidelity=='idiomatic' then
+      expr={kind='conditional',test=expr,type=numeric,span=st.span,
+        if_true={kind='literal',value=1,type=numeric,span=st.span},
+        if_false={kind='literal',value=0,type=numeric,span=st.span}}
     end
     local typ=old and old.type or expr.type
     -- A preceding FORMAT $w. establishes the width of a new character
@@ -2026,8 +2050,8 @@ local function spark_data_step(ast,ctx)
     until false
   end
   local function match_merge(st,position)
-    if #step.inputs>0 or #step.statements>0 or #st.sources~=2 or #st.controls>0 then
-      reject(st,'SEM-MERGE-SHAPE','Expected one MERGE with exactly two input datasets')
+    if #step.inputs>0 or #step.statements>0 or (#st.sources<2 or #st.sources>2 and ctx.options.spark_fidelity~="idiomatic") or #st.controls>0 then
+      reject(st,'SEM-MERGE-SHAPE','Expected one MERGE with two inputs (or more in idiomatic mode)')
     end
     local by=by_statement
     if not by or by_position<=position or by.notsorted then
@@ -2058,48 +2082,29 @@ local function spark_data_step(ast,ctx)
       end
       scopes[i],step.inputs[i]=scope,input
     end
-    local left,right=scopes[1],scopes[2]
-    local plan={left_only=false,keys={},fields={},markers={}}
-    for i=1,2 do
+    local markers={}
+    for i=1,#scopes do
       local flag=flags[i]
       if flag then
         local key=flag.key
-        if left[key] or right[key] or sums[key] or bindings[key] or key=='_n_' or key=='_error_' then
-          reject(st,'SEM-MERGE-IN','MERGE IN= variables must have distinct, unused names')
+        for _,scope in ipairs(scopes) do
+          if scope[key] or sums[key] or bindings[key] or key=='_n_' or key=='_error_' then
+            reject(st,'SEM-MERGE-IN','MERGE IN= variables must have distinct, unused names')
+          end
         end
         local col=version(spelling(flag,ctx.options),numeric)
-        merge_flags[key],bindings[key],plan.markers[i]=true,col,col
+        merge_flags[key],bindings[key],markers[i]=true,col,col
       end
     end
+    local left_only=false
     if flags[1] then
       local filter=next_statement(position)
       if filter==by then filter=next_statement(by_position) end
       local condition=filter and filter.kind=='SubsettingIf' and filter.condition
       while condition and condition.tag=='ParenthesizedExpr' do condition=condition.expression end
       if condition and condition.tag=='VariableRef' and condition.name.key==flags[1].key then
-        skip[filter],plan.left_only=true,true
+        skip[filter],left_only=true,true
       end
-    end
-    local joined={}
-    for _,key in ipairs(by.variables) do
-      local name=key.name.key
-      local a,b=left[name],right[name]
-      if joined[name] or not a or not b or a.type.kind~=b.type.kind then
-        reject(by,'SEM-MERGE-KEY','Each BY column must appear once with matching types on both inputs')
-      end
-      local typ=a.type
-      if typ.kind=='character' and typ.length~=b.type.length then
-        if ctx.options.spark_fidelity~='idiomatic' then
-          reject(by,'SEM-MERGE-KEY','Character BY lengths must match on both inputs')
-        end
-        -- Avoid truncating distinct right keys during comparison or output.
-        if b.type.length>typ.length then typ=b.type end
-        ctx.report({code='SEM-MERGE-KEY',severity='warning',span=key.name.span,
-          message='Different lengths for BY column '..name..' ('..a.type.length..' and '..b.type.length..
-            '). Using '..typ.length..' to preserve both keys. SAS may truncate to the first length.'})
-      end
-      joined[name]=typ
-      plan.keys[#plan.keys+1]={left=a.version_id,right=b.version_id,type=typ}
     end
     -- An ungrouped SQL summary without remerge has at most one row.
     -- Every existing key is therefore both sorted and unique.
@@ -2107,40 +2112,93 @@ local function spark_data_step(ast,ctx)
       local output=ctx.outputs[symbols.dataset_key(input.name)]
       return output and output.singleton
     end
-    if not singleton(step.inputs[2]) and not merge_key_is_unique(step.inputs[2],by,right,ctx) then
-      if not ctx.options.check_merge_uniqueness then
-        reject(by,'SEM-MERGE-UNIQUE','Supply a unique BY key for right MERGE input '..step.inputs[2].name..
-          ' in observation_order.unique_by or enable check_merge_uniqueness')
+    -- Fold lookups in source order. Each right side must be unique so the
+    -- joins preserve SAS group cardinality, including unmatched groups.
+    local left,columns=scopes[1],step.inputs[1].columns
+    local plans={}
+    for index=2,#scopes do
+      local right,input=scopes[index],step.inputs[index]
+      local final=index==#scopes
+      local plan={left_only=left_only,keys={},fields={},markers={[2]=markers[index]}}
+      if index==2 then plan.markers[1]=markers[1] end
+      plans[index-1]=plan
+      local next_columns={}
+      local joined={}
+      for _,key in ipairs(by.variables) do
+        local name=key.name.key
+        local a,b=left[name],right[name]
+        if joined[name] or not a or not b or a.type.kind~=b.type.kind then
+          reject(by,'SEM-MERGE-KEY','Each BY column must appear once with matching types on both inputs')
+        end
+        local typ=a.type
+        if typ.kind=='character' and typ.length~=b.type.length then
+          if ctx.options.spark_fidelity~='idiomatic' then
+            reject(by,'SEM-MERGE-KEY','Character BY lengths must match on both inputs')
+          end
+          -- Avoid truncating distinct right keys during comparison or output.
+          if b.type.length>typ.length then typ=b.type end
+          warn(key.name,'SEM-MERGE-KEY','Different lengths for BY column '..name..' ('..a.type.length..' and '..b.type.length..
+              '). Using '..typ.length..' to preserve both keys. SAS may truncate to the first length.')
+        end
+        joined[name]=typ
+        plan.keys[#plan.keys+1]={left=a.version_id,right=b.version_id,type=typ}
       end
-      plan.check_right_unique=step.inputs[2].name
-    end
-    for i,input in ipairs(step.inputs) do
-      if not singleton(input) then verify_by_sort(input,by,scopes[i],ctx) end
-    end
-    local function add(col,a,b)
-      local typ=joined[col.name:lower()] or col.type
-      local attrs=col.attributes
-      if typ~=col.type and attrs then
-        attrs={}
-        for k,v in pairs(col.attributes) do attrs[k]=v end
-        attrs.length=typ.length
+      if not singleton(input) and not merge_key_is_unique(input,by,right,ctx) then
+        if not ctx.options.check_merge_uniqueness and ctx.options.spark_fidelity~='idiomatic' then
+          reject(by,'SEM-MERGE-UNIQUE','Supply a unique BY key for right MERGE input '..input.name..
+            ' in observation_order.unique_by or enable check_merge_uniqueness')
+        end
+        plan.check_right_unique=input.name
+        if ctx.options.spark_fidelity=='idiomatic' then
+          warn(by,'SAS-MERGE-002','Each lookup must have unique BY keys. Duplicate lookup keys stop execution. Review sequential SAS matching.')
+        end
       end
-      local result=version(col.name,typ,attrs,col.source_name)
-      bind_input(result,st)
-      step.input_schema[#step.input_schema+1]=result
-      plan.fields[#plan.fields+1]={target=result,left=a and a.version_id,right=b and b.version_id}
-    end
-    for _,col in ipairs(step.inputs[1].columns) do
-      local key=col.name:lower()
-      if right[key] and not joined[key] then
-        reject(st,'SEM-MERGE-COLUMN','Overlapping non-BY column '..col.name..' needs SAS sequential overwrite semantics')
+      local function add(col,a,b)
+        local typ=joined[col.name:lower()] or col.type
+        local attrs=col.attributes
+        if typ~=col.type and attrs then
+          attrs={}
+          for k,v in pairs(col.attributes) do attrs[k]=v end
+          attrs.length=typ.length
+        end
+        local result=version(col.name,typ,attrs,col.source_name)
+        if final then
+          bind_input(result,st)
+          step.input_schema[#step.input_schema+1]=result
+        end
+        next_columns[#next_columns+1]=result
+        plan.fields[#plan.fields+1]={target=result,left=a and a.version_id,right=b and b.version_id}
       end
-      add(col,col,right[key])
+      for _,col in ipairs(columns) do
+        local key=col.name:lower()
+        if right[key] and not joined[key] then
+          reject(st,'SEM-MERGE-COLUMN','Overlapping non-BY column '..col.name..' needs SAS sequential overwrite semantics')
+        end
+        add(col,col,right[key])
+      end
+      for _,col in ipairs(input.columns) do
+        if not joined[col.name:lower()] then add(col,nil,col) end
+      end
+      columns,left=next_columns,column_index(next_columns)
+      if index>2 then
+        for i=1,index-1 do
+          local flag=markers[i]
+          if flag then
+            plan.fields[#plan.fields+1]={left=flag.version_id,target=flag,indicator=true}
+          end
+        end
+      end
     end
-    for _,col in ipairs(step.inputs[2].columns) do
-      if not joined[col.name:lower()] then add(col,nil,col) end
+    for index,input in ipairs(step.inputs) do
+      if not singleton(input) then
+        if ctx.options.spark_fidelity=='idiomatic' and not order_metadata(input.name,by,ctx).sorted_by then
+          warn(by,'SAS-MERGE-001','MERGE uses BY equality without verified input sorting. Review order-sensitive downstream steps.')
+        else verify_by_sort(input,by,scopes[index],ctx) end
+      end
     end
-    step.merge=plan
+    step.merge=plans[#plans]
+    step.merge_plans=plans
+    step.master_flag=markers[1]
     by_plan(by,column_index(step.input_schema))
     step.by_plan.sort=by.variables
     skip[by]=true
@@ -2267,7 +2325,13 @@ local function spark_data_step(ast,ctx)
         local input=step.inputs[1]
         local scope=column_index(input.columns)
         by_plan(by,scope)
-        if by.notsorted then require_order(by) else verify_by_sort(input,by,scope,ctx) end
+        local meta=order_metadata(input.name,by,ctx)
+        if by.notsorted then require_order(by)
+        elseif ctx.options.spark_fidelity~='idiomatic' or meta.sorted_by or not (meta.key or meta.sequence) then
+          verify_by_sort(input,by,scope,ctx)
+        else
+          warn(by,'SAS-BY-001','Verify that '..input.name..' is grouped in BY order. No sorted_by metadata was supplied.')
+        end
         skip[by]=true
       end
     elseif st.kind=='ByStatement' then
@@ -2296,6 +2360,15 @@ local function spark_data_step(ast,ctx)
           resolved.args[1].type.kind=='numeric' then
         ctx.prx_capture={handle=resolved.args[1],source=resolved.args[2]}
       end
+    elseif st.kind=='PutList' then
+      if not records or st~=ast.statements[#ast.statements] or bindings._sas_record or #st.items==0 then
+        reject(st,'SEM-PUT-LIST','Expected one final list PUT in idiomatic DATA _NULL_')
+      end
+      local args={}
+      for i,item in ipairs(st.items) do args[i]=scalar(item,bindings,ctx) end
+      warn(st,'SAS-PUT-001','PUT returns a line DataFrame in queries. Review display formats and line order before logging.')
+      assignment({target={raw='_sas_record',key='_sas_record'},span=st.span},nil,nil,nil,
+        {kind='call',function_id='SAS_PUT_LIST',args=args,type={kind='character',length=32767},span=st.span})
     elseif st.kind=='PutVarying' then
       if not records or st~=ast.statements[#ast.statements] or bindings._sas_record or st.width<1 or st.width>32767 then
         reject(st,'SEM-PUT-VARYING','Expected one final PUT field $VARYINGw. length in DATA _NULL_ (1-32767 bytes)')
@@ -2477,7 +2550,7 @@ local function spark_data_step(ast,ctx)
       end
       -- The folded IF left must run after the iteration counter, so
       -- observations belonging only to the right input still increment it.
-      if step.merge and step.merge.left_only then step.merge.left_marker=step.merge.markers[1] end
+      if step.merge and step.merge.left_only then step.merge.left_marker=step.master_flag end
       iteration.order=require_order(iteration,step.merge~=nil)
       step.iteration=iteration
     end
@@ -2498,21 +2571,20 @@ local function spark_data_step(ast,ctx)
       -- SAS computes BY flags before evaluating IF left. Right-only rows can
       -- be at either boundary of a wider BY prefix.
       local full_merge=step.merge and step.merge.left_only and (include_right_only or step.merge.left_marker~=nil)
-      if full_merge then step.merge.left_marker=step.merge.markers[1] end
+      if full_merge then step.merge.left_marker=step.master_flag end
       local meta=order_metadata(step.inputs[1].name,plan,ctx)
       if ctx.options.spark_fidelity=='idiomatic' and not step.merge and not by_statement.notsorted
           and not meta.sequence and not meta.key then
         -- Only boundary flags can use this partial order. LAG, sums and
         -- retained state still require a verified observation sequence.
         local keys={}
-        for _,term in ipairs(meta.sorted_by) do
+        for _,term in ipairs(meta.sorted_by or {}) do
           local key=type(term)=='table' and term or {name=term}
           if type(key.name)~='string' then reject(plan,'SEM-BY-SORT','Expected named sort columns') end
           keys[#keys+1]=key
         end
         plan.order=require_order(plan,false,keys)
-        ctx.report({code='SEM-BY-TIES',severity='warning',span=plan.span,
-          message='FIRST./LAST. use sort keys alone. Spark may choose different rows for ties. Supply a unique observation sequence for stable results.'})
+        warn(plan,'SEM-BY-TIES','FIRST./LAST. use sort keys alone. Spark may choose different rows for ties. Supply a unique observation sequence for stable results.')
       else
         plan.order=require_order(plan,full_merge)
       end
@@ -2743,6 +2815,7 @@ end
 -- physical write skips sorting. Only key-preserving equijoins qualify.
 local function sql_order(plan,cols,relations,ctx)
   if not plan.from or not relations[1] or #(plan.order_by or {})==0 then return end
+  for _,rel in ipairs(relations) do if not rel.name then return end end
   for i,join in ipairs(plan.joins) do
     local on,right=join.on,relations[i+1]
     local how=join.type:lower()
@@ -2812,7 +2885,13 @@ local function spark_sql_statement(st,ctx,noprint)
       reject(q.into,'SEM-SQL-INTO','SELECT INTO a macro variable requires PROC SQL NOPRINT and Python output with --target pyspark')
     end
     local sources, qualified, lookup, aliases={}, {}, {}, {}
-    local qualify=#q.joins>0
+    local function membership_filter(n)
+      if not n then return false end
+      if n.kind=='InExpression' then return n.subquery~=nil end
+      if n.kind=='BinaryExpression' then return membership_filter(n.lhs) or membership_filter(n.rhs) end
+      if n.kind=='UnaryExpression' then return membership_filter(n.rhs) end
+    end
+    local qualify=#q.joins>0 or (ctx.options.spark_fidelity=='idiomatic' and membership_filter(q.where))
     -- Resolve SAS references through their original aliases, but let Spark
     -- qualify joined columns by member name when that name is unambiguous.
     local use_members=qualify and ctx.options.spark_fidelity=='idiomatic'
@@ -2828,23 +2907,30 @@ local function spark_sql_statement(st,ctx,noprint)
       for _,join in ipairs(q.joins) do check(join.table) end
     end
     local relations={}
+    local idiomatic=ctx.options.spark_fidelity=='idiomatic'
     local function relation(src)
-      if src.kind~='TableReference' or #src.dataset_options>0 then
-        reject(src,'SEM-SQL-SOURCE','Expected a named table without dataset options')
+      local name,alias,inner,fields
+      if idiomatic and src.kind=='SubqueryTable' then
+        inner,fields=query(src.query)
+        alias=src.alias and spelling(src.alias,ctx.options) or ('__sas_derived_'..(#relations+1))
+      else
+        if src.kind~='TableReference' or #src.dataset_options>0 then
+          reject(src,'SEM-SQL-SOURCE','Expected a named table without dataset options')
+        end
+        name=dataset(src.name,ctx)
+        if target and symbols.dataset_key(target)==symbols.dataset_key(name) then
+          reject(src,'SEM-OVERWRITE','CREATE TABLE reads its destination')
+        end
+        alias=spelling(src.alias or src.name.parts[#src.name.parts],ctx.options)
+        fields=columns_for(name,src,ctx)
       end
-      local name=dataset(src.name,ctx)
-      if target and symbols.dataset_key(target)==symbols.dataset_key(name) then
-        reject(src,'SEM-OVERWRITE','CREATE TABLE reads its destination')
-      end
-      local member=src.name.parts[#src.name.parts]
-      local alias=src.alias and spelling(src.alias,ctx.options) or spelling(member,ctx.options)
       local key=alias:lower()
       if qualified[key] then reject(src,'SEM-SQL-SOURCE','Duplicate table alias '..alias) end
       local qualifier=use_members and name:match('[^.]+$') or alias
       local binding={by_name={},columns={}}
       qualified[key]=binding
       relations[#relations+1]={name=name,prefix=key..'.'}
-      for _,col in ipairs(columns_for(name,src,ctx)) do
+      for _,col in ipairs(fields) do
         local colkey=col.name:lower()
         local entry={kind='identifier',identifier={identifier={name=col.source_name or col.name},
           qualifier=(src.alias or qualify) and qualifier or nil},span=src.span,type=col.type,
@@ -2854,10 +2940,12 @@ local function spark_sql_statement(st,ctx,noprint)
         binding.columns[#binding.columns+1]=entry
         lookup[colkey]=lookup[colkey]==nil and entry or false
       end
+      if inner then return {query=inner,alias=alias} end
       return {name=path(name),alias=not use_members and src.alias and alias or nil}
     end
     local expr
     local projecting,projection_references=false,{}
+    local where_plan
     local unqualified_aliases=false
     local function alias_expr(alias,n,allow_aggregate)
       if not alias then reject(n,'SEM-UNBOUND','Unknown PROC SQL alias') end
@@ -2876,6 +2964,24 @@ local function spark_sql_statement(st,ctx,noprint)
     end
     expr=function(n,allow_aggregate)
       local kind=n.kind
+      if idiomatic and kind=='ScalarSubquery' and where_plan then
+        local inner,fields,singleton=query(n.query)
+        -- An ungrouped summary without HAVING returns exactly one row,
+        -- including on empty input. Never cross join a multi-row result.
+        if not singleton or #fields~=1 or inner.having or not where_plan.from then
+          reject(n,'SEM-SQL-SCALAR','WHERE requires a single ungrouped summary column without HAVING')
+        end
+        local alias='__sas_scalar_'..(#where_plan.joins+1)
+        while qualified[alias] or lookup[alias]~=nil do alias=alias..'_' end
+        local name=fields[1].name
+        local value={kind='identifier',identifier={name=name},type=fields[1].type}
+        local scalar={kind='select',columns={{expr=value,alias=alias}},
+          from={query=inner,alias=alias}}
+        where_plan.joins[#where_plan.joins+1]={type='cross',source={query=scalar,alias=alias}}
+        where_plan.hidden_join_columns=true
+        return {kind='identifier',identifier={identifier={name=alias},qualifier=alias},
+          type=fields[1].type,column_id=alias..'.'..alias,output_name=alias}
+      end
       if kind=='ColumnReference' and #n.parts<=2 then
         local entry
         if #n.parts==1 then entry=lookup[n.parts[1].key]
@@ -2946,7 +3052,8 @@ local function spark_sql_statement(st,ctx,noprint)
         if spark_formats.functions[name] and not n.distinct then
           return spark_formats.resolve(n,name,n.args,function(arg) return expr(arg,allow_aggregate) end,ctx,reject)
         end
-        local summary_call=aggregates[name] and #n.args==1
+        local aggregate=aggregates[name] or (idiomatic and name=='MEDIAN' and 'MEDIAN')
+        local summary_call=aggregate and #n.args==1
         if runtime_supported(ctx,name) and not n.distinct and not summary_call then
           return runtime_scalar_function(n,name,n.args,function(arg) return expr(arg,allow_aggregate) end,ctx,true)
         end
@@ -2957,9 +3064,9 @@ local function spark_sql_statement(st,ctx,noprint)
         if row_functions.functions[name] and not summary_call then
           return row_functions.resolve(n,name,n.args,function(arg) return expr(arg,allow_aggregate) end,reject,true)
         end
-        if aggregates[name] then
+        if aggregate then
           if not allow_aggregate or #n.args~=1 then reject(n,'SEM-SQL-AGG','Invalid aggregate placement or arity') end
-          local fn=aggregates[name]
+          local fn=aggregate
           local star=n.args[1].kind=='Star'
           if star and (name~='COUNT' or n.distinct) then reject(n,'SEM-SQL-AGG','Only COUNT(*) accepts a wildcard') end
           local args=star and {} or {expr(n.args[1],false)}
@@ -3072,7 +3179,62 @@ local function spark_sql_statement(st,ctx,noprint)
     end
     projecting=false
     if #cols==0 then reject(q,'SEM-SQL-COLUMN','SELECT has no output columns') end
-    if q.where then plan.where=predicate(q.where,false) end
+    -- A semi/anti join tests membership without multiplying left-hand rows
+    -- for duplicate keys. Resolve the nested SELECT in its own scope.
+    local function where_clause(n,marker)
+      if idiomatic and n.kind=='UnaryExpression' and n.operator:lower()=='not' and membership_filter(n.rhs) then
+        return {kind='unary',operator='not',operand=where_clause(n.rhs,true),type=boolean,span=n.span}
+      end
+      if idiomatic and n.kind=='BinaryExpression' and membership_filter(n) then
+        local op=n.operator:lower()
+        if op~='and' and op~='or' then reject(n,'SEM-SQL-IN','Expected a Boolean membership condition') end
+        local a=where_clause(n.lhs,marker or op=='or')
+        local b=where_clause(n.rhs,marker or op=='or')
+        if a and b then return binary(n,op,a,b,true) end
+        return a or b
+      end
+      if idiomatic and n.kind=='InExpression' and n.subquery then
+        local right,fields=query(n.subquery)
+        if #fields~=1 or not plan.from then
+          reject(n,'SEM-SQL-IN','IN requires one subquery column and an outer table')
+        end
+        local alias='__sas_in_'..(#plan.joins+1)
+        while qualified[alias] or lookup[alias]~=nil do alias=alias..'_' end
+        local field=fields[1]
+        local ref={kind='identifier',identifier={identifier={name=field.name},qualifier=alias},
+          type=field.type,column_id=alias..'.'..field.name:lower(),output_name=field.name}
+        local left=expr(n.value,false)
+        if marker then
+          -- Under OR/NOT, filtering early would discard rows needed by the
+          -- other predicate. Join one marker per normalized membership key.
+          local key=ref
+          if field.type.kind=='character' then
+            key={kind='call',function_id='TRIMN',args={ref},type=field.type}
+          end
+          local marked={kind='select',distinct=true,from={query=right,alias=alias},
+            columns={{expr=key,alias='member_key'},
+              {expr={kind='literal',value=1,type=numeric},alias='matched'}}}
+          local function member(name,t)
+            return {kind='identifier',identifier={identifier={name=name},qualifier=alias},type=t,
+              column_id=alias..'.'..name,output_name=name}
+          end
+          plan.joins[#plan.joins+1]={type='left',source={query=marked,alias=alias},
+            on=binary(n,'=',left,member('member_key',field.type),true)}
+          plan.hidden_join_columns=true
+          return binary(n,n.negated and '=' or '^=',member('matched',numeric),sql_missing(numeric,n),true)
+        end
+        local on=binary(n,'=',left,ref,true)
+        plan.joins[#plan.joins+1]={type=n.negated and 'left_anti' or 'left_semi',
+          source={query=right,alias=alias},on=on}
+        return
+      end
+      return predicate(n,false)
+    end
+    if q.where then
+      where_plan=plan
+      plan.where=where_clause(q.where)
+      where_plan=nil
+    end
     local groups,group_expressions={},{}
     unqualified_aliases=true
     for _,g in ipairs(q.group_by) do
@@ -3170,7 +3332,7 @@ local function spark_sql_statement(st,ctx,noprint)
       plan=clean_calculated(plan,cols,sources,projection_references)
     end
     local ordering
-    if ctx.options.spark_fidelity=='idiomatic' and not has_aggregate and #plan.group_by==0 then
+    if idiomatic and #(plan.joins or {})==#q.joins and not has_aggregate and #plan.group_by==0 then
       ordering=sql_order(plan,cols,relations,ctx)
     end
     for _,o in ipairs(plan.order_by) do o.semantic_expr=nil end

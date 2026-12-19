@@ -124,6 +124,15 @@ function M.SAS_NORMAL() return 'RANDN()' end
 function M.SAS_UUID_BINARY() return "UNHEX(REPLACE(UUID(), '-', ''))" end
 function M.UUIDGEN() return 'UUID()' end
 
+function M.SAS_PUT_LIST(a,node)
+  local fields={}
+  for i,arg in ipairs(a) do
+    fields[i]=node.args[i].type.kind=='numeric' and
+      'TRIM('..M.SAS_BEST({arg},{resolved_signature={width=12}})..')' or 'TRIM('..text(arg)..')'
+  end
+  return "CONCAT_WS(' ', "..table.concat(fields,', ')..')'
+end
+
 function M.SAS_VARYING(a)
   local w='CAST('..a[3]..' AS INT)'
   local size="CAST(LEAST("..w..", GREATEST(0, "..a[2]..")) AS INT)"

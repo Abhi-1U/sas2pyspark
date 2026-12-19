@@ -322,7 +322,13 @@ local function scan_inputs(step,ctx)
     return s
   end
   if step.merge then
-    return node(ctx,'MatchMerge',step,{inputs={scan(inputs[1],1),scan(inputs[2],2)},plan=copy(step.merge)})
+    local joined=scan(inputs[1],1)
+    for i,plan in ipairs(step.merge_plans or {step.merge}) do
+      local pair=copy(plan)
+      if step.merge.left_marker then pair.left_only=false end
+      joined=node(ctx,'MatchMerge',step,{inputs={joined,scan(inputs[i+1],i+1)},plan=pair})
+    end
+    return joined
   end
   local schema=copy(step.input_schema or schema_of(inputs))
   local aligned={}
@@ -546,7 +552,7 @@ function M.lower_data_step(step,ctx)
   find_outputs(step.statements)
   if not explicit then emit(ctx,state.input,step,nil,step.output_targets) end
   local roots={};for i=start_roots+1,#ctx.roots do roots[#roots+1]=ctx.roots[i] end
-  return I.lowered_node(ctx,'IRSubgraph',step,{source_kind='data_step',
+  return I.lowered_node(ctx,'IRSubgraph',step,{source_kind='data_step',warnings=copy(step.warnings),
     roots=roots,internal_columns=copy(ctx.active_internals),output_schemas=copy(step.output_schemas)}),ctx.diagnostics
 end
 local proc_nodes={sort='Sort',means='Aggregate',freq='Aggregate',

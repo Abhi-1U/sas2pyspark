@@ -439,6 +439,22 @@ function Parser:statement()
     local length=self:read_name()
     return node(self.src,'PutVarying',t.a,self:semicolon(),{field=field,length=length,width=tonumber(width)})
   end
+  if kw=='PUT' and self:peek(1).v~='=' and self:peek(1).v~='+' then
+    self:take()
+    local items={}
+    while not self:is(';') do
+      local item=self:peek()
+      if item.typ=='string' then
+        self:take()
+        local literal=require('sas2pyspark.lexer.literals').scan(self.src,item.a,self.ctx.yearcutoff)
+        if not literal or literal.kind~='string' then return self:unsupported(t.a,'Expected quoted PUT text') end
+        items[#items+1]=require('sas2pyspark.ast.nodes').literal(literal)
+      elseif identifier(item) then
+        items[#items+1]={tag='VariableRef',name=self:read_name(),span=span(self.src,item.a,item.b)}
+      else return self:unsupported(t.a,'Expected PUT variables or quoted literals') end
+    end
+    return node(self.src,'PutList',t.a,self:semicolon(),{items=items})
+  end
   if kw=='OUTPUT' then return self:output_stmt() end
   if kw=='CALL' then return self:call_stmt() end
   if kw=='SUBSTR' and self:peek(1).v=='(' then return self:substring_assignment() end

@@ -122,6 +122,7 @@ local function input_relations(graph,dialect)
     if plan.kind=='set_operation' then query(plan.left);query(plan.right);return end
     local function source(t)
       if t and t.name then add(table.concat(t.name.parts,'.')) end
+      if t and t.query then query(t.query) end
     end
     source(plan.from)
     for _,join in ipairs(plan.joins or {}) do source(join.source) end
@@ -444,7 +445,10 @@ function M.emit(ir, ctx)
       local native,frame,target,reads
       local delta_builder=clean and profile=='minio-delta' and not ctx.options.spark_lazy_work
       local columns=delta_builder or bundle.native_columns
-      if graph.source_kind=='data_step' and tables and (not bound or columns) then
+      if graph.source_kind=='data_step' and root and root.target.properties and root.target.properties.put_record
+          and ctx.options.spark_fidelity=='idiomatic' then
+        native=data.dataframe(graph,emission_context,{{columns={{name='line',spark_type='STRING'}}}})
+      elseif graph.source_kind=='data_step' and tables and (not bound or columns) then
         if ctx.options.spark_fidelity=='idiomatic' and not ctx.options.spark_stage_run_id and
             ctx.options.spark_output_policy~='replace' then
           native=(not ctx.options.spark_lazy_work and list_macro.stack(graph,bundle,tables,emission_context))
@@ -494,7 +498,7 @@ function M.emit(ir, ctx)
         end
       end
       if is_sort and ctx.options.spark_output_policy~='replace' then
-        native=sort.key_dataframe(root.input.plan,emission_context)
+        native=sort.key_dataframe(root.input.plan,emission_context,tables)
       end
       if is_sort and not native and root.input.plan.dupout then
         if profile=='minio-delta' or profile=='minio-hive' or ctx.options.spark_output_policy~='replace' then
@@ -522,8 +526,13 @@ function M.emit(ir, ctx)
           end
         end
       end
+      local warnings={}
+      for code,message in pairs(graph.warnings or {}) do
+        warnings[#warnings+1]='# WARNING '..code..' '..message:gsub('[\r\n]',' ')
+      end
+      table.sort(warnings)
       python_steps[index]={first=first,last=#bundle.statements,root=root,label=label,names=names,
-        order_warning=is_sort and sort.order_warning(root.input.plan,line),
+        order_warning=is_sort and sort.order_warning(root.input.plan,line) or #warnings>0 and table.concat(warnings,'\n'),
         native=native,group=group,frame=frame,target=target,reads=reads,inputs=inputs}
     end
   end

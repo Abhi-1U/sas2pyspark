@@ -54,7 +54,7 @@ function M.emit(query,ctx,table_schema,options)
     end
     return 'F.col('..py.literal((alias and quote(alias)..'.' or '')..quote(name))..')'
   end
-  local union=query.kind=='set_operation' and query.op=='union_all' and
+  local union=query.kind=='set_operation' and
     ctx.options.spark_fidelity=='idiomatic' and ctx.options.spark_native_inputs
   local lazy=ctx.options.spark_lazy_work
   local function frame(label,value)
@@ -73,8 +73,15 @@ function M.emit(query,ctx,table_schema,options)
     (#(query.order_by or {})==0 or ctx.options.spark_write_order=='skip')
   local reads
   if ctx.options.spark_fidelity=='idiomatic' and #(query.joins or {})>0 then reads={} end
-  local emit
-  local function source(from)
+  local function expression(current)
+    if lazy and current:find('\n',1,true) then
+      return '(\n    '..current:gsub('\n','\n    ')..'\n)'
+    end
+    return current
+  end
+
+  local emit,combine
+  local function source(from,joined)
     if not from then return frame('source','spark.range(1).drop("id")') end
     local result
     if from.name then
@@ -85,7 +92,7 @@ function M.emit(query,ctx,table_schema,options)
       local dynamic=macros and macros.names and macros.names.tables[name:lower()]
       local table_expr=py.input(ctx,name,table.concat(parts,'.'))
       if lazy then
-        local alias=from.alias or (reads and from.name.parts[#parts])
+        local alias=from.alias or (joined and from.name.parts[#parts])
         return alias and table_expr..'.alias('..py.literal(alias)..')' or table_expr
       end
       if reads then
@@ -102,7 +109,12 @@ function M.emit(query,ctx,table_schema,options)
       end
       result=union and table_expr or frame('source',table_expr)
     elseif from.query then
-      result=emit(from.query)
+      if from.query.kind=='set_operation' then
+        result=combine(from.query)
+      else
+        result=emit(from.query)
+      end
+      if result then result=expression(result) end
     end
     if result and from.alias then
       result=frame('source',result..'.alias('..py.literal(from.alias)..')')
@@ -129,8 +141,9 @@ function M.emit(query,ctx,table_schema,options)
   end
 
   emit=function(q,arm)
-    if q.kind~='select' or q.having or q.remerge or q.limit or q.macro_capture then return end
-    local current=source(q.from)
+    if q.kind~='select' or (q.having and ctx.options.spark_fidelity~='idiomatic') or q.remerge or q.limit or q.macro_capture then return end
+    local joined=#(q.joins or {})>0
+    local current=source(q.from,joined)
     if not current then return end
     local calculated={}
     local function resolve(node)
@@ -140,13 +153,13 @@ function M.emit(query,ctx,table_schema,options)
       return column(name,qualifier)
     end
     for _,join in ipairs(q.joins or {}) do
-      local other=source(join.source)
+      local other=source(join.source,true)
       local how=join.type:lower()
       if not other then return end
       if how=='cross' and not join.on then
         current=frame('joined',method(current,'crossJoin',{other}))
       else
-        if how~='left' and how~='right' and how~='inner' and how~='full' then return end
+        if how~='left' and how~='right' and how~='inner' and how~='full' and how~='left_semi' and how~='left_anti' then return end
         local pred=expressions.predicate(join.on,ctx,resolve)
         if not pred then return end
         current=frame('joined',method(current,'join',{other,pred,py.literal(how)},reads and 112 or nil))
@@ -174,11 +187,24 @@ function M.emit(query,ctx,table_schema,options)
       aliases[names[i]:lower()]=i
       reserved[names[i]:lower()]=true
     end
-    local groups,group_keys,group_names={},{},{}
+    local function private_name(name)
+      while reserved[name] do name=name..'_' end
+      reserved[name]=true
+      return name
+    end
+    local groups,group_keys,group_names,computed={},{},{},{}
     for i,key in ipairs(q.group_by or {}) do
       local name,qualifier=identifier(key)
-      if key.kind~='identifier' or not name then return end
-      groups[i]=column(name,qualifier)
+      if key.kind=='identifier' and name then
+        groups[i]=column(name,qualifier)
+      elseif ctx.options.spark_fidelity=='idiomatic' then
+        local value=expressions.emit(key,ctx,resolve)
+        if not value then return end
+        name=private_name('__sas_group_'..i)
+        computed[value]=name
+        if key.type.kind=='character' then value='F.rtrim(F.coalesce('..value..', F.lit("")))' end
+        groups[i]=value..'.alias('..py.literal(name)..')'
+      else return end
       if options.list_filter and q==query then
         groups[i]='F.rtrim('..groups[i]..').alias('..py.literal(name)..')'
       end
@@ -199,6 +225,10 @@ function M.emit(query,ctx,table_schema,options)
         width=tonumber(node.args[2].value)
         if not width then return end
         node=node.args[1]
+      end
+      if next(computed) then
+        local key=computed[expressions.emit(node,ctx,resolve)]
+        if key then return key,width end
       end
       if node.kind=='identifier' then
         return group_keys[node.column_id or (identifier(node) or ''):lower()],width
@@ -225,13 +255,20 @@ function M.emit(query,ctx,table_schema,options)
       end
       return true
     end
-    local direct=direct_summary()
-    local fields,stats,updates={},{},{}
+    local direct=not q.having and direct_summary()
+    -- Global HAVING is a predicate over the single summary row.
+    local having,condition
+    if q.having and #groups==0 then
+      condition=expressions.predicate(q.having,ctx,resolve)
+      if not condition then return end
+      having=private_name('__sas_having')
+    end
+    local fields,stats,updates,summaries={},{},{},{}
     local skip_until=0
     for i,field in ipairs(q.columns) do
       if i<=skip_until then goto continue end
       local node=field.expr
-      if native and field.wildcard_width then
+      if native and field.wildcard_width and not q.hidden_join_columns then
         local _,alias=identifier(node)
         local star='*'
         if field.qualified_star and alias then
@@ -262,6 +299,7 @@ function M.emit(query,ctx,table_schema,options)
             if direct then updates[#updates+1]={field_name(key_name),value} end
           end
         else
+          summaries[value]=names[i]
           if direct and node.function_id=='COUNT' then
             value=value..'.cast("double")'
           elseif not direct then
@@ -298,14 +336,41 @@ function M.emit(query,ctx,table_schema,options)
       end
       ::continue::
     end
+    if having then fields[#fields+1]='('..condition..').alias('..py.literal(having)..')' end
     if #groups>0 then
+      -- Resolve HAVING against grouped outputs. Reuse selected aggregates
+      -- and introduce hidden columns only for additional summaries.
+      if q.having then
+        local post=setmetatable({}, {__index=ctx})
+        post.grouped_value=function(node)
+          if node.kind=='aggregate' then
+            local value=expressions.emit(node,ctx,resolve)
+            if not value then return end
+            if not summaries[value] then
+              local name=private_name('__sas_having_'..(#stats+1))
+              summaries[value]=name
+              stats[#stats+1]='('..value..').alias('..py.literal(name)..')'
+            end
+            return column(summaries[value])
+          end
+          local name=group_keys[node.column_id]
+          if not name and next(computed) then name=computed[expressions.emit(node,ctx,resolve)] end
+          if name then return column(name) end
+        end
+        condition=expressions.predicate(q.having,post,resolve)
+        if not condition then return end
+      end
       if #stats==0 then return end
       current=frame('summary',method(method(current,'groupBy',groups),'agg',stats))
+      if condition then current=frame('filtered',method(current,'filter',{condition})) end
     end
     if direct then
       for _,args in ipairs(updates) do current=frame('formatted',method(current,'withColumn',args)) end
     elseif #fields~=1 or fields[1]~=py.literal('*') then
       current=frame('selected',method(current,'select',fields))
+    end
+    if having then
+      current=frame('filtered',method(current,'filter',{column(having)})..'.drop('..py.literal(having)..')')
     end
     if q.distinct then current=frame('distinct_rows',method(current,'distinct',{})) end
     local skip_sort=q==query and table_schema and ctx.options.spark_write_order=='skip'
@@ -329,26 +394,37 @@ function M.emit(query,ctx,table_schema,options)
     return current,names,native,direct
   end
 
-  local function expression(current)
-    if lazy and current:find('\n',1,true) then
-      return '(\n    '..current:gsub('\n','\n    ')..'\n)'
+  -- Flatten consecutive ALL arms only. A distinct boundary must be applied
+  -- before any later UNION ALL, even for a set operation in a derived table.
+  combine=function(root)
+    if ctx.options.spark_fidelity~='idiomatic' or not ctx.options.spark_native_inputs then return end
+    local frames={}
+    local columns=root==query and table_schema and table_schema.columns
+    local function align()
+      return require('sas2pyspark.transpilers.idiomatic').align_columns(
+        frames,columns,{positional=true,identifier=field_name})
     end
-    return current
-  end
-
-  if union then
-    -- Flatten only UNION ALL. A distinct UNION anywhere needs SQL semantics.
-    local frames,columns={},table_schema and table_schema.columns
     local function append(q)
       if q.kind=='set_operation' then
-        return q.op=='union_all' and not q.limit and append(q.left) and append(q.right)
+        if q.limit or not append(q.left) or not append(q.right) then return end
+        if q.op=='union' then
+          local aligned=align()
+          if not aligned then return end
+          -- Normalize SAS character widths before eliminating duplicates.
+          local pads={}
+          for _,field in ipairs(columns) do
+            if field.sas.type=='character' then
+              pads[#pads+1]=field_name(field.name)..': SAS.char_pad('..column(field.name)..', '..field.sas.length..')'
+            end
+          end
+          if #pads>0 then aligned=aligned..'.withColumns({'..table.concat(pads,', ')..'})' end
+          frames={aligned..'.distinct()'}
+        elseif q.op~='union_all' then return end
+        return true
       end
-      -- Joined branches need their own qualified inputs and read bindings.
-      if #(q.joins or {})>0 then return end
       local value,names=emit(q,true)
       if not value then return end
       if not columns then
-        -- A standalone SELECT has no write descriptor.
         columns={}
         local output=require('sas2pyspark.dialects.spark_output')
         for i,field in ipairs(q.columns) do
@@ -361,8 +437,12 @@ function M.emit(query,ctx,table_schema,options)
       frames[#frames+1]=expression(value)
       return true
     end
-    if not append(query) then return end
-    local aligned=require('sas2pyspark.transpilers.idiomatic').align_columns(frames,columns,{positional=true,identifier=field_name})
+    if not append(root) then return end
+    if #frames==1 then return frames[1] end
+    return align()
+  end
+  if union then
+    local aligned=combine(query)
     if aligned then return lines,aligned,reads end
     return
   end

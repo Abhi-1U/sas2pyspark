@@ -405,6 +405,7 @@ function Parser:select_core()
   -- grouped columns, functional dependencies and actual SAS remerge behavior.
   local aggregate_names={SUM=true,AVG=true,MEAN=true,COUNT=true,N=true,FREQ=true,
     NMISS=true,MIN=true,MAX=true,RANGE=true,STD=true,VAR=true}
+  if self.opts.spark_fidelity=='idiomatic' then aggregate_names.MEDIAN=true end
   local function aggregate(e)
     if type(e)~='table' then return false end
     if e.kind=='CallExpression' and #e.args==1 and #e.callee==1 and aggregate_names[e.callee[1].key:upper()] then return true end

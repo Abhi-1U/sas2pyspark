@@ -41,7 +41,7 @@ from .intervals import intck, intnx
 from ._scalar import PUBLIC as _PUBLIC, register_sql, strict_errors
 from . import calendar as _calendar, characters as _characters, numeric as _numeric, prx as _prx
 from .prx import prxparse
-from .dataframe import align_column_schema, assert_unique, do_rows, do_sequence, finite, with_running_state
+from .dataframe import align_column_schema, assert_unique, do_final, do_rows, do_sequence, finite, with_running_state
 from .session import macro_items, macro_tables
 
 

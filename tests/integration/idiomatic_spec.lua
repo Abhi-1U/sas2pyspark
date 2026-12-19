@@ -152,7 +152,7 @@ describe('PySpark fidelity',function()
       ..joins..'; quit;'
     local ordered='proc sql; create table joined as select T1.*, T2.amount as second, T3.amount+1 as third '
       ..joins..' order by second; quit;'
-    local fallback='proc sql; create table joined as select T1.*, T2.amount as second, put(intnx("year",T3.amount,1),date9.) as third '
+    local fallback='proc sql; create table joined as select T1.*, T2.amount as second, put(intnx("qtr",T3.amount,1),date9.) as third '
       ..joins..'; quit;'
     for _,profile in ipairs{'generic','minio-hive','minio-delta'} do
       local function trusted(sql)
@@ -181,7 +181,7 @@ describe('PySpark fidelity',function()
       data priced; set work.orders; net=amount*2; run;
       proc sql;
         create table work.formatted as
-        select a.*, put(intnx("year",a.net,1),date9.) as code from priced a;
+        select a.*, put(intnx("qtr",a.net,1),date9.) as code from priced a;
         select * from work.formatted;
       quit;
       data reports.sales; set formatted; run;
@@ -484,11 +484,15 @@ describe('Idiomatic SAS input and BY handling',function()
       data work.recon; merge work.check_1 work.check_2; by check; run;]]
     local result=compile(sql)
     assert.is_true(result.ok)
-    assert.matches('FULL OUTER JOIN',result.sql.python,1,true)
+    assert.matches('master.join(',result.sql.python,1,true)
+    assert.matches('"full"',result.sql.python,1,true)
+    assert.is_nil(result.sql.python:find('spark.sql(',1,true))
     for _,extension in ipairs{' group by id',''} do
       local multi=sql:gsub('as paid_sum from work.orders','as paid_sum from work.orders'..extension)
       if extension=='' then multi=multi:gsub('sum%(amount%) format=comma10.0 as paid_sum','amount as paid_sum') end
-      diagnostic(compile(multi),'SEM-MERGE-UNIQUE','error')
+      local checked=compile(multi)
+      diagnostic(checked,'SAS-MERGE-002','warning')
+      assert.matches('SAS.assert_unique(',checked.sql.python,1,true)
     end
   end)
 
@@ -918,10 +922,11 @@ describe('Idiomatic PROC SQL UNION ALL',function()
     assert.matches('.alias("next_id")',job,1,true)
   end)
 
-  it('keeps distinct unions, strict mode and native opt-out on the SQL path',function()
+  it('preserves distinct boundaries and leaves strict mode and native opt-out on SQL',function()
+    local mixed=generate((sql:gsub('union all','union',1)),'idiomatic')
+    assert.matches('.distinct()',mixed,1,true)
+    assert.is_nil(mixed:find('spark.sql(',1,true))
     for _,job in ipairs{
-      generate((sql:gsub('union all','union',1)),'idiomatic'),
-      generate((sql:gsub('union all','union')),'idiomatic'),
       generate(sql,'strict'),
       generate(sql,'idiomatic',{spark_native_inputs=false}),
     } do
@@ -966,11 +971,18 @@ describe('Idiomatic observation order and control flow',function()
     assert.is_nil(code:find('selectExpr',1,true))
     local ordered=build(dedup,{observation_order={['work.orders']={
       key='amount',stable=true,unique=true,source='metadata'}}})
-    assert.matches('ROW_NUMBER()',success(ordered),1,true)
+    assert.matches('F.row_number()',success(ordered),1,true)
     assert.is_nil(has(ordered,'SEM-SORT-TIES'))
     assert.is_nil(success(ordered):find('SAS-ORDER-001',1,true))
     assert.is_truthy(has(build(dedup,{spark_fidelity='strict'}),'SEM-ORDER-REQUIRED'))
-    assert.is_truthy(has(build('proc sort data=orders out=kept noduprecs;by id;run;'),'SEM-ORDER-REQUIRED'))
+    for _,option in ipairs{'nodup','noduprecs'} do
+      local src='proc sort data=orders out=kept '..option..';by id;run;'
+      local result=build(src)
+      assert.matches('SAS-ORDER-002',success(result),1,true)
+      assert.matches('F.lag(record)',success(result),1,true)
+      assert.equals('warning',has(result,'SEM-SORT-TIES').severity)
+      assert.is_truthy(has(build(src,{spark_fidelity='strict'}),'SEM-ORDER-REQUIRED'))
+    end
   end)
   it('marks only unordered NODUPKEY steps with their source and all BY keys',function()
     local source='proc sort data=orders out=a;by id;run;\nproc sort data=orders out=b nodupkey;by id code;run;'
@@ -1214,5 +1226,136 @@ describe('PROC SQL character widths on grouping keys',function()
     local code=summary('count(*) as N, Region length=10')
     assert.is_nil(code:find('spark.sql(',1,true))
     assert.matches('%.agg%(.+%.select%(.+F%.col%("N"%).+SAS%.char_pad%(F%.col%("Region"%), 10%)',code)
+  end)
+end)
+
+describe('Idiomatic native sorts and SQL',function()
+  local function compile(source,options)
+    local opts=options or {}
+    opts.dialect='pyspark'
+    opts.spark_fidelity=opts.spark_fidelity or 'idiomatic'
+    opts.schema_provider={orders={{name='id',type='numeric'},{name='amount',type='numeric'},
+      {name='code',type='character',length=8}},lookup={{name='id',type='numeric'}}}
+    return compiler.transpile(source,opts)
+  end
+  local function native(source,options)
+    local result=compile(source,options)
+    assert.is_true(result.ok,result.diagnostics[1] and result.diagnostics[1].message)
+    local code=result.sql.python
+    assert.is_nil(code:find('spark.sql(',1,true),code)
+    assert.is_nil(code:find('F.expr(',1,true),code)
+    return code
+  end
+
+  it('sorts mixed keys before renaming and respects skipped final ordering',function()
+    local src='proc sort data=orders out=dst(rename=(id=account));by descending id code;run;'
+    local code=native(src,{spark_write_order='preserve'})
+    assert.matches('.desc_nulls_last()',code,1,true)
+    assert.matches('F.rtrim(F.coalesce(',code,1,true)
+    assert.matches('.alias("account")',code,1,true)
+    assert.is_nil(native(src):find('.orderBy(',1,true))
+  end)
+
+  it('uses verified order for a shared character-key split on Delta',function()
+    local code=native('proc sort data=orders nodupkey dupout=bad;by code;run;',{
+      spark_profile='minio-delta',observation_order={orders={
+        key='id',stable=true,unique=true,source='metadata'}}})
+    assert.matches('Window.partitionBy(F.rtrim(',code,1,true)
+    assert.matches('F.col("`id`").asc_nulls_first()',code,1,true)
+    assert.is_nil(code:find('SAS-ORDER-',1,true))
+    local rejected=assert(code:find('"bad"',1,true))
+    assert.is_truthy(code:find('"orders"',rejected,true))
+  end)
+
+  it('uses native summary functions and keeps MEDIAN with multiple arguments scalar',function()
+    local code=native([[proc sql;select count(code) as c, count(distinct id) as n,
+      avg(amount) as av, min(amount) as lo, max(amount) as hi, std(amount) as sd,
+      var(amount) as v, median(amount) as med from orders;quit;]])
+    for _,fn in ipairs{'rtrim','countDistinct','avg','min','max','stddev_samp','var_samp','median'} do
+      assert.matches('F.'..fn..'(',code,1,true)
+    end
+    assert.matches('SAS.median(',native('proc sql;select median(id,amount) as x from orders;quit;'),1,true)
+  end)
+
+  it('compiles nested filters, groups, remerge and joined union arms across profiles',function()
+    local src=[[
+      proc sql;
+        create table x as select a.id from
+          (select id,sum(amount) as total from orders group by id having count(*)>1) a
+          where a.id in (select id from lookup) and a.total between 1 and 3;
+        create table y as select upcase(code) as c,count(*) as n from orders
+          group by calculated c having calculated n>1;
+        create table z as select id,amount,avg(amount) as av from orders
+          group by id having amount>calculated av;
+        create table u as select a.id from orders a inner join lookup b on a.id=b.id
+          union select id from lookup union all select id from orders;
+      quit;]]
+    for _,opts in ipairs{{},{spark_lazy_work=true},{spark_profile='minio-delta'},{spark_profile='minio-hive'}} do
+      local code=native(src,opts)
+      for _,part in ipairs{'left_semi','.distinct()', '.over(Window.partitionBy(','.groupBy(','.filter('} do
+        assert.matches(part,code,1,true)
+      end
+    end
+  end)
+
+  it('rejects invalid membership widths, correlation, and nested target reads',function()
+    for _,source in ipairs{
+      'select id from orders where id in (select id,amount from orders)',
+      'select id from orders a where id in (select id from lookup where id=a.id)',
+      'select id from (select id from dst) d',
+      'select id from orders where amount > (select id from lookup)',
+    } do
+      assert.is_false(compile('proc sql; create table dst as '..source..';quit;').ok)
+    end
+  end)
+end)
+
+describe('Native DATA step expressions',function()
+  local function native(program,extra)
+    local opts=extra or {}
+    opts.spark_lazy_work=true
+    local code=generate(program,'idiomatic',opts)
+    for _,sql in ipairs{'spark.sql(', 'F.expr(', '.selectExpr('} do
+      assert.is_nil(code:find(sql,1,true),code)
+    end
+    return code
+  end
+
+  it('keeps sequence-only BY and unordered LAG explicit',function()
+    local code=native('data flags; set orders; by id; f=first.id; l=last.id; run;',
+      {observation_order={key='amount',source='metadata',stable=true,unique=true}})
+    assert.matches('F.lag(F.struct(',code,1,true)
+    assert.matches('F.lead(F.struct(',code,1,true)
+    assert.matches('WARNING SAS-BY-001',code,1,true)
+    local lag=native('data history; set orders; prev=lag(amount); run;')
+    assert.matches('WARNING SAS-ORDER-003',lag,1,true)
+    assert.matches('Window.orderBy(',lag,1,true)
+    local strict=compiler.transpile('data history; set orders; prev=lag(amount); run;',
+      {dialect='pyspark',schema_provider=schema,spark_fidelity='strict'})
+    assert.is_false(strict.ok)
+    assert.equals('SEM-ORDER-REQUIRED',strict.diagnostics[1].code)
+  end)
+
+  it('uses Column expressions for simple and computed splits and list PUT',function()
+    local code=native([[
+      data yes no; set orders; if amount>0 then output yes; else output no; run;
+      data good bad; set orders; flag=(amount>0); if flag then output good; else output bad; run;
+      data _null_; set orders; put 'order' id; run;
+    ]])
+    assert.matches('df_yes = shared.filter(',code,1,true)
+    assert.matches('df_good = shared.filter(',code,1,true)
+    assert.matches('queries.append(df)',code,1,true)
+    assert.matches('WARNING SAS-PUT-001',code,1,true)
+  end)
+
+  it('uses sequence expansion and native state folds for counted DO',function()
+    local code=native([[
+      data simple; set orders; do i=1 to id; output; end; run;
+      data snapshots; set orders; x=amount; do i=1 to id; x=x*2;output;end;run;
+      data finalval; set orders; x=amount; do i=1 to id; x=x*2;end;run;
+    ]])
+    for _,name in ipairs{'SAS.do_sequence(', 'SAS.do_rows(', 'SAS.do_final('} do
+      assert.matches(name,code,1,true)
+    end
   end)
 end)

@@ -143,6 +143,24 @@ def do_sequence(start, stop, increment):
         F.raise_error(F.lit("SAS DO index exceeds exact integer range")).cast("double")))
 
 
+def do_final(start, stop, increment, initial, advance, index):
+    """Fold a counted DO without OUTPUT, retaining the exit index on zero trips."""
+    items, step = _loop_items(start, stop, increment)
+    fields = tuple(initial)
+
+    def pack(values):
+        return F.struct(*[number(values[name]).alias(name) for name in fields])
+
+    def iterate(state, item):
+        updates = advance(state, item.cast("double"))
+        next_index = F.when(F.abs(item + step) <= 2**53, (item + step).cast("double")).otherwise(
+            F.raise_error(F.lit("SAS DO index exceeds exact integer range")).cast("double")
+        )
+        return pack({**updates, index: next_index})
+
+    return F.aggregate(items, pack({**initial, index: start}), iterate)
+
+
 def do_rows(start, stop, increment, initial, advance, index):
     """Build one array of OUTPUT snapshots per input row.
 

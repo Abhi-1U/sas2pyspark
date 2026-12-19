@@ -41,7 +41,7 @@ local blocked_fields = {
   pass_through=true, passthrough=true, connect=true, macro_dependent=true,
   macro_required=true, unsupported=true, raw_sql=true, sas_source=true,
 }
-local join_types = {inner='INNER',left='LEFT',right='RIGHT',full='FULL',cross='CROSS'}
+local join_types = {inner='INNER',left='LEFT',right='RIGHT',full='FULL',cross='CROSS',left_semi='LEFT SEMI',left_anti='LEFT ANTI'}
 local aggregate_names = {SUM=true,COUNT=true,AVG=true,MIN=true,MAX=true}
 
 local function span(n)

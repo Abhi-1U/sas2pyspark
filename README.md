@@ -156,17 +156,27 @@ The Lua API defaults to its existing embedded runner, available from the CLI
 with `--spark-profile generic`. Explicit Iceberg, output-policy and persistent
 staging options retain their existing generic behavior.
 
-The function writes output tables and returns an ordered list of DataFrames for
-standalone PROC SQL SELECT queries. DATA steps, CREATE TABLE AS SELECT and
-PROC SQL NOPRINT produce no entries in that list. A program that only writes
-tables or captures macro variables returns `[]`. Scans, projections, filters, scalar assignments,
-aligned SET unions, and eligible counted DO steps can use the DataFrame API.
-They reuse the compiler's
-typed expressions via `F.expr` and `selectExpr`. One graph uses one execution
-path. Other stateful steps, procedure queries, staging, and Iceberg replacement use
-the Spark SQL renderer within the function. A statement failure stops the
-function. Tables already written are visible to the caller. Query DataFrames
-follow Spark's lazy execution model.
+The function writes output tables and returns an ordered list of lazy query
+DataFrames. Standalone PROC SQL SELECT and supported DATA _NULL_ PUT statements
+produce entries. A program that only writes tables or captures macro variables
+returns `[]`. A statement failure stops the function. Tables already written
+remain visible to the caller.
+
+Idiomatic mode uses PySpark Columns for supported DATA step expressions,
+including character `COALESCE`, DAY/MONTH/YEAR `INTCK` and `INTNX`, and
+`PUT(INTNX('year',amount,1),date9.)`. Omitted alignment defaults to BEGINNING.
+DATALINES, aligned SET inputs, conditional output splits, numeric counted DO
+loops and supported windows can run as native DataFrame transformations.
+Simple index expansion uses `SAS.do_sequence`. Numeric state folds use
+`SAS.do_rows` for a final OUTPUT per iteration or `SAS.do_final` for the
+post-loop state. Use the matching `sas_runtime` package with generated jobs.
+Other plans can still use SQL expressions or Spark SQL.
+
+A final list PUT such as `data _null_; set orders; put 'order' id; run;`
+returns one `line` column in the query list. The caller can display the
+DataFrame or write it to a log. `SAS-PUT-001` flags the display and order
+assumptions. This form separates trimmed items with spaces and uses BEST12.
+for numeric variables. It does not implement arbitrary SAS log formatting.
 
 Use `--output-format sql` to export SQL explicitly from either Spark target.
 
@@ -489,8 +499,8 @@ their SAS helpers.
 The compiler walks typed variable versions before generating Python. It
 removes unused assignments, propagates copies, shares repeated expressions,
 and folds recognized IF/ELSE chains into `F.when` ladders. Compatible outputs
-share a persisted projection with cleanup in `finally`. Left MERGE on numeric
-keys uses a null-safe join and checks undeclared lookup uniqueness. Other
+share a persisted projection with cleanup in `finally`. MERGE uses null-safe
+joins and checks undeclared lookup uniqueness. Other
 shapes can use the existing DataFrame and Spark SQL paths. SQL fallbacks
 retain their stricter expression semantics. See the [SHOP examples](examples/shop_idiomatic/README.md).
 
@@ -647,9 +657,10 @@ In idiomatic native mode, PROC SQL appends such as
 same helper with `positional=True`. The first SELECT supplies the output
 names. Later SELECTs match by position, even when aliases differ. Each
 branch must have the same number of columns with compatible types.
-Filters and expressions run before alignment. Duplicate rows are retained.
-Queries that mix in a distinct `UNION` or require unsupported DataFrame
-operations continue through Spark SQL.
+Filters, joins and expressions run before alignment. `UNION ALL` keeps
+duplicates. Each `UNION` normalizes character widths and applies
+`.distinct()` at that boundary, so a later `UNION ALL` can reintroduce
+duplicates. Unsupported DataFrame expressions can still use Spark SQL.
 
 For a single SET input, idiomatic mode treats an unconditional
 `ID = INPUT(ID,8.);` as a replacement of the character column with a
@@ -964,11 +975,18 @@ Each call site reads its own queue in the observation sequence, even across BY
 boundaries. A subsetting IF before the assignment changes which rows reach the
 queue. Conditional and loop-scoped calls receive diagnostics.
 
+In idiomatic mode, a single SET input with no sequence uses declared sort
+keys followed by the projected input values in schema order for LAG and DIF.
+`SAS-ORDER-003` flags this choice in the diagnostics and generated Python.
+Value order cannot recover original SAS observation order. Verify the business
+order before using the result. Strict mode requires order evidence.
+
 `FIRST.customer` and `LAST.customer` compare the `(region, customer)` prefix
 against the preceding or following observation. A change in region starts a
 new customer group. Numeric missing keys compare equal, and Spark compares
-character keys under SAS trailing-blank rules. Ordinary BY requires the
-declared source sort order. BY NOTSORTED keeps contiguous runs in original
+character keys under SAS trailing-blank rules. Ordinary BY normally requires
+the declared source sort order. Given a verified sequence alone, idiomatic SET
+compares neighboring rows and emits `SAS-BY-001` for review. BY NOTSORTED keeps contiguous runs in original
 observation order, including a new run when the same key reappears.
 
 Provide the SAS row sequence as a real, non-null, unique numeric column whose
@@ -1087,7 +1105,7 @@ Spark reads still need an explicit ORDER BY.
 BY can follow statements that use `FIRST.` and `LAST.` after SET or MERGE.
 In idiomatic mode, ordinary SET boundary flags can use the declared sort
 keys alone. Without a verified sequence, `SEM-BY-TIES` warns that Spark
-can choose different first and last rows among ties. BY NOTSORTED, LAG,
+can choose different first and last rows among ties. BY NOTSORTED,
 running totals and other sequence-dependent operations still need order evidence.
 
 When BY keys can tie, supply a verified observation sequence for operations
@@ -1111,8 +1129,21 @@ select any survivor using `dropDuplicates`. SAS character keys are compared
 after trimming trailing blanks and treating nulls as blanks. For `DUPOUT=`,
 a shared window ranks rows by input values in column order. This produces
 complementary outputs, but the survivor can differ from the first SAS row.
-Supply `--observation-order` when that choice matters. Strict mode and
-adjacent-record deduplication still require a verified sequence.
+Supply `--observation-order` when that choice matters.
+
+With idiomatic native inputs, PROC SORT supports mixed numeric and character
+keys, descending keys, output renames and verified duplicate selection. Use
+`--spark-write-order preserve` to request a final sort before writing. The
+default skips that final sort while retaining the windows needed for selection.
+Delta readers must still request any required presentation order.
+
+`NODUP` and `NODUPRECS` compare each record with its predecessor within
+the sorted BY group. With verified order, a sequence A, B, A retains both
+copies of A. With no sequence metadata, idiomatic mode orders ties by row
+values and emits `SEM-SORT-TIES` and an inline `# WARNING SAS-ORDER-002`.
+This can bring the A records together and change duplicate counts. Review
+the order when adjacency matters. Strict mode still requires verified order.
+A sequence explicitly marked synthetic is excluded from record comparisons.
 
 In idiomatic mode a conditional `DELETE` outside a counted loop filters
 observations at that point in the DATA step. When a step fails, dependent
@@ -1150,7 +1181,7 @@ from both the input and the survivor target. A duplicate table with no matches s
 has the projected schema.
 
 The generated PySpark branches share a ranked DataFrame. The non-lazy
-SQL window path persists it until both writes finish. Standalone SQL and generic Iceberg
+window path persists it until both writes finish. Standalone SQL and generic Iceberg
 replacement use separate statements. The writes are independent. After
 `run(spark)`, read the named output directly or reference it in a later SAS step.
 
@@ -1736,7 +1767,7 @@ It checks the compiler/runtime registry, executes generated DATA-step and
 PROC SQL calls, and exercises the standalone Column API with Spark 3.5.1
 and Delta 3.2.0.
 
-### Two-input DATA-step MERGE
+### DATA-step MERGE
 
 ```sas
 data work.enriched;
@@ -1755,7 +1786,14 @@ the compiler includes right-only rows while computing boundaries, then
 applies the left-side filter.
 
 Each input can supply a temporary numeric `IN=` flag for presence in the BY
-group. Both inputs require matching BY column types and sort metadata. An earlier
+group. Idiomatic mode accepts two or more inputs with matching BY types.
+The first input can contain repeated keys. Each subsequent lookup must have
+unique keys. Missing sort metadata produces `SAS-MERGE-001`. Missing lookup
+uniqueness evidence produces `SAS-MERGE-002` and an execution-time check
+before joining. The check incurs a Spark action for each unverified lookup.
+Duplicate lookup keys stop execution because a join can multiply rows.
+Sequential many-to-many matching is unsupported. Strict mode requires
+two sorted inputs. An earlier
 `PROC SORT ... OUT=...` in the same program supplies its BY metadata.
 An ungrouped PROC SQL aggregate without remerge produces at most one row,
 so it satisfies both sort and uniqueness requirements for any existing key.
@@ -1770,7 +1808,7 @@ The workspace CLI can also check right-side uniqueness at execution on Spark
 when the compiler has no trusted key metadata. The generated MERGE query
 raises a database error for duplicate right BY keys, including missing keys
 that compare equal in SAS. Lua callers can enable this with
-`check_merge_uniqueness=true`. BY sort metadata is still required.
+`check_merge_uniqueness=true`. Strict mode still requires BY sort metadata.
 Non-BY columns must have distinct names across inputs. If both tables carry
 an import sequence column, omit it from the right input projection or rename it.
 
@@ -1788,6 +1826,39 @@ width in bytes, for example
 UTF-8 characters to fit, pads with spaces, and carries the width into
 subsequent steps. You can combine `LENGTH=` with `FORMAT=` before or after
 `AS name`. Numeric columns support `LENGTH=8`.
+
+### Native PROC SQL queries in idiomatic mode
+
+The DataFrame generator handles derived tables in FROM and JOIN, inclusive
+BETWEEN and NOT BETWEEN, computed GROUP BY keys and HAVING. A summary
+used only by HAVING is removed from the final projection.
+
+```sas
+proc sql;
+  create table work.selected as
+  select d.id, d.total
+  from (select id, sum(amount) as total
+        from work.orders
+        where amount between 1 and 100
+        group by id having count(*) > 1) as d
+  where d.id in (select id from work.customers);
+quit;
+```
+
+A single-column, uncorrelated IN or NOT IN filter uses a semi or anti join.
+Under OR or NOT the compiler joins a distinct membership marker to preserve
+other matches. Duplicate lookup keys cannot multiply the outer rows.
+A scalar WHERE subquery such as `amount > (select avg(amount) from orders)`
+requires a single ungrouped summary column without HAVING. Outer references
+inside a subquery are unsupported.
+
+Single-argument MEDIAN uses Spark's aggregate median in idiomatic PROC SQL.
+Multiple arguments retain the SAS row function. COUNT of a character column
+excludes nulls and blanks. COUNT DISTINCT ignores trailing character blanks.
+STD and VAR use the sample estimators. Summary remerge uses Spark windows
+and evaluates HAVING after the window values are available. A global remerge
+requires a single window partition. Distinct window counts materialize a
+set per group, so check memory use on high-cardinality keys.
 
 ### PROC SQL formats, computed groups, and summary remerge
 

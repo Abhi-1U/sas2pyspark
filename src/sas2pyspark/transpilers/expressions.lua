@@ -392,7 +392,7 @@ emit_node = function(node, ctx)
   if kind == 'Call' then return emit_call(node, ctx) end
   if kind == 'aggregate' then
     local name=node.function_id
-    if not ({COUNT=true,NMISS=true,SUM=true,AVG=true,MIN=true,MAX=true,STDDEV_SAMP=true,VAR_SAMP=true})[name] then
+    if not ({COUNT=true,NMISS=true,SUM=true,AVG=true,MIN=true,MAX=true,STDDEV_SAMP=true,VAR_SAMP=true,MEDIAN=true})[name] then
       return nil,{diag('FUNC-001','Unsupported aggregate',node)}
     end
     local arg,ds

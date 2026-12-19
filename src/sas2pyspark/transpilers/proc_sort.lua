@@ -302,8 +302,8 @@ local function emit_one(ir, ctx)
   end
   if ir.nodupkey or ir.record_columns then
     local seq = ir.stable_sequence
-    if ir.unordered_key and ir.nodupkey and ctx.options and ctx.options.spark_fidelity=='idiomatic' then
-      if not ir.tie_columns or #ir.tie_columns==0 then return fail(ir,'SQL-SORT-004','Missing NODUPKEY tie columns') end
+    if ir.unordered_key and ctx.options and ctx.options.spark_fidelity=='idiomatic' then
+      if not ir.tie_columns or #ir.tie_columns==0 then return fail(ir,'SQL-SORT-004','Missing sort tie columns') end
     elseif type(seq)~="table" or not (seq.column or seq.order_by) or seq.unique~=true or
        seq.nonnull~=true or seq.represents_input_order~=true or
        ir.dedup_first_in_input_order~=true then
@@ -430,6 +430,18 @@ function M.order_warning(plan,line)
   local keys={}
   for i,key in ipairs(plan.by) do keys[i]=name_of(key.column) end
   local function comment_text(value) return (value:gsub('[%c]', ' ')) end
+  if plan.record_columns then
+    return table.concat({
+      '# WARNING SAS-ORDER-002',
+      '# Source       Line '..(line or 'unknown'),
+      '# Operation    PROC SORT NODUPRECS / NODUP',
+      '# Dataset      '..comment_text(name_of(plan.source.name)),
+      '# Key          '..comment_text(table.concat(keys, ', ')),
+      '# SAS compares adjacent records. Without verified input order, sorting',
+      '# ties by row values may change adjacency and the number of duplicates.',
+      '# Review the window ordering before relying on these counts.',
+    }, '\n')
+  end
   return table.concat({
     '# WARNING SAS-ORDER-001',
     '# Source       Line '..(line or 'unknown'),
@@ -446,58 +458,105 @@ function M.order_warning(plan,line)
   }, '\n')
 end
 
--- Unsequenced idiomatic NODUPKEY. Normalize SAS character keys privately,
--- and keep both DUPOUT branches on the same ranking of the original values.
-function M.key_dataframe(plan,ctx)
-  if not plan.unordered_key or not ctx.options.spark_native_inputs or
-      ctx.options.spark_write_order~='skip' or plan.target.mode=='replace' then return end
+-- Use SAS-normalized keys only for comparison. Project the original values
+-- after ranking so that KEEP, DROP and RENAME cannot affect record identity.
+function M.key_dataframe(plan,ctx,tables)
+  local opts=ctx.options
+  if opts.spark_fidelity~='idiomatic' or not opts.spark_native_inputs or
+      (plan.target.mode=='replace' and opts.spark_profile~='minio-delta') then return end
   local py=require('sas2pyspark.transpilers.python')
   local function col(name) return 'F.col('..py.literal(ctx.dialect.quote_identifier(name))..')' end
-  local rows=py.input(ctx,plan.source.name,quote_name(plan.source.name,ctx.dialect))
-  local keys,temps,lines,used={},{},{},{}
-  for _,field in ipairs(plan.tie_columns) do used[field:lower()]=true end
-  for i,key in ipairs(plan.by) do
-    local name=key.column.raw
+  local function normalized(name,character)
     local value=col(name)
-    if key.character_length then
-      value='F.rtrim(F.coalesce('..value..', F.lit("")))'
-      if not plan.dupout then
-        local helper=plan.window_column..string.rep('_',i)
-        while used[helper] do helper=helper..'_' end
-        used[helper]=true
-        temps[#temps+1]=py.literal(helper)
-        rows=py.call(rows..'.withColumn',{py.literal(helper),value})
-        name=helper
-      end
-    end
-    keys[i]=plan.dupout and value or py.literal(name)
+    if character then return 'F.rtrim(F.coalesce('..value..', F.lit("")))' end
+    return value
   end
-  local function output(branch,frame)
+  local function ordered(value,key)
+    return value..(key.descending and '.desc_nulls_last()' or '.asc_nulls_first()')
+  end
+  local rows=py.input(ctx,plan.source.name,quote_name(plan.source.name,ctx.dialect))
+  local keys,order,temps,lines,used={},{},{},{},{}
+  local simple=plan.unordered_key and plan.nodupkey and not plan.dupout
+  for _,field in ipairs(plan.tie_columns or {}) do used[field:lower()]=true end
+  for i,key in ipairs(plan.by) do
+    if key.expr or key.partition_expr or key.missing and key.missing.rank_expr then return end
+    local name=key.column.raw
+    local value=normalized(name,key.character_length)
+    order[i]=ordered(value,key)
+    if simple and key.character_length then
+      local helper=plan.window_column..string.rep('_',i)
+      while used[helper] do helper=helper..'_' end
+      used[helper]=true
+      temps[#temps+1]=py.literal(helper)
+      rows=py.call(rows..'.withColumn',{py.literal(helper),value})
+      name=helper
+    end
+    keys[i]=simple and py.literal(name) or value
+  end
+  local function output(branch,frame,index)
+    if opts.spark_write_order=='preserve' then frame=py.call(frame..'.orderBy',order) end
     local fields,project={},#branch.columns~=plan.input_width
     for i,c in ipairs(branch.columns) do
       local value=col(c.raw)
-      if c.raw~=c.alias then project=true;value=value..'.alias('..py.literal(c.alias)..')' end
+      if not plan.unordered_key then
+        value=value..'.cast('..py.literal(tables[index].columns[i].spark_type:lower())..')'
+      end
+      if c.raw~=c.alias or not plan.unordered_key then
+        project=true
+        value=value..'.alias('..py.literal(c.alias)..')'
+      end
       fields[i]=value
     end
     if project then frame=py.call(frame..'.select',fields) end
     local name=branch.target.name
     lines[#lines+1]=py.write(ctx,frame,name,quote_name(name,ctx.dialect))
   end
-  if plan.dupout then
-    local ties={}
-    for i,name in ipairs(plan.tie_columns) do ties[i]=col(name) end
-    local rank=py.literal(plan.window_column)
-    lines[1]='survivors = '..py.call(py.call('Window.partitionBy',keys)..'.orderBy',ties)
-    lines[2]='ranked_rows = '..rows..'.withColumn('..rank..', F.row_number().over(survivors))'
-    local function branch(test)
-      return 'ranked_rows.filter(F.col('..rank..') '..test..' 1).drop('..rank..')'
-    end
-    output(plan,branch('=='))
-    output(plan.dupout,branch('>'))
-  else
+  if simple then
     rows=rows..'.dropDuplicates(['..table.concat(keys,', ')..'])'
     if #temps>0 then rows=py.call(rows..'.drop',temps) end
-    output(plan,rows)
+    output(plan,rows,1)
+  elseif plan.nodupkey or plan.record_columns then
+    local ties={}
+    if plan.unordered_key then
+      for i,name in ipairs(plan.tie_columns) do ties[i]=col(name) end
+    else
+      for i,key in ipairs(plan.stable_sequence.order_by) do
+        ties[i]=ordered(normalized(key.column.raw,key.character_length),key)
+      end
+    end
+    local rank=py.literal(plan.window_column)
+    lines[1]='survivors = '..py.call(py.call('Window.partitionBy',keys)..'.orderBy',ties)
+    local flag='F.row_number().over(survivors)'
+    if plan.record_columns then
+      local record={}
+      for i,c in ipairs(plan.record_columns) do record[i]=normalized(c.raw,c.type.kind=='character') end
+      lines[#lines+1]='record = '..py.call('F.struct',record)
+      -- A struct of null fields is non-null, unlike LAG on the first row.
+      flag='record.eqNullSafe(F.lag(record).over(survivors))'
+    end
+    lines[#lines+1]='ranked_rows = '..rows..'.withColumn('..rank..', '..flag..')'
+    local function branch(duplicate)
+      local test='F.col('..rank..')'
+      if plan.record_columns then test=(duplicate and '' or '~')..test
+      else test=test..(duplicate and ' > 1' or ' == 1') end
+      return 'ranked_rows.filter('..test..').drop('..rank..')'
+    end
+    local persist=plan.dupout and not opts.spark_lazy_work
+    if persist then
+      lines[#lines]=lines[#lines]..'.persist()'
+      lines[#lines+1]='try:'
+    end
+    local first=#lines+1
+    if plan.dupout and plan.target.mode=='replace' then output(plan.dupout,branch(true),2) end
+    output(plan,branch(false),1)
+    if plan.dupout and plan.target.mode~='replace' then output(plan.dupout,branch(true),2) end
+    if persist then
+      for i=first,#lines do lines[i]='    '..lines[i]:gsub('\n','\n    ') end
+      lines[#lines+1]='finally:'
+      lines[#lines+1]='    ranked_rows.unpersist()'
+    end
+  else
+    output(plan,rows,1)
   end
   return lines
 end

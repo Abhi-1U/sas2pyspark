@@ -189,6 +189,14 @@ function M.plan(graph,tables)
     else source=n end
   end
   visit(source)
+  -- SET alignment is retained for some shared OUTPUT snapshots.
+  if source.kind=='Project' and source.phase=='set_alignment' and source.input.kind=='Scan' then
+    for _,c in ipairs(source.columns) do
+      local e=c.expression
+      if e.kind~='variable' or c.version_id and c.version_id~=e.version_id then return end
+    end
+    source=source.input
+  end
   for i=#steps,1,-1 do
     local step=steps[i]
     if step.filter or live[step.id] then

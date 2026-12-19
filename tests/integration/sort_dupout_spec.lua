@@ -72,8 +72,9 @@ describe('PROC SORT alternative output',function()
     for _,profile in ipairs{'generic','minio-delta','minio-hive'} do
       local job=ok(compile('proc sort data=src out=kept dupout=dups nodupkey;by id;run;',
         {spark_profile=profile,spark_fidelity='idiomatic'}))
-      assert.equals(1,select(2,job.python:gsub('ROW_NUMBER%(%)','')))
-      assert.matches('duplicate_rows = ranked_rows.filter',job.python,1,true)
+      assert.equals(1,select(2,job.python:gsub('F%.row_number%(%)','')))
+      assert.matches('ranked_rows.filter',job.python,1,true)
+      assert.is_nil(job.python:find('spark.sql(',1,true))
       assert.matches('ranked_rows.unpersist()',job.python,1,true)
       assert.matches('dups',job.python,1,true)
     end

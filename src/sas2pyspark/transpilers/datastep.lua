@@ -612,6 +612,7 @@ local function match_merge(p,n)
       local base,alias,id=left,l,f.left
       if not id then base,alias,id=right,r,f.right end
       sql=reference(base,alias,id)
+      if f.indicator then sql='COALESCE('..sql..', 0D)' end
       if target.type.kind=='character' and (not left_join or not f.left) then
         local blank=d.render_literal(string.rep(' ',target.type.length),target.type)
         sql='CASE WHEN '..alias..'.'..present..' IS NULL THEN '..blank..' ELSE '..sql..' END'
@@ -1962,7 +1963,7 @@ function M.dataframe(graph, ctx, tables)
   if root.kind~='Emit' or root.guard or project.kind~='Project' or
       project.phase~='final_output' then return end
   local source=project.input
-  if ctx.options.spark_loop_strategy=='auto' and source.kind=='LoopRows' and
+  if ctx.options.spark_fidelity~='idiomatic' and ctx.options.spark_loop_strategy=='auto' and source.kind=='LoopRows' and
       expansion(source.input.plan,source,project.columns) then return end
   local p=planner(ctx,graph,{})
   p.expressions=p.expressions or require('sas2pyspark.transpilers.expressions')
@@ -1996,35 +1997,39 @@ function M.dataframe(graph, ctx, tables)
     end
     add(current..' = '..rhs)
   end
-  local function select(fields)
+  local function col(name)
+    return 'F.col('..py_literal(quote(d,name))..')'
+  end
+  local function select(fields,native)
+    if native then return transform('projected',call(current..'.select',fields)) end
     local args={}
     for i,field in ipairs(fields) do args[i]=expression(field) end
     transform('projected',call(current..'.selectExpr',args))
   end
-  local function with_column(alias,sql)
-    transform('derived',call(current..'.withColumn',{py_literal(alias),call('F.expr',{expression(sql)})}))
+  local function with_column(alias,sql,native)
+    transform('derived',call(current..'.withColumn',{py_literal(alias),native or call('F.expr',{expression(sql)})}))
   end
   local function flush(state)
     local pending=state.pending
     if not pending then return end
     if #pending==1 then
-      with_column(pending[1].alias,pending[1].sql)
+      with_column(pending[1].alias,pending[1].sql,pending[1].native)
     else
       local entries={}
-      for i,item in ipairs(pending) do entries[i]=py_literal(item.alias)..': F.expr('..expression(item.sql)..')' end
+      for i,item in ipairs(pending) do entries[i]=py_literal(item.alias)..': '..(item.native or 'F.expr('..expression(item.sql)..')') end
       transform('derived',current..'.withColumns({\n    '..table.concat(entries,',\n    ')..',\n})')
     end
     state.pending,state.pending_versions=nil,nil
   end
-  local function bind_column(state,column,sql,batch)
+  local function bind_column(state,column,sql,batch,native)
     local alias=p:alias(column.version_id,column.name)
     if clean and batch then
       state.pending=state.pending or {}
       state.pending_versions=state.pending_versions or {}
-      state.pending[#state.pending+1]={alias=alias,sql=sql}
+      state.pending[#state.pending+1]={alias=alias,sql=sql,native=native}
       state.pending_versions[column.version_id]=true
     else
-      with_column(alias,sql)
+      with_column(alias,sql,native)
     end
     state.bindings[column.version_id]=alias
   end
@@ -2079,19 +2084,25 @@ function M.dataframe(graph, ctx, tables)
     end
     local ordering=table.concat(order,', ')
     if plan.kind=='by_prefix' then
-      local keys,flags={},{}
+      local keys,flags,aligned={},{},true
       for i,column in ipairs(plan.prefix) do
-        if not plan.order.keys[i] or plan.order.keys[i].version_id~=column.version_id then return end
+        if not plan.order.keys[i] or plan.order.keys[i].version_id~=column.version_id then aligned=false end
         keys[i]=key(column)
         if not keys[i] then return end
       end
       for i,flag in ipairs(plan.flags) do
         local partition=table.concat(keys,', ',1,flag.depth)
         local neighbor=flag.direction=='previous' and 'lag' or 'lead'
-        flags[i]='F.'..neighbor..'(F.lit(1)).over(Window.partitionBy('..partition..').orderBy('..ordering..'))'
+        if aligned then
+          flags[i]='F.'..neighbor..'(F.lit(1)).over(Window.partitionBy('..partition..').orderBy('..ordering..')).isNull()'
+        else
+          -- A sequence alone can contain disjoint runs of the same BY key.
+          local tuple='F.struct('..partition..')'
+          flags[i]='~F.'..neighbor..'('..tuple..').over(Window.orderBy('..ordering..')).eqNullSafe('..tuple..')'
+        end
       end
       for i,flag in ipairs(plan.flags) do
-        assign(flag.target,'F.when('..flags[i]..'.isNull(), 1.0).otherwise(0.0)')
+        assign(flag.target,'F.when('..flags[i]..', 1.0).otherwise(0.0)')
       end
       return state
     elseif plan.kind=='queue' then
@@ -2133,9 +2144,11 @@ function M.dataframe(graph, ctx, tables)
   end
   local function counted_rows(loop,rows,state)
     local plan=loop.plan
-    if not column_builder or plan.output_count~=1 or #plan.body==0 then return end
-    local output=plan.body[#plan.body]
-    if output.site~=rows.site or output.guard then return end
+    if not column_builder or #plan.body==0 then return end
+    if rows then
+      local output=plan.body[#plan.body]
+      if plan.output_count~=1 or output.site~=rows.site or output.guard then return end
+    elseif not p.native_names or plan.output_count~=0 then return end
     local refs,values,keys,initial,slots={},{},{},{},{}
     local index
     local function resolve(node)
@@ -2163,10 +2176,18 @@ function M.dataframe(graph, ctx, tables)
         refs[version(entry.initial.version_id)]=values[i]
       end
     end
-    if not index or #rows.columns~=#keys then return end
+    if not index or rows and #rows.columns~=#keys then return end
+    if rows and p.native_names and ctx.options.spark_loop_strategy~='fold' and #keys==1 and #plan.body==1 then
+      local target=rows.columns[1]
+      local name=p:alias(target.version_id,target.name)
+      local indices=call('SAS.do_sequence',{start,stop,increment})
+      transform('expanded',call(current..'.withColumn',{py_literal(name),call('F.explode',{indices})}))
+      state.bindings[target.version_id]=name
+      return state
+    end
     refs[version(plan.index.version_id)]='item'
     local body={}
-    for i=1,#plan.body-1 do
+    for i=1,#plan.body-(rows and 1 or 0) do
       local op=plan.body[i]
       if not op.target or not op.expression or op.target.type.kind~='numeric' then return end
       local expr=column_builder.emit(op.expression,ctx,resolve)
@@ -2187,10 +2208,19 @@ function M.dataframe(graph, ctx, tables)
     add('def '..advance..'(state, item):\n    '..table.concat(body,'\n'):gsub('\n','\n    '))
     local args={'start='..start,'stop='..stop,'increment='..increment,
       'initial={\n    '..table.concat(initial,',\n    ')..',\n}', 'advance='..advance,'index='..py_literal(index)}
+    if not rows then
+      local result=p:unique('do_result')
+      transform('loop',call(current..'.withColumn',{py_literal(result),call('SAS.do_final',args)}))
+      for j,entry in ipairs(plan.fields) do
+        bind_column(state,entry.final,nil,true,col(result)..'['..py_literal(keys[j])..']')
+      end
+      return state
+    end
     local snapshot=p:unique('output_row')
     transform('expanded',call(current..'.withColumn',{py_literal(snapshot),call('F.explode',{call('SAS.do_rows',args)})}))
-    for j,col in ipairs(rows.columns) do
-      bind_column(state,col,loop_field(d,snapshot,keys[j]),true)
+    for j,field in ipairs(rows.columns) do
+      bind_column(state,field,loop_field(d,snapshot,keys[j]),true,
+        p.native_names and col(snapshot)..'['..py_literal(keys[j])..']')
     end
     return state
   end
@@ -2225,10 +2255,10 @@ function M.dataframe(graph, ctx, tables)
         local physical=c.source_name or c.name
         if ctx.options.spark_native_inputs then native_inputs[c.version_id]=true end
         local alias=clean and physical or p:alias(c.version_id)
-        fields[i]=clean and quote(d,physical) or quote(d,physical)..' AS '..quote(d,alias)
+        fields[i]=p.native_names and col(physical) or clean and quote(d,physical) or quote(d,physical)..' AS '..quote(d,alias)
         bindings[c.version_id]=alias
       end
-      if not (clean and ctx.options.spark_native_inputs and n.full_width) then select(fields) end
+      if not (clean and ctx.options.spark_native_inputs and n.full_width) then select(fields,p.native_names) end
       return {bindings=bindings}
     elseif n.kind=='Values' and ctx.datalines and ctx.datalines[n.id] then
       local artifact=ctx.datalines[n.id]
@@ -2241,7 +2271,7 @@ function M.dataframe(graph, ctx, tables)
       local bindings={}
       for i,c in ipairs(n.columns) do bindings[c.version_id]=artifact.names[i] end
       return {bindings=bindings}
-    elseif n.kind=='Values' and deployment then
+    elseif n.kind=='Values' and (deployment or p.native_names) then
       local fields,bindings,rows={},{},{}
       for _,c in ipairs(n.columns) do
         if not required or required[c.version_id] then
@@ -2276,7 +2306,7 @@ function M.dataframe(graph, ctx, tables)
       local state=relation(loop.input)
       if not state then return end
       flush(state)
-      if snapshots and counted_rows(loop,n,state) then return state end
+      if counted_rows(loop,snapshots and n or nil,state) then return state end
       local expr,keys=counted_loop_expression(p,loop,state)
       if not expr then return end
       local result=p:unique('do_result')
@@ -2296,7 +2326,7 @@ function M.dataframe(graph, ctx, tables)
       return state
     elseif n.kind=='UnionAll' and not n.alignment then
       local union=p:unique('df_union')
-      if clean and #n.inputs>1 and not ctx.options.retain_macros and not ctx.options.spark_lazy_work then
+      if clean and not p.native_names and #n.inputs>1 and not ctx.options.retain_macros and not ctx.options.spark_lazy_work then
         local names,projection,bindings=aligned_scans(n)
         if names then
           local args={}
@@ -2332,17 +2362,23 @@ function M.dataframe(graph, ctx, tables)
     if not state then return end
     if n.kind=='Filter' then
       flush(state)
-      local predicate=p:predicate(n.condition,state,n)
+      local native=p.native_names and column_builder and column_builder.predicate(n.condition,ctx,function(node)
+        local name=state.bindings[version(node.version_id)]
+        if name then return col(name) end
+      end)
+      local predicate=native or p:predicate(n.condition,state,n)
       if not predicate then return end
-      transform('filtered',call(current..'.filter',{call('F.expr',{expression(predicate)})}))
+      transform('filtered',call(current..'.filter',{native or call('F.expr',{expression(predicate)})}))
     elseif n.kind=='Compute' then
       for _,a in ipairs(n.assignments) do
         if required and not required[a.version_id] then goto continue end
         local e=a.expression
         local batch=(e.kind=='literal' and not e.macro_parts) or e.kind=='variable' or e.kind=='missing'
         if state.pending and (not batch or state.pending_versions[e.version_id]) then flush(state) end
-        local runtime=not (clean and batch) and runtime_expression(e,state,n)
-        if runtime then
+        local runtime=(p.native_names or not (clean and batch)) and runtime_expression(e,state,n)
+        if runtime and batch then
+          bind_column(state,a,nil,true,runtime)
+        elseif runtime then
           local alias=p:alias(a.version_id,a.name)
           transform('derived',call(current..'.withColumn',{py_literal(alias),runtime}))
           state.bindings[a.version_id]=alias
@@ -2367,14 +2403,20 @@ function M.dataframe(graph, ctx, tables)
       for i,c in ipairs(n.columns) do
         local v=expected and expected[i].version_id or c.version_id or c.expression.version_id
         if not v then return end
-        local expr=c.expression.kind=='missing' and p:missing(c.expression,c.type,n) or
-          p:expr(c.expression,state,n)
-        if not expr then return end
         local alias=p:alias(v)
-        fields[i]=expr..' AS '..quote(d,alias)
+        if p.native_names then
+          local expr=runtime_expression(c.expression,state,n)
+          if not expr then return end
+          fields[i]=expr..'.alias('..py_literal(alias)..')'
+        else
+          local expr=c.expression.kind=='missing' and p:missing(c.expression,c.type,n) or
+            p:expr(c.expression,state,n)
+          if not expr then return end
+          fields[i]=expr..' AS '..quote(d,alias)
+        end
         bindings[v]=alias
       end
-      select(fields)
+      select(fields,p.native_names)
       state.bindings=bindings
     end
     return state
@@ -2387,16 +2429,23 @@ function M.dataframe(graph, ctx, tables)
     local expr=p:ref(state,c.version_id,project)
     if not expr then return end
     local output=tables[1].columns[i]
-    if native_inputs[c.version_id] then
+    if p.native_names then
+      local name=state.bindings[version(c.version_id)]
+      local value=col(name)
+      if not native_inputs[c.version_id] then value=value..'.cast('..py_literal(output.spark_type:lower())..')' end
+      fields[i]=value..'.alias('..python.identifier(ctx.macro_parameters,'columns',output.name)..')'
+    elseif native_inputs[c.version_id] then
       local alias=quote(d,output.name)
       fields[i]=expr==alias and expr or expr..' AS '..alias
     else
       fields[i]=spark_output.field(d,expr,output)
     end
   end
-  select(fields)
+  select(fields,p.native_names)
   if unsupported then return end
-  if deployment then
+  if root.target.properties and root.target.properties.put_record then
+    add('queries.append('..current..')')
+  elseif deployment then
     add(python.output_call(ctx.options.spark_profile,current,root.target.name,ctx.macro_parameters))
   else
     add('df.write.format('..py_literal(ctx.options.spark_table_provider or 'parquet')..

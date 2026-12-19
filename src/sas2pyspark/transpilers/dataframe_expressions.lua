@@ -37,7 +37,8 @@ local column_helpers={
 for id in pairs(require('sas2pyspark.dialects.spark_native')) do
   if not id:match('^SAS_') then column_helpers[id]=id:lower() end
 end
-local aggregates={MIN='min',MAX='max',SUM='sum',AVG='avg',COUNT='count'}
+local aggregates={MIN='min',MAX='max',SUM='sum',AVG='avg',COUNT='count',
+  STDDEV_SAMP='stddev_samp',VAR_SAMP='var_samp',MEDIAN='median'}
 local comparison={['=']=true,['<>']=true,['^=']=true,['~=']=true,['!=']=true,
   ['<']=true,['<=']=true,['>']=true,['>=']=true}
 local literal=python.literal
@@ -136,6 +137,10 @@ end
 
 emit=function(node,ctx,resolve)
   if not node then return end
+  if ctx.grouped_value then
+    local value=ctx.grouped_value(node)
+    if value then return value end
+  end
   local kind=node.kind
   if kind=='literal' then
     if node.macro_parts and ctx.macro_parameters then
@@ -204,6 +209,13 @@ emit=function(node,ctx,resolve)
     end
     local yes,no=emit(node.if_true,ctx,resolve),emit(node.if_false,ctx,resolve)
     if test and yes and no then return python.call('F.when',{test,yes})..'.otherwise('..no..')' end
+  elseif kind=='between' and ctx.options.spark_fidelity=='idiomatic' then
+    local value=emit(node.value,ctx,resolve)
+    local low,high=emit(node.low,ctx,resolve),emit(node.high,ctx,resolve)
+    if not value or not low or not high then return end
+    local char=node.operand_type=='character'
+    local test='('..compare('>=',value,low,char)..' & '..compare('<=',value,high,char)..')'
+    return node.negated and '(~'..test..')' or test
   elseif kind=='binary' then
     local op=node.operator:lower()
     if op=='and' or op=='or' then
@@ -275,7 +287,16 @@ emit=function(node,ctx,resolve)
   elseif kind=='call' then
     local id=node.function_id
     local spec=node.resolved_signature
-    if ctx.options.spark_fidelity=='idiomatic' and spec and spec.family and
+    if id=='SAS_PUT_LIST' then
+      local args=args_of(node.args,ctx,resolve)
+      if not args then return end
+      for i,arg in ipairs(args) do
+        args[i]=node.args[i].type.kind=='numeric' and 'F.trim(SAS.put('..arg..', "BEST12."))'
+          or 'F.trim(F.coalesce('..arg..', F.lit("")))'
+      end
+      table.insert(args,1,'" "')
+      return python.call('F.concat_ws',args)
+    elseif ctx.options.spark_fidelity=='idiomatic' and spec and spec.family and
         (id=='INPUT' or id=='PUT' and spec.family~='HEX' and spec.family~='$HEX') then
       local value=emit(node.args[1],ctx,resolve)
       if not value then return end
@@ -350,13 +371,13 @@ emit=function(node,ctx,resolve)
       local args=args_of(node.args,ctx,resolve)
       if args then return python.call('SAS.year',args) end
     elseif ctx.options.spark_fidelity=='idiomatic' and (id=='INTCK' or id=='INTNX') and
-        spec and spec.interval and (id=='INTCK' or node.args[4]) then
+        spec and spec.interval then
       local interval=node.args[1]
       local option=node.args[4]
       if interval.kind~='literal' or interval.macro_parts or
           (option and (option.kind~='literal' or option.macro_parts)) then return end
       local unit=interval.value:lower()
-      if unit~='month' and unit~='year' then return end
+      if unit~='month' and unit~='year' and unit~='day' then return end
       local args=args_of({node.args[2],node.args[3]},ctx,resolve)
       if not args then return end
       table.insert(args,1,literal(unit))
@@ -383,7 +404,8 @@ emit=function(node,ctx,resolve)
     elseif id=='PROPCASE' and ctx.options.spark_fidelity=='idiomatic' then
       local args=args_of(node.args,ctx,resolve)
       if args then return python.call('SAS.propcase',args) end
-    elseif id=='COALESCEC' and ctx.options.native_columns then
+    elseif (id=='COALESCEC' or (id=='COALESCE' and node.type.kind=='character' and
+        ctx.options.spark_fidelity=='idiomatic')) and ctx.options.native_columns then
       local args=args_of(node.args,ctx,resolve)
       if not args then return end
       local result=python.call('SAS.coalescec',args)
@@ -416,10 +438,37 @@ emit=function(node,ctx,resolve)
       end
       if args then return python.call('SAS.'..column_helpers[id],args) end
     end
-  elseif kind=='aggregate' and aggregates[node.function_id] and not node.partition_by and
-      not node.distinct and not node.sas_character_count then
-    local args=node.star and {'F.lit(1)'} or args_of(node.args,ctx,resolve)
-    if args then return python.call('F.'..aggregates[node.function_id],args) end
+  elseif kind=='aggregate' and aggregates[node.function_id] then
+    local fn=aggregates[node.function_id]
+    if ctx.options.spark_fidelity~='idiomatic' and
+        (node.partition_by or node.distinct or node.sas_character_count or
+         fn=='stddev_samp' or fn=='var_samp' or fn=='median') then return end
+    local value=node.star and 'F.lit(1)' or emit(node.args[1],ctx,resolve)
+    if not value then return end
+    if node.sas_character_count then
+      local trimmed='F.rtrim('..value..')'
+      value='F.when('..trimmed..' != F.lit(""), '..trimmed..')'
+    end
+    local over=''
+    if node.partition_by then
+      local keys=args_of(node.partition_by,ctx,resolve)
+      if not keys then return end
+      for i,key in ipairs(node.partition_by) do
+        if key.type.kind=='character' then keys[i]=text_key(keys[i]) end
+      end
+      over='.over('..python.call('Window.partitionBy',keys)..')'
+    end
+    if node.distinct and fn~='min' and fn~='max' then
+      if fn=='count' and over=='' then fn='countDistinct'
+      elseif fn=='count' then return 'F.size(F.collect_set('..value..')'..over..')'
+      elseif fn=='sum' and over=='' then fn='sum_distinct'
+      elseif fn=='avg' or fn=='sum' then
+        local values='F.collect_set('..value..')'..over
+        local sum='F.aggregate('..values..', F.lit(None).cast("double"), lambda s, x: F.coalesce(s, F.lit(0.0)) + x)'
+        return fn=='avg' and 'F.try_divide('..sum..', F.size('..values..'))' or sum
+      else return end
+    end
+    return python.call('F.'..fn,{value})..over
   end
 end
 
