@@ -64,7 +64,7 @@ local stateful = { RetainedVariable=true, Accumulator=true, LagQueue=true,
 local lowered = {
   IRProgram=true, IRSubgraph=true, OneRow=true, Values=true, Scan=true, Filter=true,
   Project=true, UnionAll=true, Compute=true, CountedLoop=true, LoopRows=true, Branch=true, BranchArm=true,
-  BranchJoin=true, WindowState=true, QueueState=true, GroupFlag=true, MatchMerge=true,
+  BranchJoin=true, ReferenceId=true, WindowState=true, QueueState=true, GroupFlag=true, MatchMerge=true,
   Sort=true, Aggregate=true, Pivot=true, Procedure=true, RelationalQuery=true, Emit=true,
 }
 local lowered_expr = {
@@ -644,7 +644,13 @@ function I.validate_lowered(root,opts)
     else
       ok,msg=edge(n,"input");if not ok then return ok,msg end
     end
-    if k=="Filter" then
+    if k=="ReferenceId" then
+      local target=n.target
+      if not (n.volatile and target and target.automatic and target.version_id and
+          target.type and target.type.semantic_kind=="reference_id") then
+        return lowered_fail("IR-REFERENCE-ID",n,"expected a volatile reference key")
+      end
+    elseif k=="Filter" then
       ok,msg=expr(n.condition,n);if not ok then return ok,msg end
     elseif k=="Compute" then
       if not array(n.assignments) or #n.assignments==0 then

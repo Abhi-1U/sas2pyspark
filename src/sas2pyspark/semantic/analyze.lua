@@ -977,7 +977,8 @@ local function sort_statement(ast,ctx)
   if ctx.options.spark_fidelity=='idiomatic' and not ctx.options.spark_native_inputs then
     plan.input_types={}
     for _,field in ipairs(source_columns) do
-      plan.input_types[(field.source_name or field.name):lower()]=field.type.semantic_kind=='digest' and 'binary' or field.type.kind
+      plan.input_types[(field.source_name or field.name):lower()]=
+        field.type.semantic_kind=='reference_id' and 'bigint' or field.type.semantic_kind=='digest' and 'binary' or field.type.kind
     end
   end
   if in_place and mode then
@@ -1460,10 +1461,14 @@ local function spark_data_step(ast,ctx)
     serial=serial+1
     return {name=name,type=typ,attributes=attr,source_name=source,version_id='v'..serial}
   end
-  local iteration,nobs
+  local iteration,nobs,reference_assignment
   bindings[automatic_n]=function(node)
+    local unique=ctx.options.spark_row_number=='unique'
+    if unique and node~=reference_assignment then
+      reject(node,'SEM-REFERENCE-ID','Unique _N_ requires a direct unconditional assignment. Use sequential mode for iteration logic.')
+    end
     if not iteration then
-      local target=version('iteration_number',numeric)
+      local target=version('iteration_number',unique and {kind='numeric',semantic_kind='reference_id'} or numeric)
       target.automatic=true
       iteration={span=node.span,target=target}
     end
@@ -1892,7 +1897,9 @@ local function spark_data_step(ast,ctx)
         return {kind='variable',name=target.name,version_id=target.version_id,type=target.type,span=call.span}
       end
     end
+    if not guard and not body and not carry then reference_assignment=value end
     local expr=(resolved or scalar(st.value or st.expression,bindings,ctx))
+    reference_assignment=nil
     ctx.queue_call=nil
     local accumulate,round_unit
     if carry and carry.read then
@@ -2819,7 +2826,10 @@ local function spark_data_step(ast,ctx)
   if inline_infile and not step.inline then reject(inline_infile,'SEM-DATALINES','Inline INFILE requires INPUT and DATALINES') end
   for _,sum in pairs(sums) do sum.operation.initial=sum.initial or 0 end
   if iteration then
-    if step.inline or #step.inputs==0 then
+    if iteration.target.type.semantic_kind=='reference_id' then
+      step.reference_id=iteration
+      warn(iteration,'SAS-REFERENCE-ID','Unique _N_ values can have gaps and are stable only within this generated snapshot.')
+    elseif step.inline or #step.inputs==0 then
       local expr={kind='literal',value=1,type=numeric,span=iteration.span}
       if step.inline then
         local ordinal=step.inline.columns[#step.inline.columns]

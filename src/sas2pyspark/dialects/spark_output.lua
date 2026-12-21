@@ -51,14 +51,16 @@ end
 
 function M.map_column(column,fidelity)
   local sas={type=column.type,length=column.length,label=column.label,format=column.format,informat=column.informat}
-  if column.type=='numeric' then
+  if column.type=='numeric' and column.semantic_kind~='reference_id' then
     local kind=column.semantic_kind or format_kind(column.format,fidelity) or format_kind(column.informat,fidelity)
     local units=temporal_units[kind]
     if units then
       sas.temporal={kind=kind,unit=units.unit,epoch=units.epoch}
     end
   end
-  return {name=column.name,position=column.varnum,spark_type=column.semantic_kind=='digest' and 'BINARY' or assert(spark_types[column.type]),sas=sas}
+  local physical=column.semantic_kind=='reference_id' and 'BIGINT'
+    or column.semantic_kind=='digest' and 'BINARY' or assert(spark_types[column.type])
+  return {name=column.name,position=column.varnum,spark_type=physical,sas=sas}
 end
 
 function M.field(dialect,value,column)

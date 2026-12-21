@@ -2114,3 +2114,64 @@ describe('Sequential match MERGE',function()
     assert.equals('SEM-MERGE-COLUMN',result.diagnostics[1].code)
   end)
 end)
+
+describe('PySpark reference keys',function()
+  local numbered='data numbered; set orders; format rn 11.; rn=_n_; run;'
+  local function compile(source,options)
+    options=options or {}
+    options.dialect='pyspark'
+    options.spark_fidelity='idiomatic'
+    options.spark_row_number=options.spark_row_number or 'unique'
+    options.schema_provider=schema
+    return compiler.transpile(source,options)
+  end
+
+  it('stores one BIGINT key through projections, SQL aliases and a match merge',function()
+    local result=compile(numbered..[[
+      data ref; set numbered; keep rn amount; run;
+      proc sql;
+        create table joined as select a.rn as row_id,b.amount
+        from numbered a left join ref b on a.rn=b.rn;
+      quit;
+      data merged; merge numbered(in=x) ref(rename=(amount=price)); by rn; if x; run;
+    ]],{spark_native_inputs=false})
+    assert.is_true(result.ok)
+    local job=result.sql.python
+    local _,count=job:gsub('monotonically_increasing_id','')
+    assert.equals(1,count)
+    assert.is_nil(job:find('Window.orderBy',1,true))
+    assert.matches('(F.monotonically_increasing_id() + 1).alias("rn")',job,1,true)
+    local tables=result.sql.output_manifest.tables
+    assert.equals(4,#tables)
+    for i,t in ipairs(tables) do
+      local found
+      for _,field in ipairs(t.columns) do
+        if field.name==(i==3 and 'row_id' or 'rn') then found=field end
+      end
+      assert.equals('BIGINT',found.spark_type)
+      if i==1 then assert.equals('11.',found.sas.format) end
+    end
+  end)
+
+  it('binds repeated reads once and materializes lazy WORK keys',function()
+    local repeated=compile('data want; set orders; rn=_n_; another=_n_; run;')
+    assert.is_true(repeated.ok)
+    local _,count=repeated.sql.python:gsub('monotonically_increasing_id','')
+    assert.equals(1,count)
+    local lazy=compile(numbered,{spark_lazy_work=true})
+    assert.is_true(lazy.ok)
+    assert.matches('.withColumn("rn", (F.monotonically_increasing_id() + 1)).localCheckpoint(eager=True)',
+      lazy.sql.python,1,true)
+  end)
+
+  it('keeps ordinal behavior separate from reference keys',function()
+    for _,statement in ipairs{'if _n_=1;', 'rn=_n_+1;', 'if amount then rn=_n_;'} do
+      local result=compile('data x; set orders; '..statement..' run;')
+      assert.is_false(result.ok)
+      assert.equals('SEM-REFERENCE-ID',result.diagnostics[1].code)
+    end
+    local result=compile(numbered,{spark_row_number='sequential'})
+    assert.is_false(result.ok)
+    assert.equals('SEM-ORDER-REQUIRED',result.diagnostics[1].code)
+  end)
+end)

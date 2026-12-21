@@ -193,7 +193,10 @@ function M.plan(graph,tables)
     for _,c in ipairs(root.input.columns) do use(c.version_id) end
   end
   local function visit(n)
-    if n.kind=='Filter' or n.kind=='Compute' then
+    if n.kind=='ReferenceId' then
+      visit(n.input)
+      steps[#steps+1]={id=n.target.version_id,reference_id=true}
+    elseif n.kind=='Filter' or n.kind=='Compute' then
       visit(n.input)
       if n.kind=='Filter' then steps[#steps+1]={filter=n.condition} end
       for _,a in ipairs(n.assignments or {}) do
@@ -243,6 +246,7 @@ function M.required(project)
         local a=n.assignments[i]
         if live[a.version_id] then mark(a.expression) end
       end
+    elseif n.kind=='ReferenceId' then live[n.target.version_id]=true
     elseif n.kind=='Filter' then mark(n.condition)
     elseif n.kind=='WindowState' or n.kind=='QueueState' or n.kind=='GroupFlag'
         or n.kind=='CountedLoop' or n.kind=='LoopRows' then

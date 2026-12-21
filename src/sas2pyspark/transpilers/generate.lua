@@ -448,8 +448,9 @@ function M.emit(ir, ctx)
     end
     emission_context.requires_column_fold=false
     emission_context.macro_parameters=bundle.macro_parameters
-    if graph.sequential_merge then
-      -- A SQL lookup join would change both row counts and overwrite order.
+    if graph.sequential_merge or graph.reference_id then
+      -- These operators require native DataFrames. Never replay a volatile
+      -- reference key through an independently generated SQL statement.
       bundle.requires_python=true
       result,issues={statements={} },{}
     elseif export or mutation or special_append then
@@ -612,6 +613,10 @@ function M.emit(ir, ctx)
             native[#native+1]='queries.append('..frame..')'
           end
         end
+      end
+      if graph.reference_id and not native then
+        return nil,{{code='SEM-REFERENCE-ID',severity='error',span=graph.origin.span,
+          message='Generate the reference key in a separate native PySpark DATA step.'}}
       end
       if graph.sequential_merge and not native then
         return nil,{{code='SEM-MERGE-NATIVE',severity='error',span=graph.origin.span,

@@ -61,13 +61,14 @@ end
 function M.align_columns(frames,columns,options)
   options=options or {}
   local resize=options.resize
-  local groups={character={},numeric={},dates={},datetimes={},binary={}}
+  local groups={character={},numeric={},longs={},dates={},datetimes={},binary={}}
   for _,field in ipairs(columns) do
     local sas=field.sas
     local temporal=sas.temporal and sas.temporal.kind
     local value=(options.identifier or lit)(field.name)
     local group=groups.numeric
-    if field.spark_type=='BINARY' then group=groups.binary
+    if field.spark_type=='BIGINT' then group=groups.longs
+    elseif field.spark_type=='BINARY' then group=groups.binary
     elseif sas.type=='character' then
       group=groups.character
       value=value..': '..sas.length
@@ -77,7 +78,7 @@ function M.align_columns(frames,columns,options)
   end
   local args={type(frames)=='table' and collection(frames) or frames}
   if options.positional then args[#args+1]='positional=True' end
-  for _,key in ipairs{'character','numeric','dates','datetimes','binary'} do
+  for _,key in ipairs{'character','numeric','longs','dates','datetimes','binary'} do
     if #groups[key]>0 then args[#args+1]=key..'='..collection(groups[key],key=='character') end
   end
   if resize and #resize>0 then args[#args+1]='resize='..collection(resize,true) end
@@ -617,7 +618,14 @@ function M.emit(graph,context,tables)
     return true
   end
   for _,step in ipairs(plan.steps) do
-    if step.filter then
+    if step.reference_id then
+      -- Inline only a single final assignment. The general DataFrame
+      -- emitter binds the key once before filters, copies or branching.
+      local copy=plan.steps[2]
+      if #plan.steps~=2 or #graph.roots~=1 or not copy.expr or copy.expr.version_id~=step.id
+          or plan.live[copy.id]~=1 or graph.roots[1].guard then return end
+      refs[step.id],typed[step.id]=py.reference_id,true
+    elseif step.filter then
       local filtered
       if step.filter.kind=='literal' and step.filter.value==0 and not step.filter.macro_parts then
         filtered=rows..'.limit(0)'
@@ -722,6 +730,7 @@ function M.emit(graph,context,tables)
     local projection=native and native_projection(frame,native_source,root.input.columns,tables[i].columns,refs,ctx.macro_parameters,typed)
       or py.call(frame..'.select',projections[i])
     if ctx.options.spark_lazy_work then
+      if graph.reference_id then projection=projection..'.localCheckpoint(eager=True)' end
       add(py.write(ctx,projection,name,table_name(ctx,name)))
     else
       add(result..' = '..projection)

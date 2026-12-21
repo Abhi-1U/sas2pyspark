@@ -471,7 +471,7 @@ function M.key_dataframe(plan,ctx,tables)
     local value=col(name)
     if not opts.spark_native_inputs then
       local kind=plan.input_types[name:lower()]
-      value=value..'.cast('..py.literal(kind=='character' and 'string' or kind=='binary' and 'binary' or 'double')..')'
+      value=value..'.cast('..py.literal(kind=='character' and 'string' or kind=='binary' and 'binary' or kind=='bigint' and 'bigint' or 'double')..')'
     end
     return value
   end

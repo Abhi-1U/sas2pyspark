@@ -31,7 +31,7 @@ local record = Ct(field * (P(',') * field)^0) * (newline + -P(1)) * Cp()
 local required = {'libname', 'memname', 'name', 'type', 'length', 'varnum'}
 local storage_types = {
   ['1']='numeric', ['2']='character',
-  numeric='numeric', character='character',
+  numeric='numeric', character='character', bigint='numeric',
   date='numeric', datetime='numeric', time='numeric',
 }
 
@@ -119,7 +119,7 @@ local function parse(source, path)
     group.columns[#group.columns+1]={
       nullable=nullable,
       name=name,type=storage,length=length,varnum=varnum,
-      semantic_kind=({date='date',datetime='datetime',time='time'})[declared_type],
+      semantic_kind=({date='date',datetime='datetime',time='time',bigint='reference_id'})[declared_type],
       label=optional(row.label),format=optional(row.format),informat=optional(row.informat),
     }
   end

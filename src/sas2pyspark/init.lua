@@ -60,6 +60,7 @@
 ---@field spark_fidelity? 'strict'|'idiomatic'
 ---@field spark_rounding? 'strict'|'idiomatic'
 ---@field spark_arithmetic? 'strict'|'idiomatic'
+---@field spark_row_number? 'sequential'|'unique'
 ---@field spark_write_order? 'preserve'|'skip'
 ---@field spark_lazy_work? boolean @Keep one-level and WORK datasets in the job as DataFrames.
 ---@field spark_native_inputs? boolean @Trust ordered Spark input schemas in idiomatic mode.
@@ -121,7 +122,7 @@ local OPTION_KEYS = {
   observation_order=true, transpose_domains=true, check_merge_uniqueness=true, support_level_max=true, preserve_source_names=true,
   best_effort=true, stop_after=true, on_phase=true, clock=true, modules=true,
   locale=true, datestyle=true, yearcutoff=true, spark_profile=true, spark_table_provider=true, spark_loop_strategy=true, spark_code_style=true,
-  spark_schema=true, spark_fidelity=true, spark_rounding=true, spark_arithmetic=true, spark_write_order=true,
+  spark_schema=true, spark_fidelity=true, spark_rounding=true, spark_arithmetic=true, spark_write_order=true, spark_row_number=true,
   spark_native_inputs=true, spark_lazy_work=true, retain_macros=true, spark_datalines_uri=true,
   spark_stage_run_id=true, spark_output_policy=true,
 }
@@ -165,6 +166,11 @@ local function normalize(base, overrides)
     options.spark_profile='minio-delta'
     options.spark_fidelity=options.spark_fidelity or 'idiomatic'
     assert(options.spark_fidelity=='idiomatic','spark_lazy_work requires idiomatic PySpark')
+  end
+  if options.spark_row_number~=nil then
+    assert(options.dialect=='pyspark' and options.spark_fidelity=='idiomatic' and
+      (options.spark_row_number=='sequential' or options.spark_row_number=='unique'),
+      'spark_row_number requires idiomatic PySpark and sequential or unique')
   end
   if options.spark_native_inputs then
     assert(options.spark_native_inputs==true and options.spark_fidelity=='idiomatic',

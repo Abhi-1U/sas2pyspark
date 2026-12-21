@@ -146,7 +146,7 @@ end
 
 local opaque={
   UnionAll=true, Sort=true, Aggregate=true, Pivot=true, Window=true,
-  WindowState=true, QueueState=true, GroupFlag=true, RelationalQuery=true,
+  ReferenceId=true, WindowState=true, QueueState=true, GroupFlag=true, RelationalQuery=true,
   Branch=true, BranchArm=true, BranchJoin=true, Join=true, CountedLoop=true, LoopRows=true, MatchMerge=true,
   RetainedVariable=true, Accumulator=true, LagQueue=true,
   ByGroupBoundary=true, ExplicitOutput=true, Sequence=true,
@@ -539,7 +539,7 @@ O.pass('stage_coalescing',coalescing)
 -- their order in a root's reachable graph and ALL their non-edge metadata.
 local protected={
   Scan=true,OneRow=true,Values=true,UnionAll=true,Sort=true,Aggregate=true,
-  Pivot=true,Procedure=true,Window=true,WindowState=true,QueueState=true,GroupFlag=true,
+  Pivot=true,Procedure=true,Window=true,ReferenceId=true,WindowState=true,QueueState=true,GroupFlag=true,
   RelationalQuery=true,Branch=true,BranchArm=true,BranchJoin=true,
   Emit=true,Output=true,Join=true,RetainedVariable=true,CountedLoop=true,LoopRows=true,MatchMerge=true,
   Accumulator=true,LagQueue=true,ByGroupBoundary=true,

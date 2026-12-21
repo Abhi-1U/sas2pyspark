@@ -52,6 +52,7 @@ Usage: sas2pyspark --input program.sas --schema schema.csv --target pyspark --ou
       --spark-fidelity MODE      strict (default) or idiomatic PySpark
       --spark-rounding MODE      strict or idiomatic for ROUND
       --spark-arithmetic MODE    strict or idiomatic (both guard overflow)
+      --spark-row-number MODE    sequential (default) or unique for _N_ reference keys
       --spark-write-order MODE   preserve or skip terminal sorts
       --spark-lazy-work          Keep WORK as DataFrames and write permanent outputs to Delta
       --spark-native-inputs      Trust matching Spark schemas (idiomatic default)
@@ -80,6 +81,7 @@ local flags = {
   ['--spark-fidelity']='spark_fidelity',
   ['--spark-rounding']='spark_rounding',
   ['--spark-arithmetic']='spark_arithmetic',
+  ['--spark-row-number']='spark_row_number',
   ['--spark-write-order']='spark_write_order',
   ['--spark-code-style']='spark_code_style',
   ['--spark-stage-run-id']='spark_stage_run_id', ['--spark-output-policy']='spark_output_policy',
@@ -130,7 +132,7 @@ local function parse_args()
     if not options.verify_schema then fail('--actual-schema requires --verify-schema') end
     for _, key in ipairs({'input', 'schema', 'observation_order', 'transpose_domains', 'target', 'output', 'output_format',
       'datalines_dir', 'datalines_uri',
-      'spark_fidelity', 'spark_rounding', 'spark_arithmetic', 'spark_write_order',
+      'spark_fidelity', 'spark_rounding', 'spark_arithmetic', 'spark_write_order', 'spark_row_number',
       'spark_schema', 'spark_profile', 'spark_table_provider', 'spark_loop_strategy', 'spark_code_style', 'spark_stage_run_id', 'spark_output_policy',
       'spark_native_inputs','spark_lazy_work','retain_macros','collapse'}) do
       if options[key]~=nil then fail('--actual-schema cannot be combined with compilation options') end
@@ -160,6 +162,14 @@ local function parse_args()
     if options.spark_profile=='minio-hive' then fail('--spark-lazy-work requires Delta or generic output') end
     options.spark_profile=options.spark_profile or 'minio-delta'
     options.spark_fidelity=options.spark_fidelity or 'idiomatic'
+  end
+  if options.spark_row_number then
+    if options.spark_row_number~='sequential' and options.spark_row_number~='unique' then
+      fail('--spark-row-number must be sequential or unique')
+    end
+    if not python_job or options.spark_fidelity~='idiomatic' then
+      fail('--spark-row-number requires PySpark Python output with --spark-fidelity idiomatic')
+    end
   end
   if options.spark_native_inputs~=nil and (not python_job or options.spark_fidelity~='idiomatic') then
     fail('--spark-native-inputs requires PySpark Python output with --spark-fidelity idiomatic')
@@ -408,6 +418,7 @@ local function run(options)
     spark_fidelity = options.spark_fidelity,
     spark_rounding = options.spark_rounding,
     spark_arithmetic = options.spark_arithmetic,
+    spark_row_number = options.spark_row_number,
     spark_write_order = options.spark_write_order,
     locale = options.locale, datestyle = options.datestyle, yearcutoff = options.yearcutoff and assert(tonumber(options.yearcutoff), "Invalid YEARCUTOFF"),
     spark_schema = options.spark_schema,

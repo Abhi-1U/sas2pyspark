@@ -2407,7 +2407,19 @@ function M.dataframe(graph, ctx, tables)
   end
   local native_inputs={}
   local function relation(n,expected)
-    if p.native_names and n.kind=='MatchMerge' then
+    if p.native_names and n.kind=='ReferenceId' then
+      local state=relation(n.input)
+      if not state then return end
+      flush(state)
+      local alias=p:alias(n.target.version_id,'reference_id')
+      local frame=call(current..'.withColumn',{py_literal(alias),python.reference_id})
+      if ctx.options.spark_lazy_work or #graph.roots>1 then
+        frame=frame..'.localCheckpoint(eager=True)'
+      end
+      transform('numbered',frame)
+      state.bindings[n.target.version_id]=alias
+      return state
+    elseif p.native_names and n.kind=='MatchMerge' then
       local refs,fields,bindings={},{},{}
       local merge=require('sas2pyspark.transpilers.idiomatic').merge
       if not merge(n,ctx,lines,refs) then return end

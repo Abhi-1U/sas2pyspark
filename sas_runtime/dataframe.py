@@ -31,7 +31,7 @@ from ._columns import char_pad, number
 
 
 def align_column_schema(frames, *, character=None, numeric=(), dates=(), datetimes=(), binary=(), resize=None,
-                        positional=False):
+                        positional=False, longs=()):
     """Stack inputs, preserving duplicates. SET matches by name and SQL UNION ALL
     matches by position using the first SELECT's names.
 
@@ -46,7 +46,7 @@ def align_column_schema(frames, *, character=None, numeric=(), dates=(), datetim
     character = character or {}
     resize = resize or {}
     targets = {}
-    for kind, names in (("string", character), ("double", numeric), ("binary", binary),
+    for kind, names in (("string", character), ("double", numeric), ("long", longs), ("binary", binary),
                         ("date", dates), ("datetime", datetimes)):
         for name in names:
             key = name.lower()
@@ -79,7 +79,7 @@ def align_column_schema(frames, *, character=None, numeric=(), dates=(), datetim
         changes = {}
         for key, (name, kind) in order.items():
             field = fields.get(key)
-            target = kind if kind in ("string", "binary") else "double"
+            target = kind if kind in ("string", "binary", "long") else "double"
             if field is None:
                 missing = F.lit(" " * character[name]) if kind == "string" else F.lit(None).cast(target)
                 changes[key] = missing.alias(name)

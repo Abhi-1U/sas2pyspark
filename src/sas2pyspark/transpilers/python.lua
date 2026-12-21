@@ -180,6 +180,9 @@ function M.scan(ctx,scan,quoted,options)
   return frame
 end
 
+-- Spark returns a signed Long. An integer offset keeps the key integral.
+M.reference_id='(F.monotonically_increasing_id() + 1)'
+
 function M.output_call(profile,frame,name,macros)
   local args={frame,M.identifier(macros,'tables',name)}
   if macros and macros.lazy_work then

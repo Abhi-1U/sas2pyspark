@@ -1168,6 +1168,48 @@ DATALINES uses the input ordinals, and a step without input uses 1.
 Concatenated SET inputs with `_N_` require a concatenation order and currently
 receive a diagnostic.
 
+#### Reference keys for downstream joins
+
+Keep the default `sequential` mode for SAS iteration logic. When a direct
+assignment such as `rn = _N_;` only supplies a reference key, enable
+`--spark-fidelity idiomatic --spark-row-number unique` (Lua options
+`spark_fidelity='idiomatic', spark_row_number='unique'`). No observation
+sequence or global sort is required to generate this key.
+
+```sas
+data work.numbered;
+  set work.orders;
+  format rn 11.;
+  rn = _N_;
+run;
+data work.ref;
+  set work.numbered(keep=rn amount);
+run;
+proc sql;
+  create table work.joined as
+  select a.*, b.amount as matched_amount
+  from work.numbered a left join work.ref b on a.rn=b.rn;
+quit;
+```
+
+The generator uses `F.monotonically_increasing_id() + 1` once per numbered
+input row. Direct copies, projections and joins preserve Spark LongType
+(`BIGINT`), including when explicit casts are enabled. FORMAT remains SAS
+display metadata. For a separate compilation, declare the stored key with
+`type=bigint` in the input schema CSV on both sides of the join.
+
+Always derive both sides from the same numbered snapshot. IDs have gaps
+and can change when Spark partitions or recomputes the original input.
+They are not unique across separate tables or runs. With `--spark-lazy-work`
+the job eagerly local-checkpoints the numbered frame. This uses executor
+storage and is not durable across executor loss or job restarts. Use a
+saved table when you need to reuse IDs across jobs.
+
+Unique mode applies across the program. Only direct unconditional copies
+of `_N_` are supported in this mode. Expressions like `if _N_ = 1;` require
+sequential mode. Use the copied key for equality joins, not for ordering,
+arithmetic or counting.
+
 ### Running totals and BY-group flags
 
 ```sas
