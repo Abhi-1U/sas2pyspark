@@ -65,11 +65,20 @@ function M.functions.COALESCEC(args,node)
   return sql
 end
 
+local function finite(value)
+  return 'CASE WHEN ABS('..value..') <= 1.7976931348623157E308 THEN '..value..' END'
+end
+
+function M.finite_summary(fn,value)
+  if fn=='SUM' or fn=='AVG' then return finite(value) end
+  return value
+end
+
 function M.functions.SUM(args)
   local values=numeric_values(args)
   if #values==1 then return values[1] end
   return 'AGGREGATE(ARRAY('..table.concat(values,', ')..'), CAST(NULL AS DOUBLE), '..
-    '(s, v) -> CASE WHEN v IS NULL THEN s ELSE COALESCE(s, 0D) + v END)'
+    '(s, v) -> CASE WHEN v IS NULL THEN s ELSE COALESCE(s, 0D) + v END, s -> '..finite('s')..')'
 end
 
 function M.functions.MEAN(args)
@@ -77,7 +86,7 @@ function M.functions.MEAN(args)
   if #values==1 then return values[1] end
   return 'AGGREGATE(ARRAY('..table.concat(values,', ').."), NAMED_STRUCT('total', 0D, 'n', 0), "..
     "(s, v) -> CASE WHEN v IS NULL THEN s ELSE NAMED_STRUCT('total', s.total + v, 'n', s.n + 1) END, "..
-    's -> TRY_DIVIDE(s.total, s.n))'
+    's -> TRY_DIVIDE('..finite('s.total')..', s.n))'
 end
 
 local function count(args,node,yes,no)
@@ -94,7 +103,8 @@ M.functions.CMISS=M.functions.NMISS
 
 function M.functions.RANGE(args)
   local values=numeric_values(args)
-  return '('..call('GREATEST',values)..' - '..call('LEAST',values)..')'
+  return 'ELEMENT_AT(TRANSFORM(ARRAY('..call('GREATEST',values)..' - '..call('LEAST',values)..
+    '), delta -> '..finite('delta')..'), 1)'
 end
 
 local function observed(args,first)

@@ -119,6 +119,69 @@ describe('Table mutations',function()
     end
   end)
 
+  it('protects replay of replacements for all persistent INSERT targets',function()
+    local source=[[
+      data mart.new; set src; run;
+      proc sql; insert into mart.new select * from src; quit;
+    ]]
+    assert.matches('io.protect_replacements(append_run_id, ["mart.new"])',ok(source),1,true)
+    assert.matches('sas.protect_replacements(append_run_id, ["mart.new"])',ok(source,'minio-delta'),1,true)
+    local work=ok('proc sql; insert into base select * from src; quit;')
+    assert.is_nil(work:find('protect_replacements',1,true))
+    assert.is_nil(work:find('append_run_id',1,true))
+  end)
+
+  it('pins a catalog input before DROP and each subsequent version used by lazy queries',function()
+    local job=ok([[
+      data before; set mart.base; run;
+      proc sql;
+        update mart.base set id=id+1;
+        select * from mart.base;
+        drop table mart.base;
+      quit;
+      data copy; set before; run;
+    ]])
+    local last=0
+    for _,part in ipairs{'io.snapshot_inputs(["mart.base"])','io.read("mart.base")','tables.update(',
+        'tables.snapshot(','queries.append(','tables.drop('} do
+      last=assert(job:find(part,last+1,true),part)
+    end
+    local local_only=ok('data x; set src; run; proc delete data=x; run;')
+    assert.is_nil(local_only:find('snapshot',1,true))
+  end)
+
+  it('binds sources before persistent joined INSERT and refreshes reads after mutation',function()
+    local job=ok([[
+      proc sql;
+        insert into mart.base (id, code)
+          select a.id, b.code from src a inner join base b on a.id=b.id;
+        select a.id, b.code from src a inner join base b on a.id=b.id;
+      quit;
+    ]],'minio-delta')
+    local call=assert(job:find('tables.insert(',1,true))
+    for _,name in ipairs{'src','base'} do
+      local binding='df_'..name..' = spark.table('
+      assert.is_true(assert(job:find(binding,1,true))<call)
+      assert.is_truthy(job:find(binding,call+1,true))
+    end
+  end)
+
+  it('preserves BIGINT reference IDs in SELECT, VALUES and UPDATE',function()
+    local cols={{name='id',type='numeric',semantic_kind='reference_id'}}
+    local r=compiler.transpile([[
+      proc sql;
+        insert into base select * from src;
+        insert into base(id) values(9007199254740993) values(-9007199254740993);
+        update base set id=id;
+      quit;
+    ]],{dialect='pyspark',spark_lazy_work=true,schema_provider={base=cols,src=cols}})
+    assert.is_true(r.ok)
+    assert.matches('F.lit(9007199254740993)',r.sql.python,1,true)
+    assert.matches('F.lit(-9007199254740993)',r.sql.python,1,true)
+    local _,casts=r.sql.python:gsub('cast%("bigint"%)','')
+    assert.equals(4,casts)
+  end)
+
   it('rejects unsafe, incomplete and incompatible operations',function()
     for _,source in ipairs{
       'proc delete data=src:;run;', 'proc datasets;delete _all_;quit;',

@@ -399,7 +399,7 @@ local function group_summary(plan,ctx,name)
   if not input then return end
   local key=refs[plan.key]
   if key~=column(cols[1].name,ctx.macro_parameters) then key=key..'.alias('..lit(cols[1].name)..')' end
-  local stats={'F.coalesce(F.sum('..refs[plan.amount]..'), F.lit(0.0)).alias('..lit(cols[2].name)..')'}
+  local stats={'SAS.finite(F.coalesce(F.sum('..refs[plan.amount]..'), F.lit(0.0))).alias('..lit(cols[2].name)..')'}
   if plan.last then
     local value,order=refs[plan.last],refs[plan.order.version_id]
     if not value or not order then return end

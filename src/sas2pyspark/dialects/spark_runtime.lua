@@ -183,7 +183,7 @@ function M.resolve(node,name,arguments,resolve,reject)
   end
   return {kind='call',function_id=name,args=args,type=typ,span=node.span,
     resolved_signature=spec.metadata and {length=args[1].type.length} or nil,
-    semantics=not volatile[name] and not name:match('^TZON') and {replay_safe=true} or nil}
+    semantics=volatile[name] and {volatile=true} or not name:match('^TZON') and {replay_safe=true} or nil}
 end
 
 -- These signatures are rendered as SQL expressions by bind below and can

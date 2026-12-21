@@ -100,6 +100,7 @@ def check(spark, folder, explicit):
 if __name__ == "__main__":
     with TemporaryDirectory() as tmp:
         session = (SparkSession.builder.master("local[2]").config("spark.ui.enabled", "false")
+                   .config("spark.sql.catalogImplementation", "in-memory")
                    .config("spark.sql.shuffle.partitions", "2")
                    .config("spark.sql.warehouse.dir", tmp + "/warehouse").getOrCreate())
         try:

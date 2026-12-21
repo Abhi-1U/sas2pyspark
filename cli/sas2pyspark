@@ -55,7 +55,7 @@ Usage: sas2pyspark --input program.sas --schema schema.csv --target pyspark --ou
       --spark-row-number MODE    sequential (default) or unique for _N_ reference keys
       --spark-write-order MODE   preserve or skip terminal sorts
       --spark-lazy-work          Keep WORK as DataFrames and write permanent outputs to Delta
-      --spark-native-inputs      Trust matching Spark schemas (idiomatic default)
+      --spark-native-inputs      Enforce column list, trust types (idiomatic default)
       --no-spark-native-inputs   Restore explicit projections and casts
       --retain-macros            Include executed %LET values in generated Python
       --spark-code-style MODE    raw (default) or clean (compact Spark code and formatted SQL)

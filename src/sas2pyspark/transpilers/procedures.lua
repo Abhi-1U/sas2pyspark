@@ -22,6 +22,7 @@
 
 --- Spark SQL and PySpark DataFrame emission for the tabular procedure plans.
 local transpose=require('sas2pyspark.transpilers.proc_transpose')
+local is_text=require('sas2pyspark.dialects.spark_output').is_text
 local M={}
 
 local function table_name(d,name)
@@ -38,14 +39,14 @@ local function normalized(d,col)
   return d.render_partition_key(physical(d,col),col.type)
 end
 local function output_group(d,value,col)
-  if col.type.kind=='character' then
+  if is_text(col.type) then
     value="RPAD(COALESCE("..value..", ''), "..col.type.length..", ' ')"
   end
   return value..' AS '..d.quote_identifier(col.name)
 end
 local function present(d,key)
   local sql=normalized(d,key)
-  return key.type.kind=='character' and sql.." <> ''" or sql..' IS NOT NULL'
+  return is_text(key.type) and sql.." <> ''" or sql..' IS NOT NULL'
 end
 
 local function means(d,plan)
@@ -81,6 +82,7 @@ local function means(d,plan)
     if fn=='NMISS' then fn,arg='COUNT','CASE WHEN '..arg..' IS NULL THEN 1 END' end
     local expr=fn..'('..arg..')'
     if fn=='SUM' then expr='COALESCE('..expr..', 0D)' end
+    if d.finite_summary then expr=d.finite_summary(fn,expr) end
     selects[#selects+1]=expr..' AS '..d.quote_identifier(stat.name)
   end
   for _,stat in ipairs(plan.stats) do aggregate(stat) end
@@ -108,29 +110,36 @@ local function means(d,plan)
 end
 
 local function freq(d,plan)
-  local groups,selects,where,fields,sort={},{},{},{},{}
+  local groups,selects,conditions,fields,sort={},{},{},{},{}
   local q=d.quote_identifier
+  local count='f'
+  if not plan.include_missing then
+    for i,key in ipairs(plan.dims) do conditions[i]=present(d,key) end
+    count='(CASE WHEN '..q('k1')..' IS NOT NULL THEN f END)'
+  end
+  local complete=table.concat(conditions,' AND ')
   for i,key in ipairs(plan.dims) do
     local sql=normalized(d,key)
+    if not plan.include_missing then sql='CASE WHEN '..complete..' THEN '..sql..' END' end
     groups[i]=sql
     local alias=q('k'..i)
     selects[i]=sql..' AS '..alias
     fields[i]=output_group(d,alias,key)
     sort[i]=alias..' ASC NULLS FIRST'
-    if not plan.include_missing then where[i]=present(d,key) end
   end
   selects[#selects+1]='COUNT(*) AS f'
   fields[#fields+1]='f AS '..q('COUNT')
-  local percent='TRY_DIVIDE(f * 100D, SUM(f) OVER ())'
-  fields[#fields+1]=percent..' AS '..q('PERCENT')
+  local function percent(partition)
+    return 'TRY_DIVIDE('..count..' * 100D, SUM('..count..') OVER ('..(partition or '')..'))'
+  end
+  fields[#fields+1]=percent()..' AS '..q('PERCENT')
   if plan.outpct then
-    fields[#fields+1]=percent..' AS '..q('PCT_TABL')
-    fields[#fields+1]='TRY_DIVIDE(f * 100D, SUM(f) OVER (PARTITION BY '..q('k1')..')) AS '..q('PCT_ROW')
-    fields[#fields+1]='TRY_DIVIDE(f * 100D, SUM(f) OVER (PARTITION BY '..q('k2')..')) AS '..q('PCT_COL')
+    fields[#fields+1]=percent()..' AS '..q('PCT_TABL')
+    fields[#fields+1]=percent('PARTITION BY '..q('k1'))..' AS '..q('PCT_ROW')
+    fields[#fields+1]=percent('PARTITION BY '..q('k2'))..' AS '..q('PCT_COL')
   end
   local query='SELECT '..table.concat(fields,', ')..'\nFROM (SELECT '..table.concat(selects,', ')..
     '\nFROM '..table_name(d,plan.source)
-  if #where>0 then query=query..'\nWHERE '..table.concat(where,' AND ') end
   return query..'\nGROUP BY '..table.concat(groups,', ')..') AS counts\nORDER BY '..table.concat(sort,', ')
 end
 
@@ -205,7 +214,6 @@ local function alias(value,name) return value..'.alias('..lit(name)..')' end
 local function source_column(ctx,key)
   return col(physical(ctx.dialect,key))
 end
-local is_text=require('sas2pyspark.dialects.spark_output').is_text
 local function group_key(ctx,key)
   local value=source_column(ctx,key)
   if is_text(key.type) then return 'F.rtrim(F.coalesce('..value..', F.lit("")))' end
@@ -317,6 +325,7 @@ local function frame_means(plan,ctx,lines,groups,fields)
     if fn=='NMISS' then fn,value='COUNT','F.when('..value..'.isNull(), 1)' end
     local result='F.'..fn:lower()..'('..value..')'
     if fn=='SUM' then result='F.coalesce('..result..', F.lit(0.0))' end
+    if fn=='SUM' or fn=='AVG' then result='SAS.finite('..result..')' end
     stats[#stats+1]=alias(result..'.cast("double")',name)
   end
   local mask=(1 << #plan.class)-1
@@ -386,8 +395,13 @@ end
 
 local function frame_freq(plan,lines,groups,fields)
   lines[#lines+1]='summary = '..call('rows.groupBy',groups)..'.agg(F.count(F.lit(1)).alias("frequency"))'
+  local count=col('frequency')
+  if not plan.include_missing then
+    lines[#lines+1]='eligible_count = F.when('..fields[1]..'.isNotNull(), '..count..')'
+    count='eligible_count'
+  end
   local function percent(key)
-    return 'F.try_divide(F.col("frequency") * 100.0, F.sum("frequency").over(Window.partitionBy('..(key or '')..')))'
+    return 'F.try_divide('..count..' * 100.0, F.sum('..count..').over(Window.partitionBy('..(key or '')..')))'
   end
   fields[#fields+1]=col('frequency')
   fields[#fields+1]=percent()
@@ -407,7 +421,7 @@ function M.dataframe(plan,ctx,schema)
   local function group(key,exclude)
     local value=group_key(ctx,key)
     local name='key_'..(#groups+1)
-    groups[#groups+1]=alias(value,name)
+    groups[#groups+1]=value
     fields[#fields+1]=col(name)
     keys[#keys+1]=key
     if exclude and not plan.include_missing then
@@ -417,7 +431,16 @@ function M.dataframe(plan,ctx,schema)
   for _,key in ipairs(plan.by or {}) do group(key,false) end
   for _,key in ipairs(plan.dims or plan.class) do group(key,true) end
   local lines={'rows = '..source}
-  if #filters>0 then lines[#lines+1]='rows = '..call('rows.filter',{table.concat(filters,' & ')}) end
+  if #filters>0 then
+    local complete=table.concat(filters,' & ')
+    if plan.kind=='freq' then
+      -- FREQ OUT= combines incomplete observations into a missing-count
+      -- row and excludes them from all percentage calculations.
+      lines[#lines+1]='complete = '..complete
+      for i,value in ipairs(groups) do groups[i]=call('F.when',{'complete',value}) end
+    else lines[#lines+1]='rows = '..call('rows.filter',{complete}) end
+  end
+  for i,value in ipairs(groups) do groups[i]=alias(value,'key_'..i) end
   if plan.kind=='means' then frame_means(plan,ctx,lines,groups,fields)
   else frame_freq(plan,lines,groups,fields) end
   for i,field in ipairs(fields) do

@@ -36,6 +36,8 @@ def verify(spark, manifest):
             or manifest.get("dialect") != "spark" or not isinstance(manifest.get("tables"), list)):
         raise ValueError("Expected a version 1 sas2pyspark Spark output manifest")
 
+    if not manifest["tables"]:
+        return ["The output manifest contains no materialized tables to verify"]
     issues = []
     for table in manifest["tables"]:
         parts = table.get("name_parts") if isinstance(table, dict) else None
@@ -48,7 +50,7 @@ def verify(spark, manifest):
         if not isinstance(columns, list) or not columns or any(
             not isinstance(column, dict) or column.get("position") != i
             or not isinstance(column.get("name"), str) or not column["name"]
-            or column.get("spark_type") not in ("DOUBLE", "STRING", "BOOLEAN", "BINARY")
+            or column.get("spark_type") not in ("DOUBLE", "BIGINT", "STRING", "BOOLEAN", "BINARY")
             for i, column in enumerate(columns, 1)
         ):
             raise ValueError(f"{identifier} has invalid column descriptors in the manifest")

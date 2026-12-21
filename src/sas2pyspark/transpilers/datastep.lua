@@ -1054,8 +1054,15 @@ end
 
 -- Build the per-observation PDV fold once for both Spark emitters.
 local function loop_type(typ)
+  if typ.semantic_kind=='reference_id' then return 'BIGINT' end
   if typ.semantic_kind=='digest' then return 'BINARY' end
   return typ.kind=='character' and 'STRING' or 'DOUBLE'
+end
+
+-- do_rows/do_final pack all fields as doubles. Route reference IDs
+-- through the typed fold so values above 2^53 survive every snapshot.
+local function double_field(typ)
+  return typ.kind=='numeric' and loop_type(typ)=='DOUBLE'
 end
 
 local function counted_loop_expression(p,n,base)
@@ -2268,7 +2275,7 @@ function M.dataframe(graph, ctx, tables)
     local increment=column_builder.emit(plan.increment,ctx,resolve)
     if not start or not stop or not increment then return end
     for i,entry in ipairs(plan.fields) do
-      if entry.final.type.kind~='numeric' then return end
+      if not double_field(entry.final.type) then return end
       local alias=resolve(entry.initial)
       if not alias then return end
       local key=lower(entry.final.name):gsub('[^a-z0-9_]','_')..'_'..i
@@ -2295,7 +2302,7 @@ function M.dataframe(graph, ctx, tables)
     local body={}
     for i=1,#plan.body-(rows and 1 or 0) do
       local op=plan.body[i]
-      if not op.target or not op.expression or op.target.type.kind~='numeric' then return end
+      if not op.target or not op.expression or not double_field(op.target.type) then return end
       local expr=column_builder.emit(op.expression,ctx,resolve)
       if not expr then return end
       local name='next_'..lower(op.target.name):gsub('[^a-z0-9_]','_')..'_'..i

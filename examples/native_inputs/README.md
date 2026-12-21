@@ -9,18 +9,18 @@ the default settings. The standard job adds `--no-spark-native-inputs`.
 
 | Generated file | Lines including blanks | Casts | Aliases |
 | --- | ---: | ---: | ---: |
-| [standard.py](standard.py) | 43 | 27 | 27 |
-| [native.py](native.py) | 18 | 2 | 0 |
+| [standard.py](standard.py) | 43 | 26 | 27 |
+| [native.py](native.py) | 24 | 1 | 0 |
 
-The calculations are identical on lines 11–12. To review the output in
+Both files use the same net amount and priority calculations. To review the output in
 standard.py, scan the select list for the two new fields among 25 repeated
 column names. In native.py, withColumns lists only the two additions.
 The explicit select makes the output schema easier to audit when upstream
 tables can change.
 
-Use native inputs only when the upstream job guarantees the CSV names,
-order and types (DOUBLE or STRING). Spark does not check that contract here.
-Additional input columns can pass through, and input types are preserved.
+The current compiler adds `SAS.declared_input` at the DataFrame read. It
+discards extra fields and restores the declared order, preserving physical
+types. Upstream jobs must supply the declared names and compatible types.
 
 ## Three-table PROC SQL joins
 
@@ -28,12 +28,12 @@ Additional input columns can pass through, and input types are preserved.
 of two lookup tables. Both lookup fields are named `col`, so the query
 aliases them as `customer_name` and `store_name`. Output names must be unique.
 
-In [joins.py](joins.py), both DataFrame queries use `orders.*` even though
+In [joins.py](joins.py), all three DataFrame queries use `orders.*` even though
 the first PROC SQL step calls orders `T1` and the next calls it `T3`.
 They share three named inputs, one for each table. The first applies
-DISTINCT and casts only the computed gross amount. The second preserves
-duplicate matches. The third uses Spark SQL for the Z5. format and keeps
-the qualified star there too.
+DISTINCT, normalizes missing lookup names to blanks and casts only the
+computed gross amount. The second preserves duplicate matches. The third
+uses `SAS.put` for the Z5. format.
 
 The Docker check verifies the original 25 fields, the two lookup fields,
 the computed fields where present, unmatched keys and duplicate rows.
@@ -41,7 +41,7 @@ the computed fields where present, unmatched keys and duplicate rows.
 ## Lazy DATA steps and SQL
 
 [lazy.sas](lazy.sas) computes net amounts, enriches orders with customer
-names, formats quantities through Spark SQL and selects sales of at least
+names, formats quantities with `SAS.put` and selects sales of at least
 500. [lazy.py](lazy.py) accepts physical input and output mappings at runtime.
 The generated job resolves external inputs once and uses ordinary Python
 variables throughout the transformations. Follow `df_orders` through

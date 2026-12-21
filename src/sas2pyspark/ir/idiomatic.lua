@@ -177,8 +177,13 @@ function M.plan(graph,tables)
   if #graph.roots~=#tables or #tables==0 then return end
   local live,definitions,steps={},{},{}
   local function use(id) live[id]=(live[id] or 0)+1 end
+  -- The compact renderer shares Column expressions, not evaluated values.
+  -- Volatile assignments require the versioned DataFrame renderer, which
+  -- binds a column before any later assignment or filter can read it.
+  local volatile=false
   local function need(node)
     if type(node)~='table' then return end
+    if node.semantics and node.semantics.volatile then volatile=true end
     if node.kind=='variable' then use(node.version_id);return end
     for key,child in pairs(node) do
       if key~='origin' and key~='type' and key~='span' and key~='attributes' then need(child) end
@@ -224,7 +229,7 @@ function M.plan(graph,tables)
       need(step.filter or step.expr)
     end
   end
-  return {steps=steps,live=live,source=source,tables=ordered}
+  if not volatile then return {steps=steps,live=live,source=source,tables=ordered} end
 end
 -- Window and loop templates carry version references in their plans. Keep
 -- every such input and drop only assignments outside the dependency closure.
@@ -279,6 +284,9 @@ function M.group_summary(graph)
   end
   if node.kind~='GroupFlag' or node.input.kind~='Scan' then return end
   local by=node.plan
+  -- NOTSORTED groups consecutive runs. A global groupBy would combine
+  -- separate visits to the same key, even with a unique input ordinal.
+  if by.notsorted then return end
   if #by.prefix~=1 or #by.flags~=2 or by.prefix[1].type.kind~='numeric' then return end
   local key=by.prefix[1].version_id
   local first,last=by.flags[1].target.version_id,by.flags[2].target.version_id

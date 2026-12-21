@@ -63,7 +63,7 @@
 ---@field spark_row_number? 'sequential'|'unique'
 ---@field spark_write_order? 'preserve'|'skip'
 ---@field spark_lazy_work? boolean @Keep one-level and WORK datasets in the job as DataFrames.
----@field spark_native_inputs? boolean @Trust ordered Spark input schemas in idiomatic mode.
+---@field spark_native_inputs? boolean @Enforce declared input columns and trust physical types.
 ---@field retain_macros? boolean @Include executed %LET values in Python output.
 ---@field spark_code_style? 'raw'|'clean' @Select compact Spark emission and readable layout.
 ---@field spark_datalines_uri? string @Runtime directory for emitted DATALINES CSV artifacts.

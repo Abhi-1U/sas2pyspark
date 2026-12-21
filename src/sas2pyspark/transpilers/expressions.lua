@@ -414,9 +414,12 @@ local function emit_value(node, ctx)
       end
       local sql,wd=primitive(ctx,'render_partitioned_summary',node,name,arg,partition,node.distinct)
       append(ds,wd)
+      if sql and ctx.dialect.finite_summary then sql=ctx.dialect.finite_summary(name,sql) end
       return sql,ds
     end
-    return name..'('..(node.distinct and 'DISTINCT ' or '')..arg..')',ds
+    local sql=name..'('..(node.distinct and 'DISTINCT ' or '')..arg..')'
+    if ctx.dialect.finite_summary then sql=ctx.dialect.finite_summary(name,sql) end
+    return sql,ds
   end
   if kind == 'Cast' then
     local value, ds = emit_node(node.operand, ctx)

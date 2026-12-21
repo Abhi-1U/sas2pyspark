@@ -118,7 +118,8 @@ def verify(spark, run, directory):
     assert set(stats) == {"N", "MIN", "MAX", "MEAN", "STD"}
     assert stats["N"].amount == 4 and stats["MEAN"].id == 1.4
     counts = {r.code.strip(): r for r in frames["counts"].collect()}
-    assert len(counts) == 3 and counts["a,,b"].COUNT == 2 and counts["a,,b"].PERCENT == 50
+    assert len(counts) == 4 and counts["a,,b"].COUNT == 2 and counts["a,,b"].PERCENT == 50
+    assert counts[""].COUNT == 2 and counts[""].PERCENT is None
     cells = frames["matrix"].collect()
     cell = next(r for r in cells if r.id == 2 and not r.code.strip())
     assert cell.PCT_ROW == cell.PCT_COL == 50 and abs(cell.PCT_TABL-100/6) < 1e-9
@@ -143,7 +144,10 @@ def verify(spark, run, directory):
         assert "BatchEvalPython" not in plan and "ArrowEvalPython" not in plan, name
     path = directory + "/counts"
     frames["counts"].write.format("delta").save(path)
-    assert spark.read.format("delta").load(path).count() == 3
+    restored = spark.read.format("delta").load(path).collect()
+    assert len(restored) == 4
+    missing = next(row for row in restored if not row.code.strip())
+    assert missing.COUNT == 2 and missing.PERCENT is None
 
 
 def verify_transpose(spark):

@@ -72,6 +72,23 @@ def _text(value):
     return F.coalesce(_column(value).cast("string"), F.lit(""))
 
 
+def declared_input(frame, names, qualifier=None):
+    """Keep the compiled column set and order without changing physical types."""
+    actual = frame.columns
+    if actual == names:
+        return frame
+    fields = {name.lower(): name for name in actual}
+    if len(fields) != len(actual):
+        raise ValueError("Ambiguous column names in SAS input")
+    missing = [name for name in names if name.lower() not in fields]
+    if missing:
+        raise ValueError(f"Missing declared SAS input columns: {missing}")
+    projected = frame.select(*(F.col("`" + fields[name.lower()].replace("`", "``") + "`").alias(name)
+                               for name in names))
+    # A projection with aliases loses the qualifier of a catalog table.
+    return projected.alias(qualifier) if qualifier else projected
+
+
 def _numbers(values):
     if not values:
         raise ValueError("At least one numeric argument is required")
@@ -108,6 +125,9 @@ def sum(*values):
     return F.aggregate(
         F.array(*_numbers(values)), F.lit(None).cast("double"),
         lambda total, value: F.when(value.isNull(), total).otherwise(F.coalesce(total, F.lit(0.0)) + value),
+        # Finish once. Turning an overflowing partial sum into null inside
+        # the fold would restart it on the next nonmissing argument.
+        finite,
     )
 
 
@@ -127,7 +147,7 @@ def max(*values):
 
 
 def range(*values):
-    return max(*values) - min(*values)
+    return finite(max(*values) - min(*values))
 
 
 def coalesce(*values):

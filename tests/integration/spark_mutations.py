@@ -24,6 +24,7 @@
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from pyspark.sql import SparkSession
 
@@ -31,9 +32,11 @@ ROOT = Path(__file__).resolve().parents[2]
 LUA = """
 package.path='./src/?.lua;./src/?/init.lua;'..package.path
 local cols={{name='id',type='numeric'},{name='code',type='character',length=4}}
+local refs={{name='id',type='numeric',semantic_kind='reference_id'}}
 local r=require('sas2pyspark').transpile(io.read('*a'),{
-  dialect='pyspark',spark_lazy_work=true,
-  schema_provider={src=cols,base=cols,['default.base']=cols,
+  dialect='pyspark',spark_lazy_work=LAZY,spark_fidelity='idiomatic',spark_profile='minio-delta',
+  schema_provider={src=cols,src2=cols,base=cols,['default.base']=cols,['default.mixed']=cols,
+    refs=refs,['default.ref_ids']=refs,
     extra={{name='id',type='numeric'},{name='code',type='character',length=8},{name='new',type='numeric'}},
     wrong={{name='id',type='character',length=8},{name='code',type='numeric'}}}})
 assert(r.ok,r.diagnostics[1] and r.diagnostics[1].message)
@@ -41,11 +44,91 @@ io.write(r.sql.python)
 """
 
 
-def compile_job(source):
-    job = subprocess.check_output(["lua", "-e", LUA], input=source, cwd=ROOT, text=True)
+def compile_job(source, *, persistent=False):
+    lua = LUA.replace("LAZY", "false" if persistent else "true")
+    job = subprocess.check_output(["lua", "-e", lua], input=source, cwd=ROOT, text=True)
     scope = {}
     exec(compile(job, "mutations_job.py", "exec"), scope)
     return scope["run"]
+
+
+def verify_mixed_writes(spark):
+    src = spark.createDataFrame([(1., "A   "), (2., "B   "), (3., "C   ")], "id double, code string")
+    job = compile_job("""
+      data default.mixed; set src; run;
+      proc sql; insert into default.mixed select * from src; quit;
+    """)
+    args = dict(inputs={"src": src}, append_run_id="mixed-1")
+    # Interrupt between the two independent commits, resume, then repeat the
+    # successful batch. Both retry points must produce exactly two copies.
+    with patch("sas_runtime.mutations.insert", side_effect=RuntimeError("interrupted")):
+        try:
+            job(spark, **args)
+        except RuntimeError as error:
+            assert str(error) == "interrupted"
+        else:
+            raise AssertionError("Expected the simulated INSERT failure")
+    assert spark.table("default.mixed").count() == 3
+    for _ in range(2):
+        job(spark, **args)
+        assert sorted(spark.table("default.mixed").collect()) == sorted(src.collect() * 2)
+    # The replacement and insert can name the same table via output mappings.
+    alias = compile_job("""
+      data mirror.mixed; set src; run;
+      proc sql; insert into default.mixed select * from src; quit;
+    """)
+    first = src.filter("id = 1")
+    for _ in range(2):
+        alias(spark, inputs={"src": first}, outputs={"mirror.mixed": "default.mixed"},
+              append_run_id="mixed-2")
+        assert spark.table("default.mixed").collect() == first.collect() * 2
+    print("Replacement and INSERT replay passed", flush=True)
+
+    # A drifted input must retain its SQL qualifier after projection.
+    src.selectExpr("code", "id AS ID", "1 AS extra").createOrReplaceTempView("src")
+    src.filter("id = 2").createOrReplaceTempView("src2")
+    joined = compile_job("""
+      proc sql;
+        insert into default.mixed (id, code)
+          select l.id, r.code from src l inner join src2 r on l.id = r.id;
+      quit;
+    """, persistent=True)
+    joined(spark, append_run_id="joined")
+    expected = [(1., "A   "), (1., "A   "), (2., "B   ")]
+    assert sorted(map(tuple, spark.table("default.mixed").collect())) == expected
+    print("Persistent joined INSERT passed", flush=True)
+
+    work, queries = compile_job("""
+      data before; set default.mixed; run;
+      proc sql;
+        update default.mixed set id=id+10;
+        select * from default.mixed;
+        drop table default.mixed;
+      quit;
+      data copy; set before; run;
+    """)(spark, inputs={"default.mixed": "default.mixed"})
+    assert not spark.catalog.tableExists("default.mixed")
+    assert sorted(map(tuple, work["copy"].collect())) == expected
+    assert sorted(map(tuple, queries[0].collect())) == [(i + 10, code) for i, code in expected]
+    print("Lazy WORK and query snapshots passed", flush=True)
+
+
+def verify_reference_keys(spark):
+    key = 2**53 + 1
+    refs = spark.createDataFrame([(key,)], "id bigint")
+    refs.limit(0).write.format("delta").saveAsTable("default.ref_ids")
+    job = compile_job("""
+      proc sql;
+        insert into default.ref_ids select * from refs;
+        insert into default.ref_ids(id) values(-9007199254740993);
+        update default.ref_ids set id=id;
+      quit;
+    """)
+    job(spark, inputs={"refs": refs}, append_run_id="keys")
+    actual = spark.table("default.ref_ids")
+    assert actual.dtypes == [("id", "bigint")]
+    assert sorted(r.id for r in actual.collect()) == [-key, key]
+    print("Exact reference IDs in INSERT and UPDATE passed", flush=True)
 
 
 def verify(spark):
@@ -140,6 +223,10 @@ if __name__ == "__main__":
                  .config("spark.sql.ansi.enabled", "true").getOrCreate())
         spark.sparkContext.setLogLevel("ERROR")
         try:
+            assert spark.conf.get("spark.sql.catalogImplementation") == "in-memory"
             verify(spark)
+            spark.sparkContext.setCheckpointDir(str(Path(warehouse) / "checkpoints"))
+            verify_mixed_writes(spark)
+            verify_reference_keys(spark)
         finally:
             spark.stop()

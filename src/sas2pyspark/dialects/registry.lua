@@ -100,7 +100,8 @@ function M.resolve(name,context)
   local d, issue = base.create(key,options)
   if not d then return nil,{issue} end
   local function cast(sql,typ)
-    local dbtype = d:render_type(typ.kind=='numeric' and {kind='double'} or typ)
+    local reference = d.name=='pyspark' and typ.semantic_kind=='reference_id'
+    local dbtype = d:render_type(typ.kind=='numeric' and not reference and {kind='double'} or typ)
     if dbtype then return d:cast(sql,dbtype) end
   end
   local function cast_double(sql) return cast(sql,{kind='numeric'}) end
@@ -157,6 +158,7 @@ function M.resolve(name,context)
       return d:render_sas_comparison("RTRIM(COALESCE("..a..", ''))",
         "RTRIM(COALESCE("..b..", ''))",op)
     end
+    adapter.finite_summary=row_functions.finite_summary
     adapter.render_partitioned_summary=function(fn,arg,partition,distinct)
       local over=' OVER ('..(#partition>0 and 'PARTITION BY '..table.concat(partition,', ') or '')..')'
       if distinct and fn=='COUNT' then return 'SIZE(COLLECT_SET('..arg..')'..over..')' end

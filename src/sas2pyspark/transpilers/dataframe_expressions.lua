@@ -274,12 +274,14 @@ emit=function(node,ctx,resolve)
       if node.type.length>1 then return 'F.lit(" " * '..node.type.length..')' end
       return 'F.lit(" ")'
     end
+    if node.type.semantic_kind=='reference_id' then return 'F.lit(None).cast("bigint")' end
     return node.type.kind=='numeric' and 'F.lit(None).cast("double")' or nil
   elseif kind=='variable' or kind=='identifier' or kind=='calculated' then
     return resolve(node)
   elseif kind=='cast' and node.type and node.type.kind=='numeric' then
     local value=emit(node.operand,ctx,resolve)
-    if value then return '('..value..').cast("double")' end
+    local target=node.type.semantic_kind=='reference_id' and 'bigint' or 'double'
+    if value then return '('..value..').cast("'..target..'")' end
   elseif kind=='case' then
     local lines={}
     local function branch_value(value)
@@ -619,6 +621,7 @@ emit=function(node,ctx,resolve)
       elseif fn=='avg' or fn=='sum' then
         local values='F.collect_set('..value..')'..over
         local sum='F.aggregate('..values..', F.lit(None).cast("double"), lambda s, x: F.coalesce(s, F.lit(0.0)) + x)'
+        sum='SAS.finite('..sum..')'
         return fn=='avg' and 'F.try_divide('..sum..', F.size('..values..'))' or sum
       else
         local values='F.collect_set(('..value..').cast("double"))'..over
@@ -627,7 +630,13 @@ emit=function(node,ctx,resolve)
         return fn=='var_samp' and variance or 'F.sqrt('..variance..')'
       end
     end
-    return python.call('F.'..fn,{value})..over
+    local result=python.call('F.'..fn,{value})..over
+    if fn=='sum' or fn=='sum_distinct' or fn=='avg' then
+      -- Apply the check after the window, never to each row independently.
+      if not ctx.options.native_columns and ctx.options.spark_profile~='minio-delta' then return end
+      return 'SAS.finite('..result..')'
+    end
+    return result
   end
 end
 

@@ -538,7 +538,7 @@ function M.lower_data_step(step,ctx)
   if step.by_plan and #step.by_plan.flags>0 then
     local by=step.by_plan
     graph=node(ctx,'GroupFlag',by,{input=graph,plan={kind='by_prefix',order=copy(by.order),
-      prefix=copy(by.prefix),flags=copy(by.flags)}})
+      prefix=copy(by.prefix),flags=copy(by.flags),notsorted=by.notsorted}})
   end
   if step.merge and step.merge.left_marker then
     local left=step.merge.left_marker
@@ -611,7 +611,10 @@ function M.lower_program(model,validation,opts)
       -- Logical sorts have already supplied the order to later semantic plans.
       if not step.logical_sort then graph=M.lower_proc(step,ctx) end
     else append(ctx,diagnostic('IR-003','Unknown model step: '..tostring(step.kind),step.span)) end
-    if graph then subgraphs[#subgraphs+1]=graph end
+    if graph then
+      graph.external_inputs=step.external_inputs
+      subgraphs[#subgraphs+1]=graph
+    end
   end
   local has_error=#ctx.diagnostics>0
   local result=I.lowered_node(ctx,'IRProgram',model,{subgraphs=subgraphs,nodes=ctx.nodes,lets=model.lets,macro_stubs=model.macro_stubs,

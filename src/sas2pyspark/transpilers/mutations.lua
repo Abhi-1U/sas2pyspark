@@ -37,15 +37,29 @@ end
 local function cast(c,value)
   value=value or 'F.lit(None)'
   if c.type.kind=='character' then return 'SAS.char_pad('..value..', '..c.type.length..')' end
+  if c.type.semantic_kind=='reference_id' then return '('..value..').cast("bigint")' end
   return '('..value..').cast("double")'
+end
+local function assignment(c,expr,ctx)
+  -- Numeric SAS literals normally become doubles. Avoid rounding an exact
+  -- integer through a float before assigning it to a Spark reference key.
+  if c.type.semantic_kind=='reference_id' then
+    local negated=expr.kind=='unary' and expr.operator=='-'
+    local n=negated and expr.operand or expr
+    if n.kind=='literal' and not n.macro_parts and math.type(n.value)=='integer' then
+      return 'F.lit('..(negated and '-' or '')..tostring(n.value)..')'
+    end
+  end
+  return expressions.emit(expr,ctx,resolve)
 end
 
 local function insert_rows(p,ctx)
   local lines,frames={},{}
+  local reads
   local function project(frame,items)
     local values,fields={},{}
     for i,c in ipairs(p.dest) do
-      local value=items and expressions.emit(items[i].expr,ctx,resolve) or nil
+      local value=items and assignment(c,items[i].expr,ctx) or nil
       if not items then value=column('_insert_'..i) end
       if not value then return end
       values[c.name]=value
@@ -57,7 +71,7 @@ local function insert_rows(p,ctx)
   end
   if p.query then
     local frame
-    lines,frame=query.emit(p.query,ctx)
+    lines,frame,reads=query.emit(p.query,ctx)
     if not frame then return end
     local names={}
     for i in ipairs(p.dest) do names[i]=lit('_insert_'..i) end
@@ -70,7 +84,7 @@ local function insert_rows(p,ctx)
   end
   lines[#lines+1]='insert_rows = '..frames[1]
   for i=2,#frames do lines[#lines+1]='insert_rows = '..call('insert_rows.unionByName',{frames[i]}) end
-  return lines
+  return lines,reads
 end
 
 function M.emit(p,ctx,index)
@@ -120,16 +134,18 @@ function M.emit(p,ctx,index)
     return value
   end
   if op=='insert' then
-    local lines=insert_rows(p,ctx)
+    local lines,reads=insert_rows(p,ctx)
     if not lines then return end
     local value
     if p.work then value=source..'.unionByName(insert_rows)'
     elseif ctx.options.spark_profile=='minio-delta' then
       macros.append_runtime=true
+      macros.insert_targets=macros.insert_targets or {}
+      macros.insert_targets[p.target]=true
       value=call('tables.insert',{'spark',target(p.target),'insert_rows','append_run_id + ":'..index..'"'})
     else value='insert_rows.write.mode("append").insertInto('..target(p.target)..')' end
     lines[#lines+1]=result(value)
-    return lines
+    return lines,reads
   end
   if op=='update' or op=='delete' then
     local test='F.lit(True)'
@@ -149,7 +165,7 @@ function M.emit(p,ctx,index)
     else
       local fields={}
       for i,c in ipairs(p.fields) do
-        local value=expressions.emit(p.values[i].expr,ctx,resolve)
+        local value=assignment(c,p.values[i].expr,ctx)
         if not value then return end
         value=cast(c,value)
         if p.work and p.where then value=call('F.when',{test,value})..'.otherwise('..column(c.name)..')' end

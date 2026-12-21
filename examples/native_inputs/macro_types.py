@@ -36,9 +36,15 @@ def run(
         "sas_start_expr_text": fit_sas_text("mdy({0.month:02d},{0.day:02d},{0.year:04d})".format(sas_start_expr), 15),
     }
     # SAS line 6: DATA step -> work.macro_types
-    rows = spark.table("`work`.`orders`")
-    col_fee = (F.col("unit_price") * F.lit(sql_parameters["sas_rate"]))
-    col_mixed_fee = (F.col("unit_price") * F.lit(sql_parameters["sas_mixed"]))
+    rows = spark.table("`work`.`orders`").transform(SAS.declared_input, [
+        "order_id", "customer_id", "product_id", "store_id", "sales_rep_id",
+        "order_date", "ship_date", "channel", "region", "country", "city",
+        "postal_code", "currency", "category", "brand", "payment_method",
+        "shipping_method", "status", "coupon_code", "quantity", "unit_price",
+        "discount_amount", "tax_amount", "shipping_fee", "unit_cost",
+    ], "orders")
+    col_fee = SAS.finite(F.col("unit_price") * F.lit(sql_parameters["sas_rate"]))
+    col_mixed_fee = SAS.finite(F.col("unit_price") * F.lit(sql_parameters["sas_mixed"]))
     col_rate_label = F.lit(sql_parameters["sas_mixed_text"])
     col_from_expr = SAS.mdy(sas_start_expr.month, sas_start_expr.day, sas_start_expr.year)
     col_from_day = F.lit(sql_parameters["sas_start_day"])

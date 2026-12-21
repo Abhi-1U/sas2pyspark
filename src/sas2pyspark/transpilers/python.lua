@@ -22,6 +22,7 @@
 
 --- Render an ordered mixture of DataFrame operations and Spark SQL statements.
 local spark_layout=require('sas2pyspark.transpilers.spark_layout')
+local schema_key=require('sas2pyspark.semantic.symbols').dataset_key
 local M = {}
 
 function M.literal(value,readable)
@@ -107,7 +108,34 @@ local function variable(state,key)
   return var
 end
 
-function M.bind_inputs(macros,relations,tables)
+-- Keep trusted physical types, but never expose unmodeled fields through
+-- withColumn, a wildcard, a MERGE or a direct copy of the input frame.
+local function declared_input(frame,name,schemas,qualifier)
+  local fields=schemas and schemas[schema_key(name)]
+  if not fields then return frame end
+  local columns={}
+  -- A retained column selector can change which field an expression reads.
+  -- It cannot rename the fields in the source descriptor.
+  for i,column in ipairs(fields) do columns[i]=M.literal(column) end
+  local suffix=qualifier and ', '..M.literal(qualifier) or ''
+  local list=table.concat(columns,', ')
+  if #list>60 then
+    -- Wide inputs need an auditable column list without one enormous line.
+    local lines,line={},''
+    for _,value in ipairs(columns) do
+      if #line>0 and #line+#value>76 then
+        lines[#lines+1]=line..','
+        line=''
+      end
+      line=line=='' and value or line..', '..value
+    end
+    lines[#lines+1]=line..','
+    list='\n    '..table.concat(lines,'\n    ')..'\n'
+  end
+  return frame..'.transform(SAS.declared_input, ['..list..']'..suffix..')'
+end
+
+function M.bind_inputs(macros,relations,tables,schemas)
   local state=macros.lazy_work
   local keys={}
   for relation in pairs(relations) do keys[#keys+1]=relation end
@@ -124,7 +152,7 @@ function M.bind_inputs(macros,relations,tables)
       if not var then
         var=variable(state,key)
         state.inputs[argument]=var
-        state.reads[#state.reads+1]=var..' = io.read('..argument..')'
+        state.reads[#state.reads+1]=var..' = '..declared_input('io.read('..argument..')',name,schemas)
       end
     end
     state.sources[key]=var
@@ -140,7 +168,8 @@ function M.input(ctx,name,quoted)
   if ctx.options.spark_lazy_work then
     return assert(ctx.macro_parameters.lazy_work.sources[dataset_key(name)],'Missing input '..name)
   end
-  return 'spark.table('..M.identifier(ctx.macro_parameters,'tables',name,quoted)..')'
+  local frame='spark.table('..M.identifier(ctx.macro_parameters,'tables',name,quoted)..')'
+  return declared_input(frame,name,ctx.external_inputs,name:match('[^.]+$'))
 end
 
 -- Resolve physical Spark types once on the driver, before SAS date arithmetic.
@@ -398,6 +427,19 @@ function M.emit(steps,clean,runtime,profile,macros,helpers,functions,patterns,te
     checks[#checks+1]='    if not isinstance(append_run_id, str) or not append_run_id.strip():'
     checks[#checks+1]='        raise ValueError("Persistent Delta APPEND and INSERT require append_run_id")'
   end
+  local function names_list(names)
+    local values={}
+    for name in pairs(names) do values[#values+1]=M.literal(name) end
+    table.sort(values)
+    return '['..table.concat(values,', ')..']'
+  end
+  if macros and macros.insert_targets then
+    checks[#checks+1]='    '..(lazy and 'io' or 'sas')..'.protect_replacements(append_run_id, '..
+      names_list(macros.insert_targets)..')'
+  end
+  if lazy and next(lazy.changes) then
+    checks[#checks+1]='    io.snapshot_inputs('..names_list(lazy.changes)..')'
+  end
   local block=#defaults>0 and '# Editable job defaults. CLI flags override them for one run.\n'..
     table.concat(defaults,'\n')..'\n\n\n' or ''
   if macros and macros.lets then block=table.concat(defaults,'\n')..'\n\n\n' end
@@ -565,7 +607,7 @@ def create_session() -> SparkSession:
   if temporary_views then table.insert(lines,1,'from uuid import uuid4') end
   if lazy and #lazy.reads>0 then
     lines[#lines+1]=''
-    for _,read in ipairs(lazy.reads) do lines[#lines+1]='    '..read end
+    for _,read in ipairs(lazy.reads) do lines[#lines+1]=indent(read,4) end
     lines[#lines+1]=''
   end
   for i,step in ipairs(steps) do

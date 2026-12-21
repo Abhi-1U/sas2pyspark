@@ -8,8 +8,8 @@ def run(spark):
     queries = []
     # SAS line 1: DATA step -> work.priced_orders
     rows = spark.table("`work`.`orders`")
-    col_net_amount = ((F.col("quantity") * F.col("unit_price")) - F.col("discount_amount"))
-    col_priority = F.when(F.coalesce(col_net_amount >= F.lit(500.0), F.lit(False)), F.lit("HIGH")).otherwise(F.lit("BASE"))
+    col_net_amount = SAS.finite(SAS.finite(F.col("quantity") * F.col("unit_price")) - F.col("discount_amount"))
+    col_priority = F.when(F.coalesce(col_net_amount >= F.lit(500.0), F.lit(False)), "HIGH").otherwise("BASE")
     df_work_priced_orders = rows.select(
         F.col("order_id").cast("double").alias("order_id"),
         F.col("customer_id").cast("double").alias("customer_id"),
@@ -37,7 +37,7 @@ def run(spark):
         F.col("shipping_fee").cast("double").alias("shipping_fee"),
         F.col("unit_cost").cast("double").alias("unit_cost"),
         col_net_amount.cast("double").alias("net_amount"),
-        col_priority.cast("string").alias("priority"),
+        col_priority.alias("priority"),
     )
     df_work_priced_orders.write.format("parquet").mode("error").saveAsTable("`work`.`priced_orders`")
     return queries

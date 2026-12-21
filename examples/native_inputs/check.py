@@ -54,9 +54,13 @@ def check(spark):
         gross = [500., 510., 600., None]
         wanted = [row + extra[i] + (gross[i] if table == "enriched" else "00002",)
                   for i, row in enumerate(rows)]
-        if table == "formatted":
+        if table == "enriched":
+            # DISTINCT normalizes character missings to blanks, including unmatched lookups.
+            wanted = [row[:25] + tuple(value or "" for value in row[25:27]) + row[27:] for row in wanted]
+        else:
             wanted.insert(0, wanted[0])  # Only the first SELECT is DISTINCT.
-        assert result.orderBy("order_id").collect() == wanted
+        actual = result.orderBy("order_id").collect()
+        assert actual == wanted, (table, actual, wanted)
         print(table, "PASS", len(wanted), "rows", len(result.columns), "columns")
     assert (macros.SAS_NOTE, macros.SAS_NOTE_2) == ("first", "second")
     assert macros.SAS_ENABLED == "1" and macros.SAS_CUTOFF == 500

@@ -21,11 +21,17 @@ def run(
     if not isinstance(sas_destination, str) or not re.fullmatch("[A-Za-z_][A-Za-z_0-9]*[.][A-Za-z_][A-Za-z_0-9]*", sas_destination):
         raise ValueError("Invalid SAS identifier for sas_destination")
 
-    df_orders = io.read("orders")
-    df_customers = io.read("customers")
+    df_orders = io.read("orders").transform(SAS.declared_input, [
+        "order_id", "customer_id", "product_id", "store_id", "sales_rep_id",
+        "order_date", "ship_date", "channel", "region", "country", "city",
+        "postal_code", "currency", "category", "brand", "payment_method",
+        "shipping_method", "status", "coupon_code", "quantity", "unit_price",
+        "discount_amount", "tax_amount", "shipping_fee", "unit_cost",
+    ])
+    df_customers = io.read("customers").transform(SAS.declared_input, ["id", "col"])
 
     # SAS line 2: DATA step -> priced
-    col_net = ((F.col("quantity") * F.col("unit_price")) - F.col("discount_amount"))
+    col_net = SAS.finite(SAS.finite(F.col("quantity") * F.col("unit_price")) - F.col("discount_amount"))
     df_priced = df_orders.withColumn("net", col_net.cast("double"))
 
     # SAS line 8: PROC SQL -> work.enriched
@@ -40,20 +46,9 @@ def run(
     )
 
     # SAS line 13: PROC SQL -> work.formatted
-    # Spark SQL fallback for this SAS plan.
-    df_formatted = spark.sql(
-        """
-        SELECT
-          `T1`.*,
-          CAST((CASE
-              WHEN `T1`.`quantity` IS NULL THEN LPAD('.', 5, ' ')
-              WHEN LENGTH(FORMAT_STRING('%05.0f', CAST(`T1`.`quantity` AS DOUBLE))) <= 5 THEN LPAD(FORMAT_STRING('%05.0f',
-                  CAST(`T1`.`quantity` AS DOUBLE)), 5, ' ')
-              ELSE REPEAT('*', 5)
-            END) AS STRING) AS `quantity_code`
-        FROM {df_enriched} AS `T1`;
-        """,
-        df_enriched=df_enriched,
+    df_formatted = (
+        df_enriched.alias("T1")
+        .select("T1.*", SAS.put(F.col("T1.quantity"), "Z5.").alias("quantity_code"))
     )
 
     # SAS line 18: DATA step -> reports.sales

@@ -25,6 +25,21 @@
 from .session import _identifier
 
 
+def snapshot(frame):
+    """Cut the lazy lineage before a catalog change can invalidate its files."""
+    context = frame.sparkSession.sparkContext
+    if context.getCheckpointDir():
+        return frame.checkpoint(eager=True)
+    # A local session has only the driver. On a cluster the snapshot must
+    # survive loss of executor storage after the original table is dropped.
+    if context.master == "local" or context.master.startswith("local["):
+        return frame.localCheckpoint(eager=True)
+    raise ValueError(
+        "Lazy reads before catalog changes require a shared checkpoint directory. "
+        "Set spark.sparkContext.setCheckpointDir(...) before run()."
+    )
+
+
 def _name(dataset):
     parts = dataset.split(".")
     if len(parts) not in (1, 2):

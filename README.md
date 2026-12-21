@@ -298,6 +298,11 @@ quit;
   writes. Other mutations can have different effects on retry, particularly
   arithmetic updates. Each catalog operation commits separately. A multi-step
   job has no automatic rollback. Use a single writer per target.
+- Lazy WORK snapshots a catalog input if a later step drops, renames or
+  changes that table. Supply the catalog name in `inputs` for a table that
+  the job mutates. For distributed runs, configure a shared location with
+  `spark.sparkContext.setCheckpointDir(...)` before calling `run`. In local
+  mode, Spark can use an eager local checkpoint when no directory is set.
 
 ### File exports
 
@@ -470,8 +475,11 @@ a missing Delta BASE or appends to an existing one. For persistent APPEND or INS
 pass `append_run_id` to the generated `run` function or use
 `--append-run-id` when executing the generated Python file. Use a unique ID
 for each new logical run and reuse that ID with the same inputs and job on
-retry. Each append step uses a separate Delta transaction identifier. Keep
-the BASE table outside the job's replacement outputs. With lazy WORK,
+retry. Each append step uses a separate Delta transaction identifier.
+When SQL INSERT and a replacement share a physical Delta target, the
+replacement also has a transaction identifier. This lets a retry resume
+after the replacement or skip both writes after a successful batch. Keep
+the PROC APPEND BASE table outside the job's replacement outputs. With lazy WORK,
 appending to a fixed WORK member uses a DataFrame union and needs no run ID.
 
 On Trino 474, configure a catalog with `connector.name=delta_lake`,
@@ -785,14 +793,24 @@ spark-submit job.py \
 See the [generated job](examples/native_inputs/lazy.py) and
 [Docker validation](examples/native_inputs/check_lazy.py).
 
-#### Trust matching Spark inputs
+#### Native Spark input schemas
 
-`--spark-fidelity idiomatic` now assumes upstream Spark tables match the
-schema CSV. Use `--no-spark-native-inputs` (Lua option `spark_native_inputs=false`)
-to restore explicit projections and casts. The compiler still needs ordered metadata.
-Spark must supply the same column names, order and types, including DOUBLE
-for SAS numeric and STRING for character. Single-input steps trust this contract without checking it.
-Unexpected columns can flow through to outputs.
+In idiomatic mode, the generated DataFrame reader checks column names against
+the ordered input metadata. Matching DataFrames pass through unchanged.
+`SAS.declared_input` removes extra fields and restores the declared order and
+case when a physical table differs. This also protects direct copies,
+`withColumn` and SQL wildcards. Missing or ambiguous declared columns fail
+at the read. Keep descriptors current even when a step uses only a subset.
+
+Native mode still trusts the physical types, including DOUBLE for ordinary SAS
+numbers, BIGINT for reference IDs and STRING for character data. Use
+`--no-spark-native-inputs` (Lua option `spark_native_inputs=false`) for explicit
+projections and casts. Deploy the matching Python runtime with regenerated jobs.
+
+Each independent RAND or UUIDGEN assignment is evaluated in its own column.
+Copying the assigned variable reuses its value. SUM, MEAN and RANGE convert
+non-finite row results to ordinary missing, including when the overflow occurs
+before the last argument. Spark SQL SUM and AVG check the aggregate result.
 
 For DATA steps, the compiler checks the physical Spark type of numeric SET
 columns declared as dates or used directly in `YEAR`, `MONTH`, `DAY`, `QTR`,
@@ -1248,7 +1266,9 @@ quit;
 
 The generator uses `F.monotonically_increasing_id() + 1` once per numbered
 input row. Direct copies, projections and joins preserve Spark LongType
-(`BIGINT`), including when explicit casts are enabled. FORMAT remains SAS
+(`BIGINT`), including when explicit casts are enabled. Counted DO loops keep
+copied keys in integral state through nested loops and OUTPUT snapshots.
+This preserves distinct keys above 2^53. FORMAT remains SAS
 display metadata. For a separate compilation, declare the stored key with
 `type=bigint` in the input schema CSV on both sides of the join.
 
@@ -1354,7 +1374,7 @@ sorted observations uniquely.
 | SORT | `DATA=`, optional `OUT=`, ordinary `BY` or `BY _ALL_`, and stable `NODUPKEY`, `NODUP` or `NODUPRECS`. With a verified sequence, NODUPKEY keeps the first row per key. NODUP compares adjacent records in sorted order. Optional `DUPOUT=` stores removed observations. `TAGSORT` emits a warning. |
 | RANK | Spark windows with BY groups, multiple numeric columns, four tie policies, descending order, GROUPS=, PERCENT, FRACTION and NPLUS1. |
 | MEANS and SUMMARY | Explicit `VAR` and `OUTPUT OUT=` with optional BY, CLASS, NWAY, and MISSING. Provide output names for N, NMISS, SUM, MEAN, MIN, MAX, STD, VAR, and MEDIAN. With no explicit output statistics, the table includes default statistics under `_STAT_`. The table includes `_TYPE_` and `_FREQ_`. |
-| FREQ | One one-way or two-way `TABLES` request with `OUT=`; COUNT and PERCENT, optional MISSING and cross-tab OUTPCT. |
+| FREQ | One one-way or two-way `TABLES` request with `OUT=`, COUNT and PERCENT, optional MISSING and cross-tab OUTPCT. By default a missing-count row has null percentages. MISSING includes the missing levels in percentage calculations. |
 | TRANSPOSE | Explicit `VAR`, one `ID`, optional BY and LET. Supply the ordered ID domain with final output column names. Spark checks unknown IDs and duplicate IDs within each group. LET selects the last occurrence using the declared observation order. |
 | APPEND | Appends DATA= to BASE= or creates BASE= if absent. FORCE handles descriptor differences. BASE= controls column order and storage attributes. BASE= variables absent from DATA= receive SAS missing values. |
 
@@ -1372,7 +1392,11 @@ formats receive diagnostics. [SAS PROC SORT duplicate behavior](https://support.
 
 Idiomatic PROC SQL uses Columns for aggregate NMISS and DISTINCT STD, VAR,
 and MEDIAN. DISTINCT statistics use the distinct values in each group or
-remerge partition. Character and numeric custom formats, including open
+remerge partition. Grouped COUNT and NMISS use Spark DOUBLE for SAS numeric
+outputs. When two joined inputs have a grouping column with the same name,
+use distinct output aliases for the selected keys. UNION and UNION ALL
+align columns by position, preserving the first SELECT's names and the
+widest character length at each position. Character and numeric custom formats, including open
 ranges and LOW/HIGH endpoints, use Column conditions in DATA and PROC SQL.
 
 Validated conditional RETAIN updates and ordered state following MERGE can
@@ -2549,9 +2573,10 @@ directly. It returns a Boolean followed by a list of diagnostics.
 
 ### Verify Spark storage types
 
-Spark table writes apply an ordered final projection. SAS numeric columns use
-`DOUBLE`, including date, time, and datetime columns in SAS units. Character
-columns use `STRING`, and Boolean projections use `BOOLEAN`. SAS lengths and
+Spark table writes apply an ordered final projection. Ordinary SAS numeric
+columns use `DOUBLE`, including date, time, and datetime columns in SAS units.
+Reference IDs use `BIGINT`. Character columns use `STRING`, binary digests
+use `BINARY`, and Boolean projections use `BOOLEAN`. SAS lengths and
 formats are preserved in `result.sql.output_manifest`. The manifest records
 temporal units and epochs when the source type, an expression, or a recognized
 SAS format makes them known. For external columns described only as numeric,
@@ -2570,7 +2595,9 @@ with the same Spark catalog configuration used to create the tables. Use
 tables. For sessions with an in-memory catalog, import `verify(spark, manifest)`
 from `cli/verify_spark_schema.py` and call it in the same session. The verifier
 checks table existence and exact column names, order, and physical types.
-The command exits with status 1 on a mismatch.
+The command exits with status 1 on a mismatch or an empty table list.
+For jobs that mutate existing tables, check that the manifest lists every
+target you intend to verify.
 
 ## Verification
 
@@ -2580,6 +2607,21 @@ Run the Busted suite from the package root.
 luarocks install busted
 LUA_PATH='./src/?.lua;./src/?/init.lua;;' busted tests
 ```
+
+Run the migration regression tests from the package root in the Spark
+environment with Delta Lake enabled. Each script uses an isolated catalog.
+
+```sh
+for suite in ordered_state review_values sql_review mutations; do
+  PYTHONPATH=. python3 "tests/integration/spark_${suite}.py" || exit 1
+done
+```
+
+To exercise the Docker Hive metastore and MinIO warehouse, run
+`PYTHONPATH=. python3 tests/integration/spark_review_values.py --lakehouse`
+in the Spark container. This check creates and removes a randomly named test
+database. It requires permission to create and drop that database and its
+managed Delta tables.
 
 The tests include the original lexer and mock-façade contracts plus end-to-end tests that load the real phases. A separate PostgreSQL fixture verifies values, duplicate counts, missing values, output column order and numeric types. It uses connection-local temporary tables. Set the usual PostgreSQL connection environment for a database where you can create temporary tables, then run the following in Bash.
 

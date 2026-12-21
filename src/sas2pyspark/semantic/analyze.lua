@@ -156,6 +156,13 @@ local function columns_for(name, node, ctx, optional)
       attributes={label=field.label,format=field.format,informat=field.informat,length=length}}
     if ctx.options.native_columns and field.nullable==false then columns[i].attributes.nonnull=true end
   end
+  -- Only provider reads cross the input boundary. Record the full schema
+  -- before applying KEEP/DROP and before a later step can replace the table.
+  if ctx.external_inputs then
+    local names={}
+    for i,col in ipairs(columns) do names[i]=col.source_name end
+    ctx.external_inputs[key]=names
+  end
   return columns
 end
 local function bound_date(n)
@@ -1650,6 +1657,11 @@ local function spark_data_step(ast,ctx)
     if typ.kind~=value.type.kind or typ.kind=='boolean' then
       reject(st,'SEM-ASSIGN','Incompatible SAS assignment type')
     end
+    -- A DOUBLE null in an otherwise integral CASE widens the whole result
+    -- before the loop's BIGINT store, irreversibly rounding large keys.
+    if typ.semantic_kind=='reference_id' and value.kind=='missing' then
+      value.type=typ
+    end
     if typ.semantic_kind=='digest' then
       if value.type.semantic_kind=='digest' and value.type.length==typ.length then return value end
       return {kind='call',function_id='SAS_RESIZE',args={value},type=typ,
@@ -1789,7 +1801,7 @@ local function spark_data_step(ast,ctx)
         flags[#flags+1]={target=edge,depth=i,direction=which=='FIRST' and 'previous' or 'next'}
       end
     end
-    step.by_plan={span=st.span,prefix=prefix,candidates=flags}
+    step.by_plan={span=st.span,prefix=prefix,candidates=flags,notsorted=st.notsorted}
   end
   local function warn(st,code,message)
     step.warnings=step.warnings or {}
@@ -2079,6 +2091,10 @@ local function spark_data_step(ast,ctx)
       if otherwise then
         no=scalar(otherwise.value or otherwise.expression,bindings,ctx)
         no=fit_assignment(assignment_value(no,otherwise),typ,otherwise)
+        if expr.kind=='missing' and no.type.semantic_kind=='reference_id' then
+          typ=no.type
+          expr=fit_assignment(expr,typ,st)
+        end
       else
         local initial=old or initialize_loop_column({name=spelling(st.target,ctx.options),type=typ},st)
         no={kind='variable',name=initial.name,version_id=initial.version_id,type=initial.type,span=st.span}
@@ -2410,7 +2426,10 @@ local function spark_data_step(ast,ctx)
     elseif node.tag=='BinaryExpr' and comparisons[node.operator:lower()]=='=' then
       local ref,num=node.left,node.right
       if ref.tag=='Literal' then ref,num=num,ref end
-      if ref.tag=='VariableRef' and ref.name.key==flag.key and num.tag=='Literal' and num.kind=='number' then
+      -- A retained parameter (or a stub) can change the required join at
+      -- execution time. Keep the full match and evaluate that predicate.
+      if ref.tag=='VariableRef' and ref.name.key==flag.key and num.tag=='Literal'
+          and num.kind=='number' and not num.macro_parts and not num.runtime_binding then
         local value=tonumber(num.value)
         if value==0 or value==1 then return value end
       end
@@ -3360,10 +3379,20 @@ local function spark_sql_statement(st,ctx,noprint)
         for i,col in ipairs(cols) do
           local t=other[i].type
           if col.type.kind~=t.kind then reject(arm,'SEM-SQL-UNION','UNION requires compatible column types') end
-          if t.kind=='character' and t.length>col.type.length then col.type=t end
+          if t.kind=='character' and t.length>col.type.length then
+            -- Keep the first arm's name and formats, but size the descriptor
+            -- for both arms. Its attributes may be shared with the input.
+            local attr={}
+            for k,v in pairs(col.attributes or {}) do attr[k]=v end
+            attr.length=t.length
+            col.type,col.attributes=t,attr
+          end
         end
         plan={kind='set_operation',op=arm.all and 'union_all' or 'union',left=plan,right=right}
       end
+      -- Derived and standalone queries have no output manifest. Keep the
+      -- resolved set schema available for their positional alignment too.
+      plan.set_columns=cols
       if order then
         local source={kind='SubqueryTable',span=q.span}
         return query({kind='SelectStatement',span=q.span,from={source},joins={},group_by={},
@@ -3940,6 +3969,7 @@ function M.analyze(ast,context)
   end
   local function add(node,build)
     ctx.labels,ctx.step_formats,ctx.date_inputs=nil,nil,nil
+    ctx.external_inputs=ctx.options.spark_native_inputs and {} or nil
     ctx.step=node
     ctx.drop_warnings={}
     ctx.blocked_by=nil
@@ -3956,6 +3986,7 @@ function M.analyze(ast,context)
       return
     end
     if not step then return end
+    step.external_inputs=ctx.external_inputs
     if #ctx.drop_warnings>0 then
       step.warnings=step.warnings or {}
       step.warnings['SEM-PROJECTION']=table.concat(ctx.drop_warnings,'. ')

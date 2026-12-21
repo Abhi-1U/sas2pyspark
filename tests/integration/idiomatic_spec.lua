@@ -141,7 +141,7 @@ describe('PySpark fidelity',function()
     local job=r.sql.python
     assert.matches('df_work_orders.alias("a")',job,1,true)
     assert.matches('df_hist_orders.alias("b")',job,1,true)
-    assert.matches('spark.table("work." + sas_src).alias("orders")',job,1,true)
+    assert.matches('spark.table("work." + sas_src).transform(SAS.declared_input, ["id", "amount"], "orders").alias("orders")',job,1,true)
   end)
 
   it('keeps joined wildcards through DISTINCT, preserved ordering and quarterly INTNX',function()
@@ -710,7 +710,8 @@ describe('Idiomatic INPUT and PUT conversions',function()
     assert.is_true(r.ok)
     local job=r.sql.python
     assert.matches('df_order = df_data_order.withColumn("ID", SAS.put(SAS.input(F.col("ID"), "8."), "BEST15."))',job,1,true)
-    for _,text in ipairs{'.select','AMOUNT','STATE','F.expr','.cast('} do
+    assert.matches('SAS.declared_input, ["ID", "AMOUNT", "STATE"]',job,1,true)
+    for _,text in ipairs{'.select','F.col("AMOUNT")','F.col("STATE")','F.expr','.cast('} do
       assert.is_nil(job:find(text,1,true),text)
     end
     local out=r.semantic.output_schema['work.order']
@@ -728,7 +729,8 @@ describe('Idiomatic INPUT and PUT conversions',function()
     assert.is_true(r.ok,r.diagnostics[1] and r.diagnostics[1].message)
     local job=r.sql.python
     assert.matches('df_order = df_data_order.withColumn("ID", SAS.input(SAS.put(F.col("ID"), "8."), "BEST32."))',job,1,true)
-    for _,text in ipairs{'.select','AMOUNT','STATE','F.expr','.cast('} do
+    assert.matches('SAS.declared_input, ["ID", "AMOUNT", "STATE"]',job,1,true)
+    for _,text in ipairs{'.select','F.col("AMOUNT")','F.col("STATE")','F.expr','.cast('} do
       assert.is_nil(job:find(text,1,true),text)
     end
     local out=r.semantic.output_schema['work.order']
@@ -1298,8 +1300,8 @@ describe('PROC SQL character widths on grouping keys',function()
     assert.is_nil(code:find('.select(',1,true))
     assert.matches('.groupBy(F.rtrim(F.coalesce(F.col("Region"), F.lit(""))).alias("Region"))',code,1,true)
     assert.matches('F.count(F.lit(1)).cast("double").alias("N")',code,1,true)
-    assert.matches('F.sum(F.col("amount")).alias("total")',code,1,true)
-    assert.matches('F.avg(F.col("amount")).alias("rate")',code,1,true)
+    assert.matches('SAS.finite(F.sum(F.col("amount"))).alias("total")',code,1,true)
+    assert.matches('SAS.finite(F.avg(F.col("amount"))).alias("rate")',code,1,true)
     local pad=assert(code:find('.withColumn("Region", SAS.char_pad(F.col("Region"), 10))',1,true))
     assert.is_true(code:find('.agg(',1,true)<pad and pad<code:find('.orderBy(',1,true))
     assert.matches('spark.sql(',summary(fields,'strict'),1,true)
@@ -1609,7 +1611,9 @@ describe('Idiomatic shared expressions and procedure outputs',function()
           year_month=mdy(month(order_date),10,year(order_date));
         run;
       ]],mode)
-      assert.matches('_sas_date_inputs(spark.table("`orders`"), "amount")',code,1,true)
+      local input='spark.table("`orders`")'
+      if mode=='idiomatic' then input=input..'.transform(SAS.declared_input, ["id", "amount"], "orders")' end
+      assert.matches('_sas_date_inputs('..input..', "amount"',code:gsub('%s+',' '):gsub('%( ','('),1,true)
       local plain=generate('data tagged; set orders; total=amount+id; run;',mode)
       assert.is_nil(plain:find('_sas_date_inputs',1,true))
     end
@@ -2024,7 +2028,8 @@ describe('PySpark SET observation bounds and counts',function()
       assert.equals('SAS-ORDER-004',r.diagnostics[1].code)
       local ordered=compile('(firstobs=10 obs=100 drop=id)',mode,sequence)
       assert.is_true(ordered.ok)
-      assert.matches('.orderBy(F.col("id").asc_nulls_first()).offset(9).limit(91)',ordered.sql.python,1,true)
+      local compact=ordered.sql.python:gsub('%s+',''):gsub(',%)',')')
+      assert.matches('.orderBy(F.col("id").asc_nulls_first()).offset(9).limit(91)',compact,1,true)
       assert.is_nil(ordered.sql.python:find('SAS-ORDER-004',1,true))
     end
   end)

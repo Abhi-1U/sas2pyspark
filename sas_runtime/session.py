@@ -75,6 +75,7 @@ class SasSession:
     def __init__(self, spark, partitions=None):
         self.spark = spark
         self._libraries = {}
+        self._replacement_txns = {}
         if partitions is None:
             partitions = json.loads(os.environ.get("SAS2SQL_PARTITIONS", "{}"))
         if not isinstance(partitions, Mapping):
@@ -111,6 +112,14 @@ class SasSession:
     def read(self, dataset):
         return self.spark.table(".".join(map(_identifier, self._resolve(dataset))))
 
+    def protect_replacements(self, run_id, insert_targets):
+        """Replay both halves of overwrite + INSERT under the same batch ID."""
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise ValueError("Persistent Delta INSERT requires a run ID")
+        for dataset in insert_targets:
+            schema, table = self._resolve(dataset)
+            self._replacement_txns[schema.lower(), table.lower()] = (run_id, 0)
+
     def write(self, frame, dataset, *, mode="create", txn_id=None):
         """Create, replace or append to a Delta table."""
         if mode not in {"create", "replace", "append"}:
@@ -119,12 +128,23 @@ class SasSession:
             raise ValueError("Delta PROC APPEND requires a transaction ID")
         schema, table = self._resolve(dataset)
         target = ".".join(map(_identifier, (schema, table)))
-        configured_keys = self._partitions.get((schema.lower(), table.lower()))
+        key = schema.lower(), table.lower()
+        configured_keys = self._partitions.get(key)
+        # Delta deduplicates each write independently. Replacing the table
+        # again while skipping its retried INSERT would lose the inserted rows.
+        protected = mode == "replace" and key in self._replacement_txns
+        if protected:
+            run_id, i = self._replacement_txns[key]
+            txn_id = f"{run_id}:{i}:replace"
+            self._replacement_txns[key] = run_id, i + 1
         target_exists = self.spark.catalog.tableExists(target)
         if len({column.lower() for column in frame.columns}) != len(frame.columns):
             raise ValueError(f"Ambiguous output columns for {dataset}")
         if target_exists and mode == "create":
             raise ValueError(f"Target dataset already exists: {dataset}")
+        writer = frame.write.format("delta")
+        if protected or mode == "append":
+            writer = writer.option("txnAppId", txn_id).option("txnVersion", 0)
         if target_exists:
             detail = self.spark.sql(f"DESCRIBE DETAIL {target}").first()
             if detail is None or detail["format"] != "delta":
@@ -136,23 +156,19 @@ class SasSession:
             existing = self.spark.table(target)
             if existing.dtypes != frame.dtypes:
                 raise ValueError(f"Existing Delta column names, order or types differ for {dataset}")
-            writer = frame.write.format("delta")
             if mode == "append":
-                writer.mode("append").option("txnAppId", txn_id).option("txnVersion", 0).save(detail["location"])
+                writer.mode("append").save(detail["location"])
             else:
                 writer.mode("overwrite").option("partitionOverwriteMode", "static").save(detail["location"])
             self.spark.catalog.refreshTable(target)
             return
         self.spark.sql(f"CREATE SCHEMA IF NOT EXISTS {_identifier(schema)}")
-        writer = frame.write.format("delta").mode("error")
-        if mode == "append":
-            writer = writer.option("txnAppId", txn_id).option("txnVersion", 0)
         if configured_keys:
             names = {column.lower(): column for column in frame.columns}
             if any(key not in names for key in configured_keys) or len(configured_keys) == len(names):
                 raise ValueError(f"Invalid Delta partition columns for {dataset}: {configured_keys}")
             writer = writer.partitionBy(*(names[key] for key in configured_keys))
-        writer.saveAsTable(target)
+        writer.mode("error").saveAsTable(target)
 
 
 def macro_items(values):
@@ -219,6 +235,7 @@ class JobIO:
         self._spark = spark
         self._inputs = self._mapping(inputs)
         self._outputs = self._mapping(outputs)
+        self._snapshot_targets = set()
         self.work = {}
         self._delta = SasSession(spark, partitions=partitions)
         for key, target in self._outputs.items():
@@ -226,14 +243,33 @@ class JobIO:
                 raise ValueError(f"WORK is temporary. Use a permanent SAS library for {key}")
             self._delta._resolve(target)
 
+    def protect_replacements(self, run_id, insert_targets):
+        self._delta.protect_replacements(run_id, (self.target(name) for name in insert_targets))
+
+    def _catalog_key(self, name):
+        if "." not in name:
+            name = self._spark.catalog.currentDatabase() + "." + name
+        return name.lower()
+
+    def snapshot_inputs(self, targets):
+        """Resolve catalog targets before reading any lazy WORK dependencies."""
+        self._snapshot_targets = {self._catalog_key(self.target(name)) for name in targets}
+
     def read(self, name):
         key = self._key(name)
         if key not in self._inputs and self._schema and not key.startswith("work."):
-            return self._delta.read(key)
-        if key not in self._inputs:
+            source, frame = key, self._delta.read(key)
+        elif key not in self._inputs:
             raise KeyError(f"Supply inputs[{key!r}] as a Spark DataFrame or Delta table name")
-        source = self._inputs[key]
-        return self._spark.table(source) if isinstance(source, str) else source
+        else:
+            source = self._inputs[key]
+            if not isinstance(source, str):
+                return source
+            frame = self._spark.table(source)
+        if self._snapshot_targets and self._catalog_key(source) in self._snapshot_targets:
+            from .mutations import snapshot
+            return snapshot(frame)
+        return frame
 
     def write(self, frame, name):
         """A runtime macro may redirect a permanent output to WORK."""
@@ -258,7 +294,7 @@ class JobIO:
         target = self._outputs.get(key, key if self._schema else name)
         if key in self._inputs:
             source = self._inputs[key]
-            if not isinstance(source, str) or source.lower() != target.lower():
+            if not isinstance(source, str) or self._catalog_key(source) != self._catalog_key(target):
                 raise ValueError(f"Mutation requires the same catalog input and output for {name}")
         return target
 

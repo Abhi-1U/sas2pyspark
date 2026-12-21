@@ -279,7 +279,10 @@ local function emit_python(steps,bundle,clean,profile)
         end
         table.sort(inputs)
         if #inputs>0 then rendered[#rendered+1]=inputs end
-        if step.target then
+        if step.mutation then
+          -- INSERT SELECT may have read the same table it just changed.
+          bound_reads={}
+        elseif step.target then
           local member=step.target:lower():match('[^.]+$')
           local dynamic_target=step.names and step.names.tables[step.target:lower()]
           for var,read in pairs(bound_reads) do
@@ -350,6 +353,20 @@ function M.emit(ir, ctx)
     end
   end
   local manifest_positions,replaced,appended={},{},{}
+  -- Capture a version before building expressions that need to outlive
+  -- a later destructive catalog change. Track the last such change so
+  -- that a read of an already updated version can be protected as well.
+  local changes,snapshots={},{}
+  if ctx.options.spark_lazy_work then
+    for index,graph in ipairs(ir.subgraphs) do
+      local root=graph.roots[1]
+      local p=root and root.kind=='Procedure' and root.plan
+      if p and p.kind=='mutation' and p.target and not p.work and p.action~='insert' then
+        changes[dataset_key(p.target)]=index
+      end
+    end
+    bundle.macro_parameters.lazy_work.changes=changes
+  end
   if ctx.dialect.name=='pyspark' then
     bundle.output_manifest={version=1,dialect='spark',tables={}}
   end
@@ -364,9 +381,13 @@ function M.emit(ir, ctx)
     local mutation=root and root.kind=='Procedure' and root.plan.kind=='mutation' and root.plan
     if mutation then
       bundle.requires_python,bundle.has_mutations=true,true
-      if names and next(names.tables or {}) then
-        return nil,{{code='SEM-MUTATION',severity='error',span=graph.origin.span,
-          message='Table mutations require fixed dataset names'}}
+      -- The macro pass records fixed spellings with a false sentinel.
+      -- An unrelated retained value must not block a static mutation.
+      for _,template in pairs(names and names.tables or {}) do
+        if template then
+          return nil,{{code='SEM-MUTATION',severity='error',span=graph.origin.span,
+            message='Table mutations require fixed dataset names'}}
+        end
       end
       if mutation.action=='drop' or mutation.action=='rename' or mutation.action=='kill' then
         local key=mutation.target and dataset_key(mutation.target)
@@ -465,6 +486,7 @@ function M.emit(ir, ctx)
       emission_context=setmetatable({stage_step=index},{__index=ctx})
     end
     emission_context.requires_column_fold=false
+    emission_context.external_inputs=graph.external_inputs
     emission_context.macro_parameters=bundle.macro_parameters
     if graph.sequential_merge or graph.reference_id then
       -- These operators require native DataFrames. Never replay a volatile
@@ -571,17 +593,35 @@ function M.emit(ir, ctx)
           lazy.inputs={}
           lazy.stub_through=graph.origin.span.stub_through
         end
-        python.bind_inputs(bundle.macro_parameters,inputs,bindings)
+        python.bind_inputs(bundle.macro_parameters,inputs,bindings,graph.external_inputs)
         -- A preceding macro may prepare the source table. Keep reads at
         -- the consuming step instead of moving them above that call.
         if ir.macro_stubs then lazy_reads,lazy.reads=lazy.reads,{} end
+        -- JobIO pins external catalog reads (including runtime aliases).
+        -- An earlier mutation can also have bound a new catalog frame.
+        local pins={}
+        for key,var in pairs(lazy.sources) do
+          if lazy.outputs[key]==var and (changes[key] or 0)>index and not snapshots[var] then
+            pins[#pins+1]=var..' = tables.snapshot('..var..')'
+            snapshots[var]=true
+          end
+        end
+        if #pins>0 then
+          table.sort(pins)
+          lazy_reads=lazy_reads or {}
+          for _,pin in ipairs(pins) do lazy_reads[#lazy_reads+1]=pin end
+        end
+        for _,output in ipairs(bindings or {}) do
+          local var=lazy.outputs[dataset_key(table.concat(output.name_parts,'.'))]
+          if var then snapshots[var]=nil end
+        end
       end
       local native,frame,target,reads,unused_count
       local delta_builder=clean and profile=='minio-delta' and not ctx.options.spark_lazy_work
       local columns=delta_builder or bundle.native_columns
       if mutation then
         label=('# SAS line %s: PROC %s %s'):format(line or '?',mutation.procedure_name,mutation.action:upper())
-        native=require('sas2pyspark.transpilers.mutations').emit(mutation,emission_context,index)
+        native,reads=require('sas2pyspark.transpilers.mutations').emit(mutation,emission_context,index)
         if not native then
           return nil,{{code='SEM-MUTATION',severity='error',span=graph.origin.span,
             message='Mutation requires supported PySpark column expressions and queries'}}
@@ -739,7 +779,7 @@ function M.emit(ir, ctx)
       python_steps[index]={first=first,last=#bundle.statements,root=root,label=label,names=names,
         stub_through=graph.origin.span.stub_through,lazy_reads=lazy_reads,
         order_warning=#warnings>0 and table.concat(warnings,'\n'),
-        native=native,group=group,frame=frame,target=target,reads=reads,inputs=inputs}
+        native=native,group=group,frame=frame,target=target,reads=reads,inputs=inputs,mutation=mutation}
     end
   end
   local used={}

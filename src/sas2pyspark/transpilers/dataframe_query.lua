@@ -194,13 +194,21 @@ function M.emit(query,ctx,table_schema,options)
       return name
     end
     local groups,group_keys,group_names,computed={},{},{},{}
+    for _,key in ipairs(q.group_by or {}) do
+      local name=identifier(key)
+      if name then reserved[name:lower()]=true end
+    end
     for i,key in ipairs(q.group_by or {}) do
       local name,qualifier=identifier(key)
       if key.kind=='identifier' and name then
         groups[i]=column(name,qualifier)
-        if is_text(key.type) and not (options.list_filter and q==query) then
-          groups[i]=expressions.text_key(groups[i])..'.alias('..field_name(name)..')'
-        end
+        -- A join can have two qualified BY keys with the same short name.
+        -- Give later keys distinct names before agg() drops qualification.
+        local duplicate=group_names[name:lower()]
+        if duplicate then name=private_name('__sas_group_'..i) end
+        local text=is_text(key.type) and not (options.list_filter and q==query)
+        if text then groups[i]=expressions.text_key(groups[i]) end
+        if text or duplicate then groups[i]=groups[i]..'.alias('..field_name(name)..')' end
       elseif ctx.options.spark_fidelity=='idiomatic' then
         local value=expressions.emit(key,ctx,resolve)
         if not value then return end
@@ -319,7 +327,9 @@ function M.emit(query,ctx,table_schema,options)
             alias=private_name('__sas_agg_'..i)
           end
           summaries[value]=alias
-          if direct and node.function_id=='COUNT' then
+          -- Counts in a direct or nested summary bypass the final schema cast.
+          if (direct or q~=query or not table_schema) and
+              (node.function_id=='COUNT' or node.function_id=='NMISS') then
             value=value..'.cast("double")'
           elseif not direct then
             value='('..value..')'
@@ -348,7 +358,7 @@ function M.emit(query,ctx,table_schema,options)
           node.kind=='case' and output.spark_type=='STRING')
         if not typed then value=value..'.cast('..py.literal(output.spark_type:lower())..')' end
         fields[#fields+1]=value..'.alias('..table.concat(alias,', ')..')'
-      elseif ctx.options.native_columns and node.kind=='identifier' and identifier(node)==names[i] then
+      elseif ctx.options.native_columns and node.kind=='identifier' and (key_name or identifier(node))==names[i] then
         fields[#fields+1]=value
       else
         fields[#fields+1]='('..value..').alias('..field_name(names[i])..')'
@@ -508,8 +518,8 @@ function M.emit(query,ctx,table_schema,options)
       if not columns then
         columns={}
         local output=require('sas2pyspark.dialects.spark_output')
-        for i,field in ipairs(q.columns) do
-          local t,attr=field.expr.type,field.attributes or {}
+        for i,resolved in ipairs(root.set_columns) do
+          local t,attr=resolved.type,resolved.attributes or {}
           if not t or (t.kind~='numeric' and t.kind~='character') then return end
           columns[i]=output.map_column({name=names[i],type=t.kind,length=t.length,
             semantic_kind=t.semantic_kind,format=attr.format,informat=attr.informat},ctx.options.spark_fidelity)
