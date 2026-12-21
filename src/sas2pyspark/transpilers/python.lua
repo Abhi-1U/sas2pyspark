@@ -246,6 +246,40 @@ function M.append(ctx,frame,name,quoted,schema,create,external)
   return frame..'.write.mode("append").insertInto('..M.identifier(macros,'tables',name,quoted)..')'
 end
 
+-- Render both the module default and the per-call expression from the
+-- same dependency, using the binding selected when the LET executed.
+local function date_expression(item,active,global)
+  local function ref(key)
+    local name='sas_'..key
+    return global and name:upper() or name
+  end
+  local date=item.derived
+  if date then
+    if date.alias then return ref(date.base) end
+    local option=date.shift and 'months='..date.shift or 'day='..date.day
+    return 'SAS.macro_date('..ref(date.base)..', '..option..')'
+  end
+  local link=item.date_link
+  local typ=active['sas_'..item.name].type
+  if link.alias then
+    local value=ref(link.alias)
+    if typ~=active['sas_'..link.alias].type then value=typ..'('..value..')' end
+    return value
+  end
+  local function component(index)
+    local key=link.parts[index]
+    if type(key)=='number' then return tostring(key) end
+    local value=ref(key)
+    return active['sas_'..key].type=='int' and value or 'int('..value..')'
+  end
+  local value='date('..component(3)..', '..component(1)..', '..component(2)..')'
+  if item.sys_mdy then
+    value='('..value..' - date(1960, 1, 1)).days'
+    if typ=='str' then value='str('..value..')' end
+  end
+  return value
+end
+
 function M.emit(steps,clean,runtime,profile,macros,helpers,functions,patterns,temporary_views,native_columns,has_export,has_mutations)
   local lazy=macros and macros.lazy_work
   local deployment=profile=='minio-hive' or profile=='minio-delta'
@@ -254,7 +288,8 @@ function M.emit(steps,clean,runtime,profile,macros,helpers,functions,patterns,te
     'def run(spark):', '    """Execute the SAS program and return query DataFrames in order."""',
     '    queries = []'}
   local parameters=macros and require('sas2pyspark.transpilers.macro_parameters').describe(macros) or {}
-  local defaults,signature,checks={},{},{}
+  local defaults,signature,checks,dependent={},{},{},{}
+  local needs_calendar,optional=false,false
   local active={}
   for _,parameter in ipairs(parameters) do active[parameter.name]=parameter end
   if macros and macros.lets then
@@ -273,15 +308,26 @@ function M.emit(steps,clean,runtime,profile,macros,helpers,functions,patterns,te
         checks[#checks+1]='    if not isinstance('..name..', str) or not re.fullmatch("'..pattern..'", '..name..'):'
         checks[#checks+1]='        raise ValueError("Invalid SAS identifier for '..name..'")'
       end
-      if item.derived then
-        local date=item.derived
-        local option=date.shift and 'months='..date.shift or 'day='..date.day
-        checks[#checks+1]='    '..name..' = SAS.macro_date(sas_'..date.base..', '..option..')'
-      elseif active[name] and not active[name].list and
+      if item.derived or item.date_link and active[name] then
+        local default=date_expression(item,active,true)
+        local expr=date_expression(item,active,false)
+        if item.derived then
+          needs_calendar=true
+          dependent[#dependent+1]=constant..' = '..default
+          checks[#checks+1]='    '..name..' = '..expr
+        else
+          optional=true
+          active[name].dependent=true
+          dependent[#dependent+1]=constant..': '..active[name].type..' = '..default
+          checks[#checks+1]='    if '..name..' is None:'
+          checks[#checks+1]='        '..name..' = '..expr
+        end
+      end
+      if active[name] and not active[name].list and
           (item.structural or macros.fixed_names and macros.fixed_names[name]) then
         checks[#checks+1]='    if '..name..' != '..active[name].default..':'
         checks[#checks+1]='        raise ValueError("Recompile SAS after changing '..constant..'")'
-      elseif not active[name] then
+      elseif not active[name] and not item.derived then
         defaults[#defaults+1]=constant..': str = '..value..'  # Compiled into the plan. Recompile to change.'
         checks[#checks+1]='    if '..constant..' != '..value..':'
         checks[#checks+1]='        raise ValueError("Recompile SAS after changing '..constant..'")'
@@ -290,9 +336,14 @@ function M.emit(steps,clean,runtime,profile,macros,helpers,functions,patterns,te
   end
   for _,parameter in ipairs(parameters) do
     local constant=parameter.name:upper()
-    defaults[#defaults+1]=constant..': '..parameter.type..' = '..parameter.default
-    signature[#signature+1]=parameter.name..': '..parameter.type..' = '..constant
+    if parameter.dependent then
+      signature[#signature+1]=parameter.name..': Optional['..parameter.type..'] = None'
+    else
+      defaults[#defaults+1]=constant..': '..parameter.type..' = '..parameter.default
+      signature[#signature+1]=parameter.name..': '..parameter.type..' = '..constant
+    end
   end
+  for _,line in ipairs(dependent) do defaults[#defaults+1]=line end
   local append=macros and macros.append_runtime
   if append then
     signature[#signature+1]='append_run_id=None'
@@ -443,7 +494,8 @@ def create_session() -> SparkSession:
   end
   if has_export then table.insert(lines,1,'from sas_runtime.export import export_file') end
   if has_mutations then table.insert(lines,1,'from sas_runtime import mutations as tables') end
-  if (native_columns or has_export or has_mutations) and not delta then
+  if optional and (lazy or not deployment) then table.insert(lines,1,'from typing import Optional') end
+  if (native_columns or has_export or has_mutations or needs_calendar) and not delta then
     if native_columns then table.insert(lines,1,'from pyspark.sql import Window') end
     if not functions then table.insert(lines,1,'from sas_runtime import functions as SAS') end
   end

@@ -83,6 +83,9 @@ def verify(spark, root):
       data dated;set orders;d2=&date_2;d3=&date_3;prev=&prev;run;
       proc sql;select &date_3 as d3 from orders;quit;
     """)
+    epoch = date(1960, 1, 1)
+    assert dates.__globals__["SAS_DATE_2"] == (date(2026, 1, 15) - epoch).days
+    assert dates.__globals__["SAS_DATE_3"] == (date(2025, 2, 15) - epoch).days
     for args, expected in [
         ({}, [date(2026, 1, 15), date(2025, 2, 15), date(2025, 12, 1)]),
         (dict(sas_valdate=date(2024, 3, 31)), [date(2024, 3, 15), date(2023, 4, 15), date(2024, 2, 29)]),
@@ -92,6 +95,25 @@ def verify(spark, root):
         row = frames["dated"].first()
         assert [row.d2, row.d3, row.prev] == days, row
         assert queries[0].first().d3 == days[1]
+
+    nested = compile_job("""
+      %let yr=2024;
+      %let month=03;
+      %let start=mdy(&month.,31,&yr.);
+      %let copy=&start.;
+      %let prior=intnx('month',&copy.,-1,'same');
+      %let first=%sysfunc(mdy(1,1,&yr.));
+      data dated; set orders; d=&copy; prev=&prior; y=&first; run;
+    """)
+    assert nested.__globals__["SAS_COPY"] == date(2024, 3, 31)
+    for args, start, prior, year in [
+        ({}, date(2024, 3, 31), date(2024, 2, 29), 2024),
+        (dict(sas_yr=2025), date(2025, 3, 31), date(2025, 2, 28), 2025),
+        (dict(sas_yr=2025, sas_start=date(2022, 1, 31)), date(2022, 1, 31), date(2021, 12, 31), 2025),
+    ]:
+        frames, _ = nested(spark, inputs=inputs, **args)
+        row = frames["dated"].first()
+        assert (row.d, row.prev, row.y) == tuple((d - epoch).days for d in (start, prior, date(year, 1, 1)))
 
     literal = compile_job("""
       %let valdate='31MAR2024'd;

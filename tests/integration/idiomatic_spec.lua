@@ -607,6 +607,69 @@ describe('Shared PySpark schema',function()
     assert.matches('"analytics." + sas_dest',result.sql.python,1,true)
   end)
 
+  it('coalesces matching CSV descriptors for LIBNAME aliases in the same directory',function()
+    local provider=require('sas2pyspark.schema_csv').parse([[libname,memname,name,type,length,varnum
+S,Orders,id,numeric,8,1
+STORE,Orders,id,numeric,8,1
+]],'aliases.csv')
+    local result=compile([[
+      libname S "/path/s";
+      libname store '/path/s/';
+      data a; set s.orders; run;
+      data b; set store.orders; run;
+    ]],{schema_provider=provider,spark_lazy_work=true,
+      observation_order={['s.orders']={unique_by={'id'}},['store.orders']={unique_by={'id'}}}})
+    assert.is_true(result.ok,result.diagnostics[1] and result.diagnostics[1].message)
+    assert.equals(1,select(2,result.sql.python:gsub('io%.read%("analytics%.orders"%)','')))
+    assert.is_nil(result.sql.python:find('/path/s',1,true))
+    assert.is_table(provider['store.orders'])
+    assert.is_nil(provider['analytics.orders'])
+  end)
+
+  it('resolves LIBNAME paths in the active compile-time macro scope',function()
+    for _,declarations in ipairs{
+      [[%let root=/path; %let dir=&root./s; libname s "&DIR."; libname store "/path/s";]],
+      [[%let path="/path/s"; libname s &path.; libname store '/path/s/';]],
+      [[%let root=/path; libname s "&root./s"; %let root=/other; libname store "/path/s";]],
+      [[%macro bind(lib,dir);libname &lib. "&dir./s"; %mend;
+        %bind(s,/path); %bind(store,/path);]],
+      [[%let root=/path; libname s "&root./%scan(s t,1)"; libname store "/path/s";]]
+    } do
+      local r=compile(declarations..' data x; set s.orders; run; data y; set store.orders; run;',{
+        spark_lazy_work=true,schema_provider={['s.orders']=columns,['store.orders']=columns}})
+      assert.is_true(r.ok,declarations..' '..(r.diagnostics[1] and r.diagnostics[1].message or ''))
+      assert.equals(1,select(2,r.sql.python:gsub('io%.read%("analytics%.orders"%)','')))
+    end
+  end)
+
+  it('requires matching paths and metadata for aliases',function()
+    for _,declarations in ipairs{
+      '', 'libname s "/a"; libname store "/A";',
+      'libname s "/a"; libname store "/a"; libname s clear;',
+      'libname s "/a"; libname s "/b"; libname store "/b";',
+      'libname s "/a"; /* libname store "/a"; */',
+      'libname s "&dir."; libname store "&dir.";',
+      [[proc sql noprint; select 10 into :dir; quit;
+        libname s "/a/&dir."; libname store "/a/&dir.";]],
+      [[%let dir=/a; libname s '&dir.'; libname store "/a";]],
+      [[%let dir=/a; libname s "&dir."; %let dir=/b; libname store "&dir.";]],
+      [[%macro bind(lib,dir);libname &lib. "&dir."; %mend;
+        %bind(s,/a); %bind(store,/b);]],
+      '%macro unused(); libname store "/a"; %mend; libname s "/a";'
+    } do
+      local r=compile(declarations..' data x; set s.orders; run;',{
+        schema_provider={['s.orders']=columns,['store.orders']=columns}})
+      assert.is_false(r.ok,declarations)
+      assert.equals('SEM-SCHEMA-COLLISION',r.diagnostics[1].code)
+    end
+    local r=compile('libname s "/a"; libname store "/a"; data x; set s.orders; run;',{
+      schema_provider={['s.orders']={{name='id',type='character',length=10}},
+        ['store.orders']={{name='id',type='character',length=12}}}})
+    assert.is_false(r.ok)
+    assert.equals('SEM-SCHEMA-COLLISION',r.diagnostics[1].code)
+    assert.matches('conflicting metadata',r.diagnostics[1].message)
+  end)
+
   it('rejects overwrites and conflicting metadata after mapping',function()
     for _,src in ipairs{
       'data dst.orders; set sales.orders; run;',
@@ -1772,6 +1835,28 @@ describe('Idiomatic MERGE presence filters and date dependencies',function()
     assert.is_nil(filled:find('col_id =',1,true))
   end)
 
+  it('keeps nested date defaults and runtime overrides linked to the same LET',function()
+    for _,profile in ipairs{'generic','minio-hive','minio-delta'} do
+      local code=generate([[
+        %let yr=2024;
+        %let start=mdy(3,31,&yr.);
+        %let copy=&start.;
+        %let literal='31MAR2024'd;
+        %let alias=&literal.;
+        %let yr=2025;
+        %let first=%sysfunc(mdy(1,1,&yr.));
+        data dst;set orders;d=&copy.;f=&first.;run;
+      ]],'idiomatic',{spark_profile=profile,retain_macros=true})
+      for _,token in ipairs{'SAS_START: date = date(SAS_YR, 3, 31)',
+          'SAS_COPY: date = SAS_START','SAS_ALIAS: date = SAS_LITERAL','SAS_FIRST: int = (date(SAS_YR_2, 1, 1) - date(1960, 1, 1)).days',
+          'sas_start = date(sas_yr, 3, 31)','sas_copy = sas_start',
+          'sas_first = (date(sas_yr_2, 1, 1) - date(1960, 1, 1)).days'} do
+        assert.matches(token,code,1,true)
+      end
+      assert.is_nil(code:find('Recompile SAS',1,true))
+    end
+  end)
+
   it('retains dependencies across SAS date expressions and parameter reassignments',function()
     local code=generate([[
       % let valdate=mdy(01,01,2026);
@@ -1782,7 +1867,10 @@ describe('Idiomatic MERGE presence filters and date dependencies',function()
       data dst;set orders;d=&date_3;p=&prior;run;
       proc sql;select &date_2 as d from orders;quit;
     ]],'idiomatic',{spark_lazy_work=true,retain_macros=true})
-    for _,token in ipairs{'sas_date_2 = SAS.macro_date(sas_valdate, day=15)',
+    for _,token in ipairs{'SAS_DATE_2 = SAS.macro_date(SAS_VALDATE, day=15)',
+        'SAS_DATE_3 = SAS.macro_date(SAS_DATE_2, months=-11)',
+        'SAS_PRIOR = SAS.macro_date(SAS_VALDATE_2, months=-1)',
+        'sas_date_2 = SAS.macro_date(sas_valdate, day=15)',
         'sas_date_3 = SAS.macro_date(sas_date_2, months=-11)',
         'sas_prior = SAS.macro_date(sas_valdate_2, months=-1)',
         'F.lit(sql_parameters["sas_date_2"])','F.lit(sql_parameters["sas_date_3"])'} do

@@ -701,8 +701,19 @@ Supply external WORK inputs through `inputs`. Without `--spark-lazy-work`,
 the selected profile reads and writes temporary tables in the `work` schema.
 
 Schema, observation order, transpose domain and verification files can use
-the original or mapped library names. Supply one definition per mapped
-table in each file. Metadata callbacks receive mapped names. The compiler
+the original or mapped library names. When two LIBNAME statements assign the
+same quoted directory to different librefs, identical metadata entries for
+the same mapped table are accepted. For example, `libname s "/path/s";`
+and `libname store "/path/s";` can supply both `s.orders` and `store.orders`.
+The compiler resolves double-quoted paths using the macro values in scope
+when each LIBNAME executes. For example, `%let root=/path;` followed by
+`libname s "&root./s";` resolves to the same directory as `libname store "/path/s";`.
+Macro parameters and supported compile-time functions work here too.
+Single-quoted paths are literal. Undefined variables and runtime values
+from SELECT INTO cannot establish an alias. Paths are compared as text,
+preserving case and ignoring trailing slashes. Conflicting
+descriptors, unrelated paths and unresolved aliases still require one
+definition per mapped table. Metadata callbacks receive mapped names. The compiler
 checks for conflicting definitions and repeated destinations after mapping.
 Configure partition layouts by the physical Spark name. With retained
 macros, the library is fixed at compile time and member substitutions
@@ -1584,7 +1595,15 @@ evaluated on the driver each time `run` is called.
 %let date_3=intnx("months",&date_2,-11,'sameday');
 ```
 
+The defaults block shows how each date depends on earlier values. For example,
+`SAS_DATE_2 = SAS.macro_date(SAS_VALDATE, day=15)` uses the original date.
 Override `sas_valdate` to recompute both dates in DATA steps and PROC SQL.
+Direct date aliases such as `%let copy=&valdate.;` and whole MDY components
+such as `%let start=mdy(1,1,&yr.);` also follow their source values. When
+a dependent parameter is exposed, passing it explicitly overrides its
+calculated value for that call. A later reassignment of the source macro
+does not change the binding used by an earlier assignment.
+
 The supported forms use the same base for MONTH and YEAR, a literal day,
 or a literal monthly shift with SAME, SAMEDAY or S alignment. The base may
 also be a four-digit-year SAS date literal, a SAS day number or a numeric

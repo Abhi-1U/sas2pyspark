@@ -3629,7 +3629,20 @@ end
 
 -- Metadata files can still use the SAS libraries they were exported from.
 -- Build fresh indexes per compilation, leaving caller-owned maps untouched.
-local function map_metadata(options,report,span)
+local function same_metadata(a,b)
+  if a==b then return true end
+  if type(a)~='table' or type(b)~='table' then return false end
+  for k,v in pairs(a) do if not same_metadata(v,b[k]) then return false end end
+  for k in pairs(b) do if a[k]==nil then return false end end
+  return true
+end
+
+local function map_metadata(options,report,span,groups)
+  local function aliases(a,b)
+    if not groups or type(a)~='string' or type(b)~='string' then return false end
+    local x,y=a:lower():match('^([^.]+)%.'),b:lower():match('^([^.]+)%.')
+    return x~=y and groups[x] and groups[x]==groups[y]
+  end
   for _,field in ipairs{'schema_provider','observation_order','transpose_domains','expected_schema'} do
     local source=options[field]
     if type(source)=='table' and not source.get_schema then
@@ -3641,11 +3654,14 @@ local function map_metadata(options,report,span)
         if type(key)=='string' and not global then
           name=symbols.spark_dataset(key,options.spark_schema):lower()
         end
-        if origins[name] then
+        local original=origins[name]
+        if not original then
+          index[name],origins[name]=value,key
+        elseif not aliases(original,key) or not same_metadata(index[name],value) then
+          local reason=aliases(original,key) and ' has conflicting metadata for aliases of ' or ' has multiple entries for '
           report({code='SEM-SCHEMA-COLLISION',severity='error',span=span,
-            message=field..' has multiple entries for '..name..' ('..origins[name]..' and '..key..'). Supply one definition per table.'})
+            message=field..reason..name..' ('..original..' and '..key..'). Supply one definition per table.'})
         end
-        index[name],origins[name]=value,key
       end
       options[field]=index
     end
@@ -3659,7 +3675,9 @@ function M.analyze(ast,context)
   local facts={{kind='program',span=ast.span}}
   local diagnostics={}
   ctx.report=function(d) diagnostics[#diagnostics+1]=d end
-  if ctx.options.spark_schema then map_metadata(ctx.options,ctx.report,ast.span) end
+  if ctx.options.spark_schema then
+    map_metadata(ctx.options,ctx.report,ast.span,ast.source_map and ast.source_map.library_groups)
+  end
   -- Failed producers shadow stale CSV entries, including permanent outputs.
   -- Propagate the first failing line through subsequent dependent steps.
   if ctx.options.spark_fidelity=='idiomatic' then ctx.failed={} end
