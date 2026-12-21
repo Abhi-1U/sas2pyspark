@@ -2421,6 +2421,7 @@ function M.dataframe(graph, ctx, tables)
         local flag=n.plan.markers and n.plan.markers[i]
         if flag then project(flag) end
       end
+      if n.plan.sequential and n.plan.sequential.position then project(n.plan.sequential.position) end
       transform('merge',call('rows.select',fields))
       return {bindings=bindings}
     elseif n.kind=='Scan' then

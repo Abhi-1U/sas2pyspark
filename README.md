@@ -2079,7 +2079,7 @@ data work.enriched;
 run;
 ```
 
-This SAS left-merge form emits a Spark LEFT JOIN. Idiomatic mode also
+When only BY columns overlap, this SAS left-merge form emits a Spark LEFT JOIN. Idiomatic mode also
 recognizes `if has_order=1;` and `if 1=has_order;`. Repeated left keys retain
 their rows, and unmatched left rows receive missing values for right-side
 columns. Bare `MERGE ...; BY ...;` uses a FULL OUTER JOIN and also keeps
@@ -2089,19 +2089,61 @@ applies the left-side filter.
 
 Each input can supply a temporary numeric `IN=` flag for presence in the BY
 group. Idiomatic mode accepts two or more inputs with matching BY types.
-For a two-input MERGE with `IN=x` and `IN=y`, an immediate
+For a two-input MERGE with only BY columns in common and `IN=x` and `IN=y`, an immediate
 `if x=0 and y=1;` after BY selects only unmatched rows from the second
 input. Idiomatic mode joins that input to the first with `left_anti`.
 Duplicates on either side are safe for this presence test. Missing keys
 compare null-safely and left-only fields receive SAS missing values.
 Steps that inspect FIRST./LAST. or _N_ retain the general plan.
 
-The first input can contain repeated keys. In the general plan and for
-left joins, each subsequent lookup must have unique keys. Missing sort metadata produces `SAS-MERGE-001`. Missing lookup
+#### Shared non-BY columns in idiomatic PySpark
+
+With `--spark-fidelity idiomatic`, a common non-BY name after input
+KEEP, DROP and RENAME selects a sequential match merge. For example, both
+tables below contain `id`, `status` and a numeric observation number `seq`.
+
+```sas
+data want;
+  merge a(drop=seq) b(drop=seq);
+  by id;
+run;
+```
+
+Supply `--observation-order order.csv` for inputs with repeated keys.
+The sequence must reproduce the original SAS observation order. The compiler
+trusts its stability and uniqueness. It can read the sequence privately
+even when DROP removes it from the output.
+
+```csv
+dataset,sequence,sorted_by
+work.a,seq,id
+work.b,seq,id
+```
+
+Spark pairs the first observation from each input, then the second, and so
+on. A group produces as many rows as its longest input before filtering.
+At each position the last input that reads a shared column wins, even if
+the new value is missing. If A supplies A1, A2 and A3 and B supplies only
+a missing value, the output is missing, A2 and A3. Columns with no new
+write retain their previous value within the group. IN= flags describe
+group membership. An earlier LENGTH or the first input fixes the shared
+character width. Conflicting character and numeric types are rejected.
+
+The generated DataFrame code uses window functions and full joins on the
+BY key and observation position. It requires no Python UDF. For a unique
+input you can declare `unique_by` instead of a sequence. Without verified
+order or uniqueness the job checks for duplicate keys and stops if found.
+Spark tables have no implicit row order. Keep an ordering column if a
+later step needs one.
+
+#### Lookup merges
+
+When only BY columns overlap, the first input can contain repeated keys.
+In the general plan and for left joins, each subsequent lookup must have unique keys. Missing sort metadata produces `SAS-MERGE-001`. Missing lookup
 uniqueness evidence produces `SAS-MERGE-002` and an execution-time check
 before joining. The check incurs a Spark action for each unverified lookup.
 Duplicate lookup keys stop execution because a join can multiply rows.
-Sequential many-to-many matching is unsupported. Strict mode requires
+This lookup plan does not do sequential many-to-many matching. Strict mode requires
 two sorted inputs. An earlier
 `PROC SORT ... OUT=...` in the same program supplies its BY metadata.
 An ungrouped PROC SQL aggregate without remerge produces at most one row,

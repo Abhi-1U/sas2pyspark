@@ -555,7 +555,8 @@ function M.lower_data_step(step,ctx)
   find_outputs(step.statements)
   if not explicit then emit(ctx,state.input,step,nil,step.output_targets) end
   local roots={};for i=start_roots+1,#ctx.roots do roots[#roots+1]=ctx.roots[i] end
-  return I.lowered_node(ctx,'IRSubgraph',step,{source_kind='data_step',warnings=copy(step.warnings),count_sources=copy(step.count_sources),
+  return I.lowered_node(ctx,'IRSubgraph',step,{source_kind='data_step',
+    sequential_merge=step.merge and step.merge.sequential and true,warnings=copy(step.warnings),count_sources=copy(step.count_sources),
     roots=roots,internal_columns=copy(ctx.active_internals),output_schemas=copy(step.output_schemas)}),ctx.diagnostics
 end
 local proc_nodes={sort='Sort',means='Aggregate',freq='Aggregate',

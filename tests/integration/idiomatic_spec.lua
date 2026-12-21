@@ -2068,3 +2068,49 @@ describe('PROC EXPORT',function()
     end
   end)
 end)
+
+describe('Sequential match MERGE',function()
+  local function compile(orders,right,source)
+    local function fields(last)
+      return {{name='id',type='numeric'},{name='seq',type='numeric'},last}
+    end
+    return compiler.transpile(source or [[
+      data want; merge a(drop=seq) b(drop=seq); by id; run;
+    ]],{dialect='pyspark',spark_profile='generic',spark_fidelity='idiomatic',
+      observation_order=orders,schema_provider={
+        ['work.a']=fields({name='status',type='character',length=4}),
+        ['work.b']=fields(right or {name='STATUS',type='character',length=6})}})
+  end
+
+  it('pairs ordered observations, retaining missing writes and the declared width',function()
+    local order=metadata.order('dataset,sequence\nwork.a,seq\nwork.b,seq\n','order.csv')
+    local result=compile(order,nil,[[
+      data want; length status $3; merge a(drop=seq) b(drop=seq); by id; run;
+    ]])
+    assert.is_true(result.ok)
+    local job=result.sql.python
+    assert.matches('F.row_number().over(sequence)',job,1,true)
+    assert.matches('rows.join(input_2, ["by_key", "position"], "full")',job,1,true)
+    assert.matches('SAS.char_pad(F.col("STATUS"), 3)',job,1,true)
+    assert.matches('F.coalesce(F.col("read_2_STATUS"), F.col("read_1_status"))["value"]',job,1,true)
+    assert.is_nil(job:find('spark.sql(',1,true))
+    assert.is_nil(job:find('SAS.assert_unique',1,true))
+  end)
+
+  it('guards ambiguous input order and skips ranking for known unique inputs',function()
+    local result=compile()
+    assert.is_true(result.ok)
+    assert.matches('F.raise_error(',result.sql.python,1,true)
+    local unique={unique_by={'id'}}
+    result=compile({['work.a']=unique,['work.b']=unique})
+    assert.is_true(result.ok)
+    assert.is_nil(result.sql.python:find('F.raise_error(',1,true))
+    assert.is_nil(result.sql.python:find('Window.partitionBy(',1,true))
+  end)
+
+  it('rejects character and numeric values sharing a slot',function()
+    local result=compile(nil,{name='status',type='numeric'})
+    assert.is_false(result.ok)
+    assert.equals('SEM-MERGE-COLUMN',result.diagnostics[1].code)
+  end)
+end)

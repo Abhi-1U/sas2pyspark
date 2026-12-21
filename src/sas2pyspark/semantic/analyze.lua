@@ -1756,6 +1756,16 @@ local function spark_data_step(ast,ctx)
       end
       return source_order(first,column_index(step.input_schema,true),st,ctx,sort_keys)
     end
+    if step.merge.sequential then
+      local spec=step.merge.sequential
+      spec.position=spec.position or version('__sas_merge_position',numeric)
+      local keys={}
+      for i,col in ipairs(step.by_plan.prefix) do
+        keys[i]={version_id=col.version_id,type=col.type,descending=step.by_plan.sort[i].descending}
+      end
+      keys[#keys+1]={version_id=spec.position.version_id,type=numeric}
+      return {guarantee='derived',provenance='merge',keys=keys}
+    end
     local left={}
     for _,field in ipairs(step.merge.fields) do
       if field.left then
@@ -2238,7 +2248,7 @@ local function spark_data_step(ast,ctx)
     if not by or by_position<=position or by.notsorted then
       reject(st,'SEM-MERGE-BY','MERGE requires an ordinary BY statement after its inputs')
     end
-    local scopes,flags={},{}
+    local scopes,flags,schemas={},{},{}
     for i,ref in ipairs(st.sources) do
       local name=dataset(ref,ctx,true)
       if targets[symbols.dataset_key(name)] then reject(ref,'SEM-OVERWRITE','In-place DATA step requires replacement') end
@@ -2263,7 +2273,7 @@ local function spark_data_step(ast,ctx)
         if options.rename then reject(ref,'SEM-WHERE','Combined input WHERE and RENAME is unsupported') end
         input.where=test(options.where,scope)
       end
-      scopes[i],step.inputs[i]=scope,input
+      scopes[i],step.inputs[i],schemas[i]=scope,input,schema
     end
     local markers={}
     for i=1,#scopes do
@@ -2315,6 +2325,16 @@ local function spark_data_step(ast,ctx)
       local output=ctx.outputs[symbols.dataset_key(input.name)]
       return output and output.singleton
     end
+    -- Shared PDV slots require per-observation reads, not a lookup join.
+    local overlaps,by_names,seen={},{},{}
+    for _,key in ipairs(by.variables) do by_names[key.name.key]=true end
+    for _,scope in ipairs(scopes) do
+      for key in pairs(scope) do
+        if seen[key] and not by_names[key] then overlaps[key]=true end
+        seen[key]=true
+      end
+    end
+    local sequential=next(overlaps)~=nil and ctx.options.spark_fidelity=='idiomatic'
     -- Fold lookups in source order. Each right side must be unique so the
     -- joins preserve SAS group cardinality, including unmatched groups.
     local left,columns=scopes[1],step.inputs[1].columns
@@ -2346,7 +2366,7 @@ local function spark_data_step(ast,ctx)
         joined[name]=typ
         plan.keys[#plan.keys+1]={left=a.version_id,right=b.version_id,type=typ}
       end
-      if not right_only and not singleton(input) and not merge_key_is_unique(input,by,right,ctx) then
+      if not sequential and not right_only and not singleton(input) and not merge_key_is_unique(input,by,right,ctx) then
         if not ctx.options.check_merge_uniqueness and ctx.options.spark_fidelity~='idiomatic' then
           reject(by,'SEM-MERGE-UNIQUE','Supply a unique BY key for right MERGE input '..input.name..
             ' in observation_order.unique_by or enable check_merge_uniqueness')
@@ -2357,7 +2377,12 @@ local function spark_data_step(ast,ctx)
         end
       end
       local function add(col,a,b)
-        local typ=joined[col.name:lower()] or col.type
+        local key=col.name:lower()
+        local typ=joined[key] or col.type
+        if sequential and overlaps[key] and declared[key] and typ.kind=='character'
+            and bindings[key].type.kind=='character' then
+          typ=bindings[key].type
+        end
         local attrs=col.attributes
         if typ~=col.type and attrs then
           attrs={}
@@ -2375,12 +2400,22 @@ local function spark_data_step(ast,ctx)
       for _,col in ipairs(columns) do
         local key=col.name:lower()
         if right[key] and not joined[key] then
-          reject(st,'SEM-MERGE-COLUMN','Overlapping non-BY column '..col.name..' needs SAS sequential overwrite semantics')
+          if not sequential then
+            reject(st,'SEM-MERGE-COLUMN','Overlapping non-BY column '..col.name..' needs idiomatic PySpark')
+          end
+          local other=right[key]
+          if col.type.kind~=other.type.kind then
+            reject(st,'SEM-MERGE-COLUMN','Conflicting MERGE types for '..col.name)
+          end
+          local width=declared[key] and bindings[key].type.length or col.type.length
+          if col.type.kind=='character' and math.max(col.type.length,other.type.length)>width then
+            warn(st,'SEM-MERGE-TRUNCATION','MERGE may truncate '..col.name..' to '..width..' bytes')
+          end
         end
         add(col,col,right[key])
       end
       for _,col in ipairs(input.columns) do
-        if not joined[col.name:lower()] then add(col,nil,col) end
+        if not left[col.name:lower()] then add(col,nil,col) end
       end
       columns,left=next_columns,column_index(next_columns)
       if index>2 then
@@ -2394,12 +2429,35 @@ local function spark_data_step(ast,ctx)
     end
     for index,input in ipairs(step.inputs) do
       if not singleton(input) then
-        if ctx.options.spark_fidelity=='idiomatic' and not order_metadata(input.name,by,ctx).sorted_by then
+        if ctx.options.spark_fidelity=='idiomatic' and #(order_metadata(input.name,by,ctx).sorted_by or {})==0 then
           warn(by,'SAS-MERGE-001','MERGE uses BY equality without verified input sorting. Review order-sensitive downstream steps.')
         else verify_by_sort(input,by,scopes[index],ctx) end
       end
     end
     step.merge=plans[#plans]
+    if sequential then
+      local spec={keys={},sources={}}
+      for i,key in ipairs(by.variables) do spec.keys[i]=key.name.key end
+      for i,input in ipairs(step.inputs) do
+        local meta=order_metadata(input.name,input,ctx)
+        local source={marker=markers[i],order={}}
+        spec.sources[i]=source
+        source.unique=singleton(input) or merge_key_is_unique(input,by,scopes[i],ctx)
+        if not source.unique then
+          local physical=column_index(schemas[i],true)
+          if meta.sequence or meta.key then
+            source_order(input,physical,by,ctx) -- validate the physical ordering columns
+            for j,term in ipairs(meta.sequence or {{name=meta.key}}) do
+              local col=physical[term.name:lower()]
+              source.order[j]={name=col.source_name or col.name,type=col.type,descending=term.descending}
+            end
+          else
+            warn(by,'SAS-MERGE-003','Inputs without a verified sequence must have unique BY keys. Checked at execution. Supply --observation-order for repeated keys.')
+          end
+        end
+      end
+      step.merge.sequential=spec
+    end
     step.merge_plans=plans
     step.master_flag=markers[1]
     by_plan(by,column_index(step.input_schema))
@@ -2924,7 +2982,7 @@ local function spark_data_step(ast,ctx)
     inherit_set_order(step.inputs[1],visible,ctx)
   elseif ctx.options.spark_fidelity=='idiomatic' then
     if single_set_schema then inherit_loop_order(step,visible,ctx)
-    elseif step.merge and step.merge.left_only then inherit_merge_keys(step,visible,ctx) end
+    elseif step.merge and not step.merge.sequential and step.merge.left_only then inherit_merge_keys(step,visible,ctx) end
   end
   step.final_versions=order
   return step,nil,nil,records and {} or visible

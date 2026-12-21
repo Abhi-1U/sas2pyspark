@@ -448,7 +448,11 @@ function M.emit(ir, ctx)
     end
     emission_context.requires_column_fold=false
     emission_context.macro_parameters=bundle.macro_parameters
-    if export or mutation or special_append then
+    if graph.sequential_merge then
+      -- A SQL lookup join would change both row counts and overwrite order.
+      bundle.requires_python=true
+      result,issues={statements={} },{}
+    elseif export or mutation or special_append then
       result,issues={statements={} },{}
     elseif graph.source_kind=='data_step' then
       result,issues=data.emit(graph,emission_context)
@@ -608,6 +612,10 @@ function M.emit(ir, ctx)
             native[#native+1]='queries.append('..frame..')'
           end
         end
+      end
+      if graph.sequential_merge and not native then
+        return nil,{{code='SEM-MERGE-NATIVE',severity='error',span=graph.origin.span,
+          message='Sequential MERGE requires a native PySpark plan. Split subsequent operations into a separate DATA step.'}}
       end
       if not native and clean and not ctx.options.spark_lazy_work and (profile=='minio-hive' or profile=='minio-delta') and graph.source_kind=='data_step' and #graph.roots>1 and
           bundle.macro_parameters and not ctx.options.spark_stage_run_id then

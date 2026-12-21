@@ -131,10 +131,131 @@ local function stack(node,ctx,refs)
   return M.align_columns(frames,fields,{resize=resize})
 end
 
+-- A match merge zips observations within each BY group. Keep each read
+-- inside a non-null struct so an explicit missing value overwrites the PDV.
+local function sequential_merge(node,ctx,lines,refs)
+  local plan,spec=node.plan,node.plan.sequential
+  local scans,targets,reads,frames,presence={},{},{},{},{}
+  local function flatten(n)
+    if n.kind=='MatchMerge' then
+      flatten(n.inputs[1])
+      flatten(n.inputs[2])
+    else scans[#scans+1]=n end
+  end
+  flatten(node)
+  for _,field in ipairs(plan.fields) do
+    if not field.indicator then targets[field.target.name:lower()]=field.target end
+  end
+  local function add(line) lines[#lines+1]=line end
+  local repeated=false
+  for i,scan in ipairs(scans) do
+    local source=spec.sources[i]
+    local filter
+    if scan.kind=='Filter' and scan.phase=='input_where' then
+      filter,scan=scan.condition,scan.input
+    end
+    if scan.kind~='Scan' then return end
+    local input=py.scan(ctx,scan,table_name(ctx,scan.dataset))
+    if not input then return end
+    local columns,values,fields={},{},{}
+    for j,c in ipairs(scan.columns) do
+      local key=c.name:lower()
+      local value=column(c.source_name or c.name,ctx.macro_parameters)
+      columns[c.version_id]=value
+      values[key]=spark_output.is_text(c.type) and expr.text_key(value) or value
+      local target=targets[key]
+      if not target then return end
+      if spark_output.is_text(c.type) and c.type.length~=target.type.length then
+        value='SAS.char_pad('..value..', '..target.type.length..')'
+      end
+      local name='read_'..i..'_'..c.name
+      fields[j]='F.struct('..value..'.alias("value")).alias('..lit(name)..')'
+      reads[key]=reads[key] or {}
+      table.insert(reads[key],1,column(name))
+    end
+    if filter then
+      local test=expr.predicate(filter,ctx,function(c) return columns[c.version_id] end)
+      if not test then return end
+      input=py.call(input..'.filter',{test})
+    end
+    local keys={}
+    for j,key in ipairs(spec.keys) do keys[j]=values[key]..'.alias("key_'..j..'")' end
+    -- Spark treats a struct containing null keys as a comparable, non-null key.
+    add('by_key = '..py.call('F.struct',keys))
+    local pos='F.lit(1)'
+    if #source.order>0 then
+      repeated=true
+      local order={}
+      for j,term in ipairs(source.order) do
+        local value=column(term.name,ctx.macro_parameters)
+        if spark_output.is_text(term.type) then value=expr.text_key(value) end
+        order[j]=value..(term.descending and '.desc_nulls_last()' or '.asc_nulls_first()')
+      end
+      add('sequence = '..py.call('Window.partitionBy(by_key).orderBy',order))
+      pos='F.row_number().over(sequence)'
+    elseif not source.unique then
+      local message='Repeated MERGE BY keys in '..scan.dataset..' require --observation-order with a stable sequence'
+      pos='F.when(F.count("*").over(Window.partitionBy(by_key)) == 1, 1).otherwise(F.raise_error('..lit(message)..'))'
+    end
+    table.insert(fields,1,pos..'.alias("position")')
+    table.insert(fields,1,'by_key.alias("by_key")')
+    presence[i]=column('read_'..i..'_'..scan.columns[1].name)..'.isNotNull().cast("double")'
+    frames[i]='input_'..i
+    add(frames[i]..' = '..py.call(input..'.select',fields))
+  end
+  add('rows = '..frames[1])
+  for i=2,#frames do
+    add('rows = rows.join('..frames[i]..', ["by_key", "position"], "full")')
+  end
+  if repeated then
+    add('by_group = Window.partitionBy("by_key")')
+    add('history = by_group.orderBy("position").rowsBetween(Window.unboundedPreceding, Window.currentRow)')
+  end
+  local output={}
+  for i,source in ipairs(spec.sources) do
+    if source.marker then
+      local value=presence[i]
+      if repeated then value='F.max('..value..').over(by_group)' end
+      local name=source.marker.name
+      output[#output+1]=value..'.alias('..lit(name)..')'
+      presence[i]=column(name)
+      refs[source.marker.version_id]=presence[i]
+    end
+  end
+  for _,field in ipairs(plan.fields) do
+    if not field.indicator then
+      local target=field.target
+      local events=reads[target.name:lower()]
+      local value=#events==1 and events[1] or py.call('F.coalesce',events)
+      -- When no contributor read a new observation, retain its last write
+      -- (including a write of missing) until the BY group changes.
+      if repeated and #events<#scans then value='F.last('..value..', ignorenulls=True).over(history)' end
+      value=value..'["value"]'
+      if spark_output.is_text(target.type) and #events<#scans then
+        value='F.coalesce('..value..', F.lit('..lit(string.rep(' ',target.type.length))..'))'
+      end
+      local name=target.name
+      output[#output+1]=value..'.alias('..lit(name)..')'
+      refs[target.version_id]=column(name)
+    end
+  end
+  if spec.position then
+    local name=spec.position.name
+    while targets[name] do name=name..'_' end
+    output[#output+1]='F.col("position").alias('..lit(name)..')'
+    refs[spec.position.version_id]=column(name)
+  end
+  add('rows = '..py.call('rows.select',output))
+  if plan.left_only then add('rows = rows.filter('..presence[1]..' == 1.0)')
+  elseif plan.right_only then add('rows = rows.filter('..presence[1]..' == 0.0)') end
+  return true
+end
+
 -- Each pair is many-to-one. Project intermediate pairs before joining the
 -- next lookup so right-only keys and IN= values survive a full match.
 function M.merge(node,ctx,lines,refs,live)
   local plan=node.plan
+  if plan.sequential then return sequential_merge(node,ctx,lines,refs) end
   local fields,tests,keys={},{},{}
   local left=plan.left_only and not plan.left_marker
   local anti=plan.right_only
@@ -424,6 +545,15 @@ function M.emit(graph,context,tables)
   elseif source.kind=='OneRow' then
     lines[1]='rows = spark.range(1)'
   elseif source.kind~='MatchMerge' or not M.merge(source,ctx,lines,refs,plan.live) then return end
+  if source.kind=='MatchMerge' and source.plan.sequential and ctx.options.spark_native_inputs then
+    native_source={full_width=not source.plan.sequential.position,columns={}}
+    for _,input in ipairs(source.plan.sequential.sources) do
+      if input.marker then native_source.full_width=false end
+    end
+    for _,field in ipairs(source.plan.fields) do
+      if not field.indicator then native_source.columns[#native_source.columns+1]=field.target end
+    end
+  end
   local function resolve(node) return refs[node.version_id] end
   local function bind(step)
     -- Inline one-use replacements. Keep a named Column when later expressions
@@ -507,7 +637,7 @@ function M.emit(graph,context,tables)
   if compact then
     for _,c in ipairs(native_source and native_source.columns or {}) do typed[c.version_id]=true end
   end
-  local merged=source.kind=='MatchMerge' and ctx.options.spark_native_inputs and not shared
+  local merged=source.kind=='MatchMerge' and not native and ctx.options.spark_native_inputs and not shared
   if merged or compact and source.kind=='MatchMerge' then
     for _,f in ipairs(source.plan.fields) do typed[f.target.version_id]=true end
   end
