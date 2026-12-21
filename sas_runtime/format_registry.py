@@ -148,7 +148,7 @@ def lua_source():
     for name, (modes, lo, hi, default, maximum) in SPECS.items():
         dates = ", ".join(f"[{w}]='{v}'" for w, v in DATES.get(name, {}).items())
         extra = ", dates={" + dates + "}" if dates else ""
-        if name in EXTRA_DATES:
+        if name in EXTRA_DATES and name != "YYMMN":
             extra += ", idiomatic=true"
         lines.append(f"  ['{name}']={{modes='{modes}', min={lo}, max={hi}, default={default}, decimals={maximum}{extra}}},")
     lines.extend([f"  clock='{CLOCK}', stamp='{STAMP}',", "  locales={"])

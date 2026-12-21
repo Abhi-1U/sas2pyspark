@@ -29,11 +29,15 @@ function M.new()
 end
 
 function M.register(state,expr,dialect)
-  local pieces,base,component={},nil,nil
+  local pieces,base,component,after={},nil,nil,nil
   local numeric=expr.type.kind=='numeric'
   for _,part in ipairs(expr.macro_parts) do
     if type(part)=='string' then
       if part~='' then pieces[#pieces+1]=python.literal(part) end
+    elseif part.stub then
+      after=math.max(after or 0,part.stub)
+      base=base or 'sas_stub_'..part.stub
+      pieces[#pieces+1]=(numeric and 'float(' or 'str(')..'stub_value_'..part.stub..')'
     else
       local name='sas_'..part.name
       base=base or name
@@ -77,10 +81,58 @@ function M.register(state,expr,dialect)
     if #pieces>1 or expr.macro_width then key=key..'_text' end
     local stem,i=key,1
     while state.parameters[key] do i=i+1;key=stem..'_'..i end
-    state.parameters[key]={python=value,component=component,sql=dialect.render_literal(expr.value,expr.type)}
+    state.parameters[key]={python=value,component=component,after_stub=after,
+      sql=after and ':'..key or dialect.render_literal(expr.value,expr.type)}
     state.by_expression[value]=key
   end
   return key
+end
+
+local function stub_argument(arg)
+  if type(arg)=='string' then return python.literal(arg,true) end
+  local pieces={}
+  for _,part in ipairs(arg.parts) do
+    pieces[#pieces+1]=type(part)=='string' and python.literal(part,true) or 'str(stub_value_'..part.stub..')'
+  end
+  return table.concat(pieces,' + ')
+end
+
+-- One editable function per macro, one invocation per expansion. Resolve
+-- SQL parameters only after their last input has become available in run().
+function M.stub_calls(bundle)
+  local calls={}
+  for id,call in ipairs(bundle.macro_stubs) do
+    local name=call.name
+    if not bundle.macro_helpers[name] then
+      bundle.macro_helpers[name]=table.concat({
+        '# WARNING MACRO-STUB '..call.label..' has no implementation.',
+        'def '..name..'(spark, *args):',
+        '    # TODO Implement '..call.label..' here. Arguments arrive as SAS text in source order.',
+        '    raise NotImplementedError("Implement '..name..' for '..call.label..'")',
+        '', '',
+      },'\n')
+    end
+    local args={'spark'}
+    for _,arg in ipairs(call.args) do args[#args+1]=stub_argument(arg) end
+    local prefix=call.statement and '' or 'stub_value_'..id..' = '
+    calls[id]={
+      '# SAS line '..call.span.start_line..' '..call.source:gsub('[%c]+',' '),
+      prefix..python.call(name,args),
+    }
+  end
+  local state=bundle.macro_parameters
+  local pending={}
+  for key,binding in pairs(state.parameters) do
+    if binding.after_stub then pending[#pending+1]=key end
+  end
+  table.sort(pending)
+  for _,key in ipairs(pending) do
+    local binding=state.parameters[key]
+    local lines=calls[binding.after_stub]
+    lines[#lines+1]='sql_parameters['..python.literal(key)..'] = '..binding.python
+  end
+  state.deferred_parameters=#pending>0
+  return calls
 end
 
 -- PROC SQL passes typed expression trees directly to the expression emitter.

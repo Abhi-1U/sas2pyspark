@@ -156,6 +156,15 @@ local function emit_python(steps,bundle,clean,profile)
   local rendered={}
   local lazy=bundle.macro_parameters and bundle.macro_parameters.lazy_work
   local bound_reads={}
+  local calls=bundle.macro_stubs and macro_parameters.stub_calls(bundle) or {}
+  local next_call=1
+  local function invoke_through(last)
+    while next_call<=last do
+      rendered[#rendered+1]=calls[next_call]
+      next_call=next_call+1
+      bound_reads={}
+    end
+  end
   local function add_step(lines,step,ordinal)
     if lazy or not clean or profile~='minio-delta' then rendered[#rendered+1]=lines;return end
     local name='build_'..(step.target or 'step'):lower():gsub('[^%w_]','_')..'_'..ordinal
@@ -176,6 +185,8 @@ local function emit_python(steps,bundle,clean,profile)
   local i=1
   while i<=#steps do
     local step=steps[i]
+    invoke_through(step.stub_through or 0)
+    if step.lazy_reads and #step.lazy_reads>0 then rendered[#rendered+1]=step.lazy_reads end
     if bundle.macro_parameters then bundle.macro_parameters.names=step.names end
     local last=i
     local dynamic,finish=list_macro.emit(steps,i,bundle,profile)
@@ -280,6 +291,7 @@ local function emit_python(steps,bundle,clean,profile)
       i=i+1
     end
   end
+  invoke_through(#calls)
   -- Planning SQL registers candidate kernels even when the final job calls
   -- a Column helper directly. Register only kernels referenced by the job.
   local functions=bundle.runtime_functions
@@ -324,7 +336,13 @@ function M.emit(ir, ctx)
   end
   local profile=ctx.options.spark_profile
   bundle.native_columns=ctx.options.native_columns
-  if profile=='minio-hive' or profile=='minio-delta' or ctx.options.retain_macros then
+  bundle.macro_helpers={}
+  ctx.python_helpers=bundle.macro_helpers
+  if ir.macro_stubs then
+    bundle.macro_stubs=ir.macro_stubs
+    bundle.requires_python=true
+  end
+  if profile=='minio-hive' or profile=='minio-delta' or ctx.options.retain_macros or ir.macro_stubs then
     bundle.macro_parameters=macro_parameters.new()
     bundle.macro_parameters.lets=ir.lets
     if ctx.options.spark_lazy_work then
@@ -542,12 +560,21 @@ function M.emit(ir, ctx)
         label=(label or '# SAS step')..' -> '..table.concat(names,', ')
       end
       local inputs=ctx.options.spark_lazy_work and input_relations(graph,ctx.dialect)
+      local lazy_reads
       if inputs then
         local bindings=tables
         if mutation and not bindings and mutation.target and mutation.action~='drop' then
           bindings={{name_parts={mutation.to or mutation.target}}}
         end
+        local lazy=bundle.macro_parameters.lazy_work
+        if ir.macro_stubs and graph.origin.span.stub_through~=lazy.stub_through then
+          lazy.inputs={}
+          lazy.stub_through=graph.origin.span.stub_through
+        end
         python.bind_inputs(bundle.macro_parameters,inputs,bindings)
+        -- A preceding macro may prepare the source table. Keep reads at
+        -- the consuming step instead of moving them above that call.
+        if ir.macro_stubs then lazy_reads,lazy.reads=lazy.reads,{} end
       end
       local native,frame,target,reads,unused_count
       local delta_builder=clean and profile=='minio-delta' and not ctx.options.spark_lazy_work
@@ -706,7 +733,11 @@ function M.emit(ir, ctx)
         end
       end
       table.sort(warnings)
+      -- A stub can have side effects. Do not combine macro-generated
+      -- operations across a call whose implementation is still unknown.
+      if ir.macro_stubs then group=nil end
       python_steps[index]={first=first,last=#bundle.statements,root=root,label=label,names=names,
+        stub_through=graph.origin.span.stub_through,lazy_reads=lazy_reads,
         order_warning=#warnings>0 and table.concat(warnings,'\n'),
         native=native,group=group,frame=frame,target=target,reads=reads,inputs=inputs}
     end

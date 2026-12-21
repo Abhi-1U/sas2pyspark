@@ -81,7 +81,103 @@ def verify_date_formats(spark):
                                  S.input("29FEB2024", "date9.")).first() == (day, day)
 
 
+def verify_year_month(spark):
+    from datetime import date
+    epoch = date(1960, 1, 1)
+    dates = [date(2026, 1, 15), date(2024, 2, 29), date(2025, 12, 31), date(1959, 12, 1)]
+    orders = spark.createDataFrame(
+        [(float((d - epoch).days),) for d in dates] + [(None,)], "order_date double")
+    orders.createOrReplaceTempView("calendar_orders")
+    program = """
+        data calendar_day;
+            format year_month yymmn6.;
+            year_month = mdy(01,15,2026);
+        run;
+        data calendar_text;
+            set calendar_day;
+            displayed = vvalue(year_month);
+            explicit = put(year_month,yymmn6.);
+            abbreviated = put(year_month,yymmn4.);
+        run;
+        data order_months;
+            set calendar_orders;
+            format year_month yymmn6.;
+            year_month = mdy(month(order_date),10,year(order_date));
+            displayed = vvalue(year_month);
+        run;
+    """
+    for mode in ("idiomatic", "strict"):
+        lazy = mode == "idiomatic"
+        options = f"spark_fidelity='{mode}',spark_lazy_work={str(lazy).lower()}"
+        config = LUA.replace("spark_profile='minio-delta'", options)
+        config = config.replace("schema_provider={src=", "schema_provider={calendar_orders={{name='order_date',type='numeric',format='date9.'}},src=")
+        scope = {}
+        exec(subprocess.check_output(["lua", "-e", config], cwd=ROOT, input=program, text=True), scope)
+        result = scope["run"](spark, inputs={"calendar_orders": orders}) if lazy else scope["run"](spark)
+        frame = result[0]["calendar_text"] if lazy else spark.table("calendar_text")
+        rows = frame.collect()
+        assert rows == [(24121.0, "202601", "202601", "2601")], (mode, rows)
+        derived = result[0]["order_months"] if lazy else spark.table("order_months")
+        rows = derived.orderBy("order_date").collect()
+        assert len(rows) == len(dates) + 1 and rows[0].year_month is None, (mode, rows)
+        for row, d in zip(rows[1:], sorted(dates)):
+            assert row.year_month == (d.replace(day=10) - epoch).days, (mode, row)
+            assert row.displayed == d.strftime("%Y%m"), (mode, row)
+
+
+def verify_order_date_types(spark):
+    from datetime import date
+    epoch = date(1960, 1, 1)
+    inputs = ["2026-01-15", "2024-02-29", "2025-12-31", None]
+    expected = [(float((date.fromisoformat(v).replace(day=10) - epoch).days), v[:7].replace("-", ""))
+                if v else (None, "     .") for v in inputs]
+    for kind in ("date", "timestamp", "string", "character"):
+        values = list(inputs)
+        want = list(expected)
+        if kind in ("string", "character"):
+            values += ["invalid", "2026-02-30", "15JAN2026", "20240229", "2025-12-31 23:59:59"]
+            want += [expected[3], expected[3], *expected[:3]]
+            if kind == "string":
+                values += ["24121", "20240229junk", " "]
+                want += [expected[0], expected[3], expected[3]]
+        orders = spark.createDataFrame(list(enumerate(values)), "seq long, order_date string")
+        if kind == "timestamp":
+            orders = orders.withColumn("order_date", F.concat("order_date", F.lit(" 23:59:59")).cast(kind))
+        elif kind == "date":
+            orders = orders.withColumn("order_date", F.col("order_date").cast(kind))
+        orders.createOrReplaceTempView("typed_orders")
+        field = "type='character',length=32" if kind == "character" else "type='numeric'"
+        schema = "typed_orders={{name='seq',type='numeric'},{name='order_date'," + field + "}}"
+        for mode in ("idiomatic", "strict"):
+            target = f"months_{kind}_{mode}"
+            program = f"""
+                data {target};
+                    set typed_orders;
+                    format year_month yymmn6.;
+                    year_month = mdy(month(order_date),10,year(order_date));
+                    displayed = vvalue(year_month);
+                run;
+            """
+            lazy = mode == "idiomatic"
+            options = f"spark_fidelity='{mode}',spark_lazy_work={str(lazy).lower()}"
+            config = LUA.replace("spark_profile='minio-delta'", options)
+            config = config.replace("schema_provider={", "schema_provider={" + schema + ",")
+            scope = {}
+            exec(subprocess.check_output(["lua", "-e", config], cwd=ROOT, input=program, text=True), scope)
+            if lazy:
+                frame = scope["run"](spark, inputs={"typed_orders": orders})[0][target]
+            else:
+                scope["run"](spark)
+                frame = spark.table(target)
+            rows = frame.orderBy("seq").collect()
+            assert [(r.year_month, r.displayed) for r in rows] == want, (kind, mode, rows)
+            if kind == "character":
+                assert [r.order_date for r in rows] == values
+
+
 def verify(spark, reference):
+    verify_order_date_types(spark)
+    verify_year_month(spark)
     verify_date_formats(spark)
     assert format_registry.lua_source() == (ROOT/"src/sas2pyspark/dialects/format_registry.lua").read_text()
     source = Path(__file__).with_name("delta_reference.sas").read_text()

@@ -359,6 +359,9 @@ end
 
 local function constant_numeric(expr)
   if type(expr) ~= "table" then return nil end
+  -- A deferred macro's parser token has no numeric value until run().
+  -- In particular, array subscripts must take the dynamic lookup path.
+  if expr.macro_parts and expr.macro_parts[1] and expr.macro_parts[1].stub then return nil end
   if (expr.kind == "literal" or expr.kind == "number" or
       expr.kind == "numeric_literal" or expr.kind == "Literal") and type(expr.value) == "number" then
     return expr.value

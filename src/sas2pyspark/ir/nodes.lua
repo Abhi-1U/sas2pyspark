@@ -668,6 +668,9 @@ function I.validate_lowered(root,opts)
             not array(p.body) or type(output_count)~="number" then
           return lowered_fail("IR-LOOP",n,"counted DO requires resolved bounds, index and state")
         end
+        if p.guard then
+          local valid,issue=expr(p.guard,n);if not valid then return valid,issue end
+        end
         for _,bound in ipairs({"start","stop","increment"}) do
           local valid,issue=expr(p[bound],n);if not valid then return valid,issue end
         end

@@ -37,7 +37,7 @@ local precedence = {
   ['or']=1, ['and']=2, ['=']=3, eq=3, ne=3, ['^=']=3, ['~=']=3,
   ['in']=3,
   ['>']=3, ['<']=3, ['>=']=3, ['<=']=3, gt=3, lt=3, ge=3, le=3,
-  ['+']=4, ['-']=4, ['*']=5, ['/']=5,
+  ['||']=4, ['+']=5, ['-']=5, ['*']=6, ['/']=6,
 }
 
 -- Expand explicit OF variable lists and numbered ranges before resolving

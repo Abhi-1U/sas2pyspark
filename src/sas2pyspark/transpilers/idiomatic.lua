@@ -100,7 +100,8 @@ local function stack(node,ctx,refs)
     local filter=scan.kind=='Filter' and scan.condition
     if filter then scan=scan.input end
     if scan.kind~='Scan' then return end
-    local frame=py.scan(ctx,scan,table_name(ctx,scan.dataset))
+    -- align_column_schema handles declared dates after an unfiltered SET scan.
+    local frame=py.scan(ctx,scan,table_name(ctx,scan.dataset),{align_dates=not filter and not scan.slice})
     if not frame then return end
     local input,selected,widths={},{},{}
     local project_input=not scan.full_width

@@ -816,6 +816,7 @@ local function repeatable_expression(e)
 end
 
 local function independent_loop(loop, outer)
+  if loop.guard then return false end
   local function safe(expression, forbidden)
     return walk_expression(expression,function(e)
       return repeatable_expression(e) and not (e.version_id and forbidden[version(e.version_id)])
@@ -1052,13 +1053,17 @@ local function loop_field(d,alias,key)
 end
 
 -- Build the per-observation PDV fold once for both Spark emitters.
+local function loop_type(typ)
+  if typ.semantic_kind=='digest' then return 'BINARY' end
+  return typ.kind=='character' and 'STRING' or 'DOUBLE'
+end
+
 local function counted_loop_expression(p,n,base)
   local d,plan=p.dialect,n.plan
   local runtime=require('sas2pyspark.dialects.spark_runtime')
   local function native(expression)
     return walk_expression(expression,function(e)
-      if e.kind~='call' or not runtime.specs[e.function_id] or runtime.native[e.function_id] or
-          e.resolved_signature and e.resolved_signature.character_native then return true end
+      if e.kind~='call' or not runtime.specs[e.function_id] or runtime.inline_call(e) then return true end
       if p.ctx.options and p.ctx.options.spark_fidelity=='idiomatic' and
           p.ctx.options.spark_output_policy~='replace' and
           require('sas2pyspark.transpilers.column_capabilities').column_fold(e) then
@@ -1106,7 +1111,7 @@ local function counted_loop_expression(p,n,base)
       key='state_'..lower(f.final.name):gsub('[^a-z0-9_]','_')..'_'..i
     end
     keys[i],snapshot_keys[i]=key,key
-    types[i]=key..':'..(f.final.type.kind=='character' and 'STRING' or 'DOUBLE')
+    types[i]=key..':'..loop_type(f.final.type)
     slots[lower(f.final.name)]=i
     local sql=p:ref(base,f.initial.version_id,n)
     if not sql then return nil end
@@ -1204,7 +1209,14 @@ local function counted_loop_expression(p,n,base)
     if not body then return nil end
     local state='AGGREGATE('..seq..', '..struct(keys,seed)..', ('..quoted(acc)..', '..
       quoted(item)..') -> '..body..')'
-    return bind(struct(bound_keys,bound_values),bound_alias,state)
+    local result=bind(struct(bound_keys,bound_values),bound_alias,state)
+    if loop.guard then
+      local guard=p:predicate(loop.guard,parent_scope,n)
+      if not guard then return nil end
+      -- A skipped loop leaves even the index and pending OUTPUT rows untouched.
+      result='CASE WHEN '..guard..' THEN '..result..' ELSE '..struct(keys,incoming)..' END'
+    end
+    return result
   end
   return fold(plan,initial,{bindings=base.bindings}),snapshot_keys
 end
@@ -1992,6 +2004,29 @@ local function stage_merge(p,graph,groups)
     cleanup={sql='DROP TABLE '..quoted..';',kind='stage_drop',source_span=sp}}
 end
 
+-- Branches can emit different numbers of rows. Keep each guarded loop's
+-- snapshots on the shared row until all branches have been evaluated.
+local function branch_outputs(graph)
+  local source,loops,seen=nil,{},false
+  for _,root in ipairs(graph.roots) do
+    if root.kind~='Emit' or root.input.kind~='Project' then return end
+    local node=root.input.input
+    if node.kind=='LoopRows' then
+      node=node.input
+      if root.guard or not node.plan.guard or node.plan.output_count~=1 then return end
+      loops[node]=true
+      seen=true
+    end
+    local prior=node
+    while source and prior~=source and (prior.kind=='Compute' or prior.kind=='CountedLoop') do
+      prior=prior.input
+    end
+    if source and prior~=source then return end
+    source=node
+  end
+  if seen then return source,loops end
+end
+
 -- A graph is either emitted in full here or left to the SQL emitter.
 function M.dataframe(graph, ctx, tables)
   if #graph.roots==0 or #tables==0 or ctx.options.spark_output_policy=='replace' then return end
@@ -2000,7 +2035,12 @@ function M.dataframe(graph, ctx, tables)
   if root.kind~='Emit' or project.kind~='Project' or
       project.phase~='final_output' then return end
   local source,outputs,loop_sites=project.input
-  if root.guard or #graph.roots>1 or #tables>1 then
+  local branches
+  if #graph.roots>1 and #tables==1 then
+    local shared,loops=branch_outputs(graph)
+    if shared then source,branches=shared,loops end
+  end
+  if not branches and (root.guard or #graph.roots>1 or #tables>1) then
     if ctx.options.spark_fidelity~='idiomatic' then return end
     source,outputs=require('sas2pyspark.ir.idiomatic').snapshots(graph,tables)
     if not source then
@@ -2028,7 +2068,7 @@ function M.dataframe(graph, ctx, tables)
   local clean=ctx.options.spark_code_style=='clean'
   local delta=ctx.options.spark_profile=='minio-delta'
   p.native_names=ctx.options.spark_fidelity=='idiomatic'
-  local required=p.native_names and not outputs and require('sas2pyspark.ir.idiomatic').required(project)
+  local required=p.native_names and not outputs and not branches and require('sas2pyspark.ir.idiomatic').required(project)
   local column_builder=(delta or ctx.options.native_columns) and clean and require('sas2pyspark.transpilers.dataframe_expressions')
   local unsupported=false
   local lines={}
@@ -2210,7 +2250,7 @@ function M.dataframe(graph, ctx, tables)
   end
   local function counted_rows(loop,rows,state)
     local plan=loop.plan
-    if not column_builder or #plan.body==0 then return end
+    if not column_builder or plan.guard or #plan.body==0 then return end
     if rows then
       local output=plan.body[#plan.body]
       if plan.output_count~=1 or output.site~=rows.site or output.guard then return end
@@ -2299,7 +2339,7 @@ function M.dataframe(graph, ctx, tables)
       if name then return col(name) end
     end
     local function field(value,key) return value..'['..py_literal(key)..']' end
-    local function dtype(typ) return typ.kind=='character' and 'string' or 'double' end
+    local function dtype(typ) return loop_type(typ):lower() end
     local function typed(value,typ) return '('..value..').cast("'..dtype(typ)..'")' end
     for i,entry in ipairs(plan.fields) do
       local key='field_'..i
@@ -2332,16 +2372,18 @@ function M.dataframe(graph, ctx, tables)
       refs[version(body_plan.index.version_id)]=item
       for i,op in ipairs(body_plan.body) do
         if op.site then
+          -- Bind the state once. Reusing the full update expression for
+          -- every field in OUTPUT can exhaust Spark's planner heap.
           local fields={'F.lit('..op.site..').alias("site")'}
-          for j,slot in ipairs(keys) do fields[j+1]=field('updated',slot)..'.alias('..py_literal(slot)..')' end
-          local rows=field('updated','snapshots')
+          for j,slot in ipairs(keys) do fields[j+1]=field('snapshot',slot)..'.alias('..py_literal(slot)..')' end
+          local rows=field('snapshot','snapshots')
           local append='F.concat('..rows..', F.array('..call('F.struct',fields)..'))'
           if op.guard then
             local test=column_builder.predicate(op.guard,ctx,resolve)
             if not test then return end
             append='F.when('..test..', '..append..').otherwise('..rows..')'
           end
-          body[#body+1]='updated = updated.withField("snapshots", '..append..')'
+          body[#body+1]='updated = F.transform(F.array(updated), lambda snapshot: snapshot.withField("snapshots", '..append..'))[0]'
         elseif op.loop then
           local value=fold(op.loop,'updated',resolve,body,name..'_'..i)
           if not value then return end
@@ -2367,7 +2409,13 @@ function M.dataframe(graph, ctx, tables)
       body[#body+1]='return updated'
       definitions[#definitions+1]='def '..name..'('..old..', '..item..'):\n    '..table.concat(body,'\n'):gsub('\n','\n    ')
       args[4],args[5],args[6]=seed,name,py_literal(key)
-      return call('SAS.do_fold',args)
+      local result=call('SAS.do_fold',args)
+      if body_plan.guard then
+        local test=column_builder.predicate(body_plan.guard,ctx,parent)
+        if not test then return end
+        result=call('F.when',{test,result})..'.otherwise('..seed..')'
+      end
+      return result
     end
     local definitions={}
     local value=fold(plan,call('F.struct',initial),lookup,definitions,'advance_'..(sequence+1))
@@ -2507,6 +2555,9 @@ function M.dataframe(graph, ctx, tables)
       if counted_rows(loop,snapshots and n or nil,state) then return state end
       local folded,fields=dataframe_fold(loop,state)
       if folded then
+        if branches and branches[loop] then
+          branches[loop]={array=col(folded)..'["snapshots"]',keys=fields}
+        end
         if snapshots then
           local row=p:unique('do_row')
           transform('expanded',loop_rows(current,folded,n.site,row))
@@ -2524,6 +2575,9 @@ function M.dataframe(graph, ctx, tables)
       if not expr then return end
       local result=p:unique('do_result')
       with_column(result,expr)
+      if branches and branches[loop] then
+        branches[loop]={array=col(result)..'["rows1"]',keys=keys}
+      end
       if snapshots then
         local row=p:unique('do_row')
         local array=loop_field(d,result,'rows'..n.site)
@@ -2687,6 +2741,47 @@ function M.dataframe(graph, ctx, tables)
     local value=col(name)
     if not native_inputs[c.version_id] then value=value..'.cast('..py_literal(output.spark_type:lower())..')' end
     return value..'.alias('..python.identifier(ctx.macro_parameters,'columns',output.name)..')'
+  end
+  if branches then
+    local arrays={}
+    for _,emit in ipairs(graph.roots) do
+      local rows=emit.input.input
+      local loop=rows.kind=='LoopRows' and branches[rows.input]
+      local refs,fields={},{}
+      if loop then
+        for i,c in ipairs(rows.columns) do refs[c.version_id]=loop.keys[i] end
+      end
+      for i,c in ipairs(emit.input.columns) do
+        local key=refs[c.version_id]
+        local output=tables[1].columns[i]
+        fields[i]=key and 'row['..py_literal(key)..'].alias('..py_literal(output.name)..')'
+          or native_field(c,output)
+        if not fields[i] then return end
+      end
+      local snapshot=call('F.struct',fields)
+      if loop then
+        arrays[#arrays+1]=call('F.transform',{loop.array,'lambda row: '..snapshot})
+      else
+        if emit.guard then
+          local test=p.native_names and column_builder and column_builder.predicate(emit.guard,ctx,function(c)
+            local name=state.bindings[version(c.version_id)]
+            if name then return col(name) end
+          end)
+          if not test then
+            local sql=p:predicate(emit.guard,state,emit)
+            if not sql then return end
+            test=call('F.expr',{expression(sql)})
+          end
+          snapshot=call('F.when',{test,snapshot})
+        end
+        arrays[#arrays+1]=call('F.array',{snapshot})
+      end
+    end
+    if unsupported then return end
+    local rows=call('F.filter',{call('F.concat',arrays),'lambda row: row.isNotNull()'})
+    transform('snapshots',call(current..'.select',{call('F.explode',{rows})..'.alias("snapshot")'})..'.select("snapshot.*")')
+    add(python.write(ctx,current,root.target.name,table_name(d,root.target.name)))
+    return lines,current
   end
   if outputs then
     local function resolve(node)

@@ -218,9 +218,13 @@ holiday names and Easter use the scalar calendar implementation.
 
 Counted DO loops use the same function checks as the warning generator.
 For example, `PROPCASE`, `COUNTC`, simple `FINDW`, `WEEK` and literal
-`PRXMATCH` can run inside a Spark fold. A Python-dependent call in a fold
-produces `SPARK-DO-UDF`. A macro supplying a literal interval is a driver
-parameter, while an interval read from a column can require Python.
+`PRXMATCH` can run inside a Spark fold. Spark cannot evaluate a Python UDF
+inside a higher-order lambda. For eligible deterministic calls such as
+`gamma(amount)`, the compiler computes a temporary column before the loop
+when the arguments are constant or unchanged input columns. If the call
+needs Python and reads the index or a changing value, such as `gamma(i)`,
+the compiler reports `SPARK-DO-UDF`. A macro supplying a literal interval
+is a driver parameter, while an interval read from a column can require Python.
 
 Raw digest keys stay binary through PROC FREQ, PROC SORT and positional
 UNION operations. Grouped expressions that reuse a BY key name receive a
@@ -790,6 +794,29 @@ Spark must supply the same column names, order and types, including DOUBLE
 for SAS numeric and STRING for character. Single-input steps trust this contract without checking it.
 Unexpected columns can flow through to outputs.
 
+For DATA steps, the compiler checks the physical Spark type of numeric SET
+columns declared as dates or used directly in `YEAR`, `MONTH`, `DAY`, `QTR`,
+`WEEKDAY` or the date arguments of `INTCK` and `INTNX` with a known calendar
+interval. For example,
+
+```sas
+data report;
+    set orders;
+    format year_month yymmn6.;
+    year_month = mdy(month(order_date),10,year(order_date));
+run;
+```
+
+In both fidelity modes, numeric SAS day counts pass through unchanged.
+Spark dates and timestamps become days since 1960-01-01, using the Spark
+session time zone for timestamps with an instant. This also changes the
+carried-through numeric `order_date` column. For a physical string in a SAS
+numeric date column, use ISO dates or ISO date-time text, `20260115`,
+`15JAN2026` or a SAS day count like `24121`. Blank and unparseable values
+produce missing dates. For a SAS character column, the compiler applies
+`ANYDTDTE32.` inside the date function and retains the original text.
+Use an explicit INPUT informat for ambiguous date strings.
+
 Simple DATA steps reuse the input DataFrame or apply `withColumn` or
 `withColumns` for changed fields. Explicit subsets and renames keep a
 projection. Eligible PROC SQL queries preserve wildcards such as `t1.*`.
@@ -1086,6 +1113,33 @@ after the loop. For independent nested loops, each output query evaluates the
 bounds on the path to its own OUTPUT site. If a later path has invalid bounds,
 an earlier output table may already exist.
 
+A counted loop may follow THEN or ELSE directly, appear inside a DO group,
+or run inside another loop with a different index. The compiler evaluates
+the IF condition before running the branch. A skipped loop preserves the
+previous index and values, skips bound evaluation and produces no snapshots.
+Plain DO groups can also nest inside branches and loops. Declarations such
+as LENGTH, FORMAT, INFORMAT, LABEL, KEEP, DROP and RENAME apply to the
+whole DATA step even when they appear in a branch that never executes.
+
+This example writes one observation for each calendar month of a warranty.
+Missing dates skip the loop. A start and end in the same month produce one row.
+
+```sas
+data work.warranty_months;
+  set work.warranties;
+  if not missing(warranty_start_date) and not missing(warranty_end_date) then do;
+    do i = 0 to intck('month', warranty_start_date, warranty_end_date);
+      monthdays = day(intnx('month', warranty_start_date, i, 'end'));
+      output;
+    end;
+  end;
+run;
+```
+
+Using `0` instead of `i` in INTNX always returns the end of the starting
+month. With no explicit OUTPUT anywhere in the step, SAS writes one final
+observation per input row that reaches the end of the step.
+
 Loop bounds must be exact integers with magnitude up to 9,007,199,254,740,991.
 Spark raises an execution error for invalid dynamic bounds or a zero step.
 WHILE/UNTIL, list ranges, LEAVE/CONTINUE and changes to an active loop index
@@ -1333,8 +1387,36 @@ CONSTANT calls are resolved on the driver. Multibyte KSUBSTR, KINDEX,
 KINDEXC, KVERIFY, and supported literal KSCAN and KCOMPRESS options use
 Spark string operations. Rate solving in IRR and other specialized functions
 still uses the existing scalar kernels. Unsupported constructs such as
-DO WHILE, conditional LAG, and cross-observation writes to temporary arrays
+DO WHILE, conditional LAG/DIF, and cross-observation writes to temporary arrays
 retain their compiler diagnostics.
+
+#### Functions in DATA-step IF/ELSE
+
+Use numeric functions directly in conditions or compare character results
+to text. In idiomatic mode a comparison assigned in either arm becomes a
+numeric 1 or 0. A numeric PRXPARSE handle can supply captures from a direct
+PRXMATCH test or an adjacent match assignment. Use the same handle and source
+for PRXPOSN. A match made inside one arm cannot supply captures after END or
+in the other arm.
+
+```sas
+re = prxparse('/([a-z]+)([0-9]+)/');
+if prxmatch(re, code) > 0 then do;
+    digits = prxposn(re, 2, code);
+    last_group = prxparen(re);
+end;
+```
+
+Keep LAG and DIF calls unconditional. Moving a conditional call outside the
+branch changes which observations enter its queue. Conditional assignments
+such as `if flag then id=input(id,8.);` also require review when the function
+would change the destination type. Use a separate, correctly typed variable.
+
+Run `lua tests/integration/if_functions.lua` to check five branch patterns,
+four counted-loop patterns and calls with changing arguments in both modes.
+In the Spark environment, run `python tests/integration/spark_if_functions.py`
+and `python tests/integration/spark_counted_do.py` to check representative
+values, branch selection and output rows.
 
 #### PROC RANK on Spark–Delta
 
@@ -1557,8 +1639,50 @@ required row limits explicitly and use `--yearcutoff` for two-digit years.
 PySpark skips SAS `LIBNAME` statements before macro substitution, including
 those inside macro bodies. Paths and connection options in these statements
 do not need to resolve. A reference such as `set sales.orders;` still reads
-the Spark catalog table `sales.orders`. Macro references in table names and
-other executable statements must still resolve.
+the Spark catalog table `sales.orders`. The compiler still needs to resolve
+the structure of the SAS program, including table names.
+
+#### Review unsupported macro calls in PySpark
+
+Both PySpark modes emit a `MACRO-STUB` warning for an unknown macro call or
+an unsupported function such as `%sysfunc(today())`. No flag is required.
+When the rest of the program is valid, conversion continues. Search the
+generated Python for `# WARNING MACRO-STUB`. Calls to the same function
+share one editable definition. Each invocation in `run()` includes the
+original SAS call and line number in a comment.
+
+```sas
+%let cutoff=%sysfunc(today());
+%audit(stage=started);
+data want;
+    set src;
+    if order_date >= &cutoff.;
+run;
+```
+
+Implement `stub_sysfunc_today(spark, *args)` to return a SAS day number
+and `stub_macro_audit(spark, *args)` to perform the audit. Arguments
+arrive as expanded SAS text in source order, including `"stage=started"`.
+These are driver calls. A statement call inside a DATA step runs before
+the step. If the original macro generated row-level SAS code, integrate
+that logic into the corresponding DataFrame transformation.
+
+An unimplemented function raises `NotImplementedError` when reached.
+Earlier steps may already have written data. Complete the functions before
+running the job. Review the arguments and source comments for secrets
+before sharing it.
+
+Bare scalar uses are numeric. Double-quoted references use text. When a
+character width must be inferred, the compiler budgets 200 bytes per
+unresolved value. Specify `LENGTH` to set the destination width explicitly.
+An unresolved value cannot choose a macro `%IF` branch, set macro `%DO`
+bounds or supply an identifier. These cases still need compile-time values.
+Malformed calls, undefined variables and unrelated errors retain diagnostics.
+
+For batch migrations, `result.ok` indicates conversion completed.
+Jobs with stubs have `result.sql.authoritative=false`,
+`result.sql.requires_python=true` and a `result.sql.macro_stubs` list.
+SQL-only output cannot carry Python placeholders.
 
 #### Keep %LET values in generated PySpark
 
@@ -1817,6 +1941,31 @@ Use comma-separated arguments. [SAS PROC SQL summary functions](https://support.
 
 ### Character functions, formats, and informats
 
+DATA steps and PROC SQL support `||` for concatenation. Stored character
+variables retain their SAS byte widths, including trailing blanks. Use
+`strip(code) || suffix` to remove leading and trailing spaces from the
+first operand. Arithmetic binds more tightly than concatenation, which
+binds more tightly than comparisons.
+
+Numeric inputs to `COMPRESS` and `||` use BEST12. conversion, including a
+period for numeric missing values. A SAS date stores a day count and a
+datetime stores a second count. Use PUT to select a display format.
+
+```sas
+data report;
+  set orders;
+  year_text = compress(year(order_date));
+  period = compress(year(order_date) || '-' || put(month(order_date), z2.));
+  date_text = compress(put(order_date, date9.));
+  stamp = compress(put(created_at, datetime20.),, 'kd');
+run;
+```
+
+For 29 February 2024, the first three expressions yield `2024`, `2024-02`
+and `29FEB2024`. The last expression keeps digits from the formatted
+timestamp. Use `datepart(created_at)` to extract a date before calling YEAR
+or MONTH on a datetime.
+
 The Spark SQL target implements SCAN, SUBSTR on the right-hand side, COMPRESS,
 CATX, INDEX, and PRXMATCH in DATA steps and PROC SQL. Its SCAN and COMPRESS
 support a subset of SAS modifiers with constant character lists. Its CATX
@@ -1890,6 +2039,18 @@ The Delta comparison suite checks that both copies agree.
 | Time output | TIME widths 2–20 and DATETIME widths 16–40. Fractional seconds need room for the decimal point and requested precision. SAS values represent seconds, with DATETIME measured from 1960-01-01. |
 | Character output | Character widths, $CHAR, $UPCASE and $HEX. |
 | Input | Numeric widths, BEST, COMMA, COMMAX, DOLLAR, PERCENT, character widths, calendar dates including MONYY, TIME, DATETIME and common ANYDTDTE forms. |
+
+Both strict and idiomatic PySpark support `YYMMN4.` and `YYMMN6.` for output.
+A FORMAT statement records display metadata. Spark shows the underlying
+numeric SAS date unless you request a formatted string.
+
+```sas
+format year_month yymmn6.;
+year_month = mdy(01,15,2026);          /* 24121 days since 01JAN1960 */
+month_text = vvalue(year_month);       /* "202601" */
+```
+
+`put(year_month, yymmn6.)` returns the same text without requiring a FORMAT statement.
 
 Idiomatic PySpark additionally accepts `B8601DA8.` for both INPUT and PUT.
 Additional PUT formats include `YEAR2.`, `YEAR4.`, `JULIAN5.`, `JULIAN7.`,

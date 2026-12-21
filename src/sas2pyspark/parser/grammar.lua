@@ -393,7 +393,7 @@ function G.parse(source, opts)
     opts and opts.retain_macros,opts and opts.dialect=='pyspark',opts and opts.spark_fidelity=='idiomatic')
   if not expanded then return nil,issues end
   local ast,diagnostics=parse_program(expanded,opts)
-  if preserve then macro.bind_values(ast,map,expanded) end
+  if preserve or map.stubs then macro.bind_values(ast,map,expanded) end
   if map.lets then ast.lets=macro.retained(ast,map,expanded,opts.spark_schema) end
   local runtime_diagnostics={}
   macro.bind_runtime_references(ast,map,source,runtime_diagnostics)
@@ -403,6 +403,10 @@ function G.parse(source, opts)
     ast.span=span(source,1,#source+1)
     ast.source_map=map
     ast.expanded_source=expanded
+  end
+  if map.stubs then
+    ast.macro_stubs=map.stubs
+    macro.stub_diagnostics(map,source,diagnostics)
   end
   append(diagnostics,runtime_diagnostics)
   return ast,diagnostics

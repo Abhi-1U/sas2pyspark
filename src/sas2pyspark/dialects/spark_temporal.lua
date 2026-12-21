@@ -137,16 +137,20 @@ local function interval(args, resolved, node, clean)
   return 'CASE WHEN '..check..' THEN '..result..' END'
 end
 
+function M.parse_interval(arg,input)
+  local spec,issues=intervals.parse(arg,input)
+  if spec or issues then return spec,issues end
+  return date.parse_interval_spec(arg)
+end
+
+local deterministic={YEAR=true,MONTH=true,DAY=true,WEEKDAY=true,MDY=true,
+  DATEPART=true,TIMEPART=true,DHMS=true}
+
 function M.resolve(name,args,source)
   if date.lookup(name) then
-    local function parse_interval(arg,input)
-      local spec,issues=intervals.parse(arg,input)
-      if spec or issues then return spec,issues end
-      return date.parse_interval_spec(arg)
-    end
-    local resolved,issues=date.resolve(name,args,{call=source,parse_interval_spec=parse_interval})
+    local resolved,issues=date.resolve(name,args,{call=source,parse_interval_spec=M.parse_interval})
     if resolved then
-      resolved.replay_safe=name=='DAY' or name=='WEEKDAY' or
+      resolved.replay_safe=deterministic[name] or
         ((name=='INTNX' or name=='INTCK') and resolved.interval.family=='date')
     end
     return resolved,issues
@@ -161,7 +165,7 @@ function M.resolve(name,args,source)
       return nil,{{code='FUNC-DATE-012',message=name..' requires numeric arguments'}}
     end
   end
-  return {function_id=name,result_type=(name=='TIME' or name=='HMS') and 'time' or 'integer'}
+  return {function_id=name,replay_safe=name~='TIME',result_type=(name=='TIME' or name=='HMS') and 'time' or 'integer'}
 end
 
 local function render(args,node,ctx)

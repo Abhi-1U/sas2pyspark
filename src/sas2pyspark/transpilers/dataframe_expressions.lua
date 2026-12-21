@@ -429,6 +429,17 @@ emit=function(node,ctx,resolve)
       table.remove(args)
       for i,value in ipairs(args) do args[i]='F.rtrim(F.coalesce('..value..', F.lit("")))' end
       return python.call('F.get',{'F.sort_array('..python.call('F.array',args)..')',constant})
+    elseif id=='SAS_CONCAT' then
+      local args=args_of(node.args,ctx,resolve)
+      if not args then return end
+      for i,value in ipairs(args) do
+        local arg=node.args[i]
+        local formatted=arg.function_id=='PUT' and arg.resolved_signature.family=='BEST'
+        if not formatted and arg.kind~='literal' and arg.function_id~='SAS_CHAR_PAD' and arg.function_id~='SAS_CONCAT' then
+          args[i]='F.coalesce('..value..', F.lit(""))'
+        end
+      end
+      return python.call('F.concat',args)
     elseif id=='SAS_PUT_LIST' then
       local args=args_of(node.args,ctx,resolve)
       if not args then return end

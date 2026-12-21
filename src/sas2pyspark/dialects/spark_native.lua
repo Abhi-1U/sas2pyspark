@@ -28,6 +28,9 @@ local function num(v) return 'CAST('..v..' AS DOUBLE)' end
 for name,fn in pairs{STRIP='TRIM',TRIMN='RTRIM',UPCASE='UPPER',LOWCASE='LOWER'} do
   M[name]=function(a) return fn..'('..text(a[1])..')' end
 end
+function M.SAS_CONCAT(a)
+  return 'CONCAT('..text(a[1])..', '..text(a[2])..')'
+end
 function M.TRIM(a) return "COALESCE(NULLIF("..M.TRIMN(a)..", ''), ' ')" end
 function M.COMPBL(a) return "REGEXP_REPLACE("..text(a[1])..", ' +', ' ')" end
 function M.LENGTHN(a) return 'OCTET_LENGTH('..M.TRIMN(a)..')' end
@@ -162,8 +165,15 @@ function M.SAS_CAT_NUMBER(a,node)
   return M.SAS_BEST(a,{resolved_signature={width=12, integral=node and (node.type or node.value_type).integral}})
 end
 
+local calendar_parts={YEAR=true,MONTH=true,DAY=true,WEEKDAY=true,HOUR=true,MINUTE=true}
 function M.SAS_BEST(a,node)
   local w=node.resolved_signature.width
+  -- Calendar components always fit BEST12. Avoid repeating a nested date
+  -- expression in every decimal and scientific notation branch.
+  local input=node.args and node.args[1]
+  if w==12 and input and input.kind=='call' and calendar_parts[input.function_id or input.name] then
+    return "COALESCE(CAST(CAST("..a[1].." AS BIGINT) AS STRING), '.')"
+  end
   local x=num(a[1])
   local places="GREATEST(0, "..(w-1).." - LENGTH(CAST(TRY_CAST("..x.." AS BIGINT) AS STRING)) - IF("..x.." BETWEEN -1D AND 0D AND "..x.." <> -1D AND "..x.." <> 0D,1,0))"
   local fixed="REGEXP_REPLACE(FORMAT_STRING(CONCAT('%.', CAST("..places.." AS STRING), 'f'), "..x..

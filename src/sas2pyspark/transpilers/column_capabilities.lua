@@ -129,10 +129,25 @@ for id in ([[
   PROPCASE KPROPCASE TRANSLATE KTRANSLATE REPEAT VERIFY INDEXC INDEXW
   FINDC FINDW COUNT COUNTC WEEK YYQ NWKDOM JULDATE JULDATE7 DATEJUL
   DATDIF YRDIF HOLIDAY PRXMATCH PRXCHANGE CAT CATS CATT CATX
+  LEFT RIGHT REVERSE FIND KLEFT KRIGHT KLENGTH KLENGTHB KINDEX KINDEXC KVERIFY
+  KUPCASE KLOWCASE KTRIM KTRIMN KSTRIP KTRANWRD KSUBSTR KSCAN KCOMPRESS
+  DIVIDE FUZZ COMPFUZZ COMPOUND NPV
 ]]):gmatch('%S+') do foldable[id]=true end
 
 function M.column_fold(node)
-  return foldable[node.function_id] and not M.requires_python(node)
+  local id=node.function_id
+  if id:match('^ANY') or id:match('^NOT') then return true end
+  if id=='KCOUNTW' then return not M.requires_python(node,'countw') end
+  if id=='CONSTANT' then
+    for _,arg in ipairs(node.args) do
+      if arg.kind~='literal' or arg.macro_parts then return false end
+    end
+    return true
+  end
+  if id=='MORT' or id=='SAVING' then
+    return node.args[3].kind=='literal' and not node.args[3].macro_parts
+  end
+  return foldable[id] and not M.requires_python(node)
 end
 
 return M

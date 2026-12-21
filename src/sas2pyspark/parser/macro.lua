@@ -103,9 +103,9 @@ local function arithmetic(s,p,fail)
   return value
 end
 
-function M.expand(source,preserve_values,preserve_lists,retain,skip_config,sql_run)
+function M.expand(source,preserve_values,preserve_lists,retain,pyspark,sql_run)
   if not source:find('[&%%][%a_&]') and not (sql_run and source:find('%%%s+[Ll][Ee][Tt]%s')) and not source:find(':',1,true)
-      and not (skip_config and (source:find(libname) or source:find(options_stmt))) then return source,{} end
+      and not (pyspark and (source:find(libname) or source:find(options_stmt))) then return source,{} end
   local locate=span.index(source)
   local n=#source
   local function fail(pos,message)
@@ -229,7 +229,7 @@ function M.expand(source,preserve_values,preserve_lists,retain,skip_config,sql_r
       end
       local q=opaque(source,p)
       local config_end,arg_start
-      if skip_config and beginning and (c=='o' or c=='O' or not sql and (c=='l' or c=='L')) then
+      if pyspark and beginning and (c=='o' or c=='O' or not sql and (c=='l' or c=='L')) then
         config_end,arg_start=configuration_statement(p)
       end
       if config_end then
@@ -254,7 +254,13 @@ function M.expand(source,preserve_values,preserve_lists,retain,skip_config,sql_r
         if functions[name] then
           if source:sub(opening,opening)~='(' then fail(p,'Expected parentheses after %'..word) end
           local _,after=arguments(source,opening,1)
-          p,beginning=after,false
+          local delimiter=space(source,after)
+          if pyspark and beginning and source:sub(delimiter,delimiter)==';' then
+            copy(p)
+            nodes[#nodes+1]={kind='BUILTIN_STATEMENT',p=p,after=after,delimiter=delimiter}
+            if single then return nodes,delimiter+1 end
+            p,mark=delimiter+1,delimiter+1
+          else p,beginning=after,false end
         else
           copy(p)
           local after,node
@@ -266,9 +272,16 @@ function M.expand(source,preserve_values,preserve_lists,retain,skip_config,sql_r
               params,after=arguments(source,opening,1)
               if #params==1 and params[1].text=='' then params={} end
             end
-            node={kind='CALL',p=p,name=name,params=params}
+            node={kind='CALL',p=p,name=name,params=params,after=after,statement=beginning,
+              parentheses=source:sub(opening,opening)=='('}
             local delimiter=space(source,after)
-            if beginning and source:sub(delimiter,delimiter)==';' then after=delimiter+1 end
+            node.terminated=source:sub(delimiter,delimiter)==';'
+            -- A zero-argument subcall may end immediately before %MEND,
+            -- another macro, or the next DATA/PROC step without a semicolon.
+            local following=source:match('^('..identifier..')',delimiter)
+            node.bare_call=beginning and (delimiter>n or source:sub(delimiter,delimiter)=='%' or
+              following and (following:upper()=='DATA' or following:upper()=='PROC'))
+            if beginning and node.terminated then after=delimiter+1 end
           end
           nodes[#nodes+1]=node
           if single and (beginning or directives[name]) then return nodes,after end
@@ -307,6 +320,7 @@ function M.expand(source,preserve_values,preserve_lists,retain,skip_config,sql_r
     scope[key]=value
     if not preserve_values then return end
     bindings[scope]=bindings[scope] or {}
+    if type(value)=='table' then bindings[scope][key]=nil;return end
     bindings[scope][key]={base=(prefix or '')..key:lower(),text=value}
   end
   local function binding(env,key)
@@ -340,18 +354,50 @@ function M.expand(source,preserve_values,preserve_lists,retain,skip_config,sql_r
     chunks[#chunks+1]=s
     size=size+#s
   end
+  -- Deferred macro results are fragments, never text to evaluate in %IF,
+  -- %DO or a subsequent builtin. Keep each call once in expansion order,
+  -- even when its result is forwarded through several local scopes.
+  local deferred_bytes=0
+  local function defer(name,values,p,after,statement,sysfunc)
+    deferred_bytes=deferred_bytes+after-p
+    for _,arg in ipairs(values) do
+      for _,part in ipairs(type(arg)=='string' and {arg} or arg.parts) do
+        deferred_bytes=deferred_bytes+(type(part)=='string' and #part or 1)
+      end
+    end
+    if deferred_bytes>math.max(8*1024*1024,n) then fail(p,'Macro stubs exceed the output size limit') end
+    map.stubs=map.stubs or {}
+    local id=#map.stubs+1
+    local label=sysfunc and '%sysfunc('..name..')' or '%'..name
+    map.stubs[id]={name=(sysfunc and 'stub_sysfunc_' or 'stub_macro_')..name:lower(),
+      label=label,args=values,statement=statement,position=size+1,
+      source=source:sub(p,after-1),span=locate(p,after)}
+    return {parts={{stub=id}}}
+  end
+  local function emit_deferred(value,p,after)
+    for _,part in ipairs(value.parts) do
+      if type(part)=='string' then emit(part,p,after,false)
+      else
+        -- A numeric token lets the parser recognize both bare and quoted
+        -- references. bind_values must verify every token before lowering.
+        emit('1',p,after,false)
+        map[#map].macro_value={stub=part.stub,name='stub_'..part.stub,text='1'}
+      end
+    end
+  end
   local function words(text,chars,p)
     if not chars or chars=='' then chars=scan_delimiters end
     if chars:find('[\128-\255]') then fail(p,'Macro word functions require ASCII delimiters') end
     return text:gmatch('[^'..chars:gsub('(%W)','%%%1')..']+')
   end
-  local function sysfunc(text,p)
+  local function sysfunc(text,p,format,allow_stub,finish)
     local name,opening=text:match('^%s*('..identifier..')%s*()%(')
     if not name then fail(p,'Expected %sysfunc(function(arguments))') end
     local args,after=arguments(text,opening,p)
     if trim(text:sub(after))~='' then fail(p,'Unexpected text in %sysfunc') end
     name=name:upper()
-    if name=='MDY' and #args==3 then
+    if format and not allow_stub then fail(p,'Invalid argument count for %sysfunc') end
+    if not format and name=='MDY' and #args==3 then
       local function component(arg)
         local _,unquoted=arg.text:match([[^(['"])(.-)%1$]])
         return integer(unquoted or arg.text)
@@ -360,25 +406,63 @@ function M.expand(source,preserve_values,preserve_lists,retain,skip_config,sql_r
       if not y or y<1000 or y>9999 then fail(p,'%sysfunc MDY requires a four-digit year') end
       local days=literals.sas_date_to_days(y,m,d)
       return days and tostring(days) or '.'
-    elseif name=='PUTN' and #args==2 and args[2].text:lower()=='date9.' then
+    elseif not format and name=='PUTN' and #args==2 and args[2].text:lower()=='date9.' then
       if args[1].text=='.' then return '.' end
       local days=integer(args[1].text)
       local y,m,d=literals.days_to_ymd(days)
       if not y or y<1000 or y>9999 then fail(p,'PUTN DATE9. requires a SAS date within the supported year range') end
       return ('%02d%s%04d'):format(d,months[m],y)
-    elseif name=='COUNTW' and #args<=2 then
+    elseif not format and name=='COUNTW' and #args<=2 then
       local count=0
       for _ in words(args[1].text,args[2] and args[2].text,p) do count=count+1 end
       return tostring(count)
     end
+    if allow_stub and not (name=='MDY' and #args~=3 or name=='PUTN' and #args<2) then
+      local values={}
+      if #args~=1 or args[1].text~='' then
+        for i,arg in ipairs(args) do values[i]=arg.text end
+      end
+      if format then values[#values+1]=format end
+      return defer(name,values,p,finish,false,true)
+    end
     fail(p,'Supported %sysfunc forms are MDY(month,day,year), PUTN(value,DATE9.), and COUNTW(text[,delimiters])')
   end
-  local function builtin(name,values,p)
+  local function builtin(name,fields,p,allow_stub,finish,resolve)
+    local values={}
+    -- Split a nested SYSFUNC before substitution so that each unresolved
+    -- argument keeps its own binding. Fully resolved calls still use the
+    -- original evaluator, including commas supplied by a macro variable.
+    local first=fields[1]
+    local fn,opening
+    if name=='SYSFUNC' and allow_stub and #fields<=2 and first.text:find('[&%%]') then
+      fn,opening=first.text:match('^('..identifier..')%s*()%(')
+    end
+    if fn then
+      local args,after=arguments(first.text,opening,first.p)
+      if trim(first.text:sub(after))~='' then fail(p,'Unexpected text in %sysfunc') end
+      local deferred=false
+      for i,arg in ipairs(args) do
+        values[i]=resolve(arg)
+        if type(values[i])=='table' then deferred=true end
+      end
+      local format=fields[2] and resolve(fields[2])
+      if deferred or type(format)=='table' then
+        if #values==1 and values[1]=='' then values={} end
+        if format then values[#values+1]=format end
+        return defer(fn:upper(),values,p,finish,false,true)
+      end
+      return sysfunc(fn..'('..table.concat(values,',')..')',p,format,allow_stub,finish)
+    end
+    for i,field in ipairs(fields) do values[i]=resolve(field) end
     local expected=name=='SCAN' and (#values==2 or #values==3) or name~='SCAN' and #values==1
+      or allow_stub and name=='SYSFUNC' and #values==2
     if not expected then fail(p,'Invalid argument count for %'..name:lower()) end
+    for _,arg in ipairs(values) do
+      if type(arg)=='table' then return defer(name,values,p,finish,false) end
+    end
     if name=='LENGTH' then return tostring(#values[1]) end
     if name=='EVAL' then return tostring(arithmetic(values[1],p,fail)) end
-    if name=='SYSFUNC' then return sysfunc(values[1],p) end
+    if name=='SYSFUNC' then return sysfunc(values[1],p,values[2],allow_stub,finish) end
     local index=arithmetic(values[2],p,fail)
     if index==0 then return '' end
     local found={}
@@ -412,10 +496,23 @@ function M.expand(source,preserve_values,preserve_lists,retain,skip_config,sql_r
   local function substitute(s,env,origin,write,depth,probe)
     depth=depth or 0
     if depth>32 then fail(origin,'Macro function nesting exceeded 32') end
-    local out,p= {},1
+    local out,p,deferred={},1,false
     local function append(value,a,b,direct)
-      if write then emit(value,origin+a-1,origin+b-1,direct)
-      else out[#out+1]=value end
+      if type(value)=='table' then
+        if not value.parts then
+          if not write then fail(origin+a-1,'A runtime macro variable cannot be used in a compile-time macro expression') end
+          emit('__sas_runtime_macro_'..value.id,origin+a-1,origin+b-1,false,'reference',value.id)
+        elseif probe then fail(origin+a-1,'Unresolved configuration value')
+        elseif write then emit_deferred(value,origin+a-1,origin+b-1)
+        else
+          deferred=true
+          for _,part in ipairs(value.parts) do
+            tick(origin+a-1)
+            out[#out+1]=part
+          end
+        end
+      elseif write then emit(value,origin+a-1,origin+b-1,direct)
+      elseif value~='' then out[#out+1]=value end
     end
     while p<=#s do
       local a=s:find('[&%%]',p)
@@ -438,36 +535,40 @@ function M.expand(source,preserve_values,preserve_lists,retain,skip_config,sql_r
         end
       else
         local word,after=command(s,a)
-        if word and functions[word:upper()] then
+        local builtin_call=word and functions[word:upper()]
+        local allow_stub=pyspark and not probe
+        local opening=word and space(s,after)
+        local has_args=word and s:sub(opening,opening)=='('
+        if builtin_call or allow_stub and has_args then
           local call_pos=origin+a-1
           tick(call_pos)
-          local first=space(s,after)
-          if s:sub(first,first)~='(' then fail(call_pos,'Expected parentheses after %'..word) end
+          if not has_args then fail(call_pos,'Expected parentheses after %'..word) end
           local fields
-          fields,b=arguments(s,first,origin)
-          local values={}
-          for i,field in ipairs(fields) do
-            values[i]=substitute(field.text,env,field.p,false,depth+1,probe)
+          fields,b=arguments(s,opening,origin)
+          local function resolve(field) return substitute(field.text,env,field.p,false,depth+1,probe) end
+          if builtin_call then value=builtin(word:upper(),fields,call_pos,allow_stub,origin+b-1,resolve)
+          else
+            local values={}
+            for i,field in ipairs(fields) do values[i]=resolve(field) end
+            if #values==1 and values[1]=='' then values={} end
+            value=defer(word:upper(),values,call_pos,origin+b-1,false)
           end
-          value=builtin(word:upper(),values,call_pos)
-          if write and preserve_lists and active_loop and active_call and word:upper()=='SCAN' then
+          if write and preserve_lists and active_loop and active_call and word:upper()=='SCAN' and type(value)=='string' then
             scan=scan_origin(s:sub(a,b-1),env,value)
           end
-        elseif word and not write and s:sub(space(s,after),space(s,after))=='(' then
+        elseif has_args and not write then
           fail(origin+a-1,'Unsupported macro function %'..word)
+        elseif word and allow_stub and not write and a==1 and after==#s+1 then
+          b=after
+          value=defer(word:upper(),{},origin,origin+b-1,false)
         end
       end
-      if type(value)=='table' then
-        if not write then fail(origin+a-1,'A runtime macro variable cannot be used in a compile-time macro expression') end
-        emit('__sas_runtime_macro_'..value.id,origin+a-1,origin+b-1,false,'reference',value.id)
-      else
-        append(value or s:sub(a,a),a,b,value==nil)
-        if ref and value~='' then map[#map].macro_value=ref end
-        if scan and value~='' then map[#map].scan=scan end
-      end
+      append(value or s:sub(a,a),a,b,value==nil)
+      if ref and value~='' then map[#map].macro_value=ref end
+      if scan and value~='' then map[#map].scan=scan end
       p=b
     end
-    return table.concat(out)
+    return deferred and {parts=out} or table.concat(out)
   end
   local operators={
     ['=']=function(a,b) return a==b end, ['^=']=function(a,b) return a~=b end,
@@ -477,6 +578,7 @@ function M.expand(source,preserve_values,preserve_lists,retain,skip_config,sql_r
   }
   local aliases={EQ='=',NE='^=',LT='<',GT='>',LE='<=',GE='>='}
   local function condition(s,p)
+    if type(s)=='table' then fail(p,'A macro stub cannot decide which SAS statements to expand') end
     s=trim(s)
     local number=integer(s)
     if number then return number~=0 end
@@ -632,6 +734,14 @@ function M.expand(source,preserve_values,preserve_lists,retain,skip_config,sql_r
       if k=='TEXT' then
         local s=source:sub(p,node.after-1)
         if node.expand then substitute(s,env,p,true) else emit(s,p,node.after,true) end
+      elseif k=='BUILTIN_STATEMENT' then
+        local value=substitute(source:sub(p,node.after-1),env,p)
+        if type(value)=='table' then
+          map.stubs[value.parts[1].stub].statement=true
+        else
+          emit(value,p,node.after,false)
+          emit(source:sub(node.after,node.delimiter),node.after,node.delimiter+1,true)
+        end
       elseif k=='LIBNAME' then library(node,env)
       elseif k=='INTO' then
         runtime_id=runtime_id+1
@@ -653,7 +763,7 @@ function M.expand(source,preserve_values,preserve_lists,retain,skip_config,sql_r
           base.structural=structural
           base.date_source=true
         end
-        if retain then
+        if retain and type(scope[key])=='string' then
           map.lets=map.lets or {}
           local item=binding(scope,key)
           retained_size=retained_size+#item.text
@@ -684,7 +794,7 @@ function M.expand(source,preserve_values,preserve_lists,retain,skip_config,sql_r
           end
           map.lets[#map.lets+1]=item
         end
-        if preserve_lists and active_loop and active_call then
+        if preserve_lists and active_loop and active_call and type(scope[key])=='string' then
           bindings[scope][key].scan=scan_origin(value,env,scope[key])
         end
       elseif k=='LOCAL' then
@@ -763,9 +873,16 @@ function M.expand(source,preserve_values,preserve_lists,retain,skip_config,sql_r
           end
         end
         definitions[name:upper()]=definition
+      elseif not definitions[node.name] then
+        if not pyspark or not (node.parentheses or node.terminated or node.bare_call) then
+          fail(p,'Unknown macro %'..node.name)
+        end
+        local values={}
+        for i,arg in ipairs(node.params) do values[i]=substitute(arg.text,env,arg.p) end
+        local value=defer(node.name,values,p,node.after,node.statement)
+        if not node.statement then emit_deferred(value,p,node.after) end
       else
         local definition=definitions[node.name]
-        if not definition then fail(p,'Unknown macro %'..node.name) end
         local scope=setmetatable({}, {__index=env})
         local position=1
         for _,argument in ipairs(node.params) do
@@ -844,6 +961,17 @@ local function stack_inputs(step,map,scans)
 end
 
 function M.bind_values(ast,map,expanded)
+  -- Record call order before source spans are remapped. Two invocations of
+  -- the same outer macro can have identical SAS line numbers.
+  if map.stubs then
+    local last=0
+    for _,unit in ipairs(ast.steps) do
+      for _,step in ipairs(unit.kind=='ProcSql' and unit.statements or {unit}) do
+        while map.stubs[last+1] and map.stubs[last+1].position<step.span.end_offset do last=last+1 end
+        step.span.stub_through=last
+      end
+    end
+  end
   local complete_calls={}
   for _,call in ipairs(map.calls or {}) do
     local first=expanded:find('%S',call.first)
@@ -924,8 +1052,9 @@ function M.bind_values(ast,map,expanded)
     if not ref or ref.expanded_start>=last then return end
     if (node.kind=='number' or node.kind=='NumericLiteral') and ref.expanded_start==first and ref.expanded_end==last then
       node.macro_parts={ref.macro_value}
+      ref.bound_stub=ref.macro_value.stub
     elseif (node.kind=='string' or node.kind=='StringLiteral') and expanded:sub(first,first)=='"' and expanded:sub(last-1,last-1)=='"' then
-      local parts,pos={},first+1
+      local parts,pos,first_ref={},first+1,lo
       while ref and ref.expanded_start<last-1 do
         if ref.expanded_start<pos or ref.expanded_end>last-1 or ref.macro_value.text:find('"',1,true) then return end
         parts[#parts+1]=expanded:sub(pos,ref.expanded_start-1):gsub('""','"')
@@ -936,6 +1065,15 @@ function M.bind_values(ast,map,expanded)
       end
       parts[#parts+1]=expanded:sub(pos,last-2):gsub('""','"')
       node.macro_parts=parts
+      for i=first_ref,lo-1 do
+        local item=refs[i].macro_value
+        if item.stub then
+          refs[i].bound_stub=item.stub
+          -- Use the usual SAS function result width until a declaration
+          -- supplies the actual destination length.
+          node.stub_width=math.min(32767,(node.stub_width or #node.value)+200-#item.text)
+        end
+      end
     end
   end
   local seen={}
@@ -955,6 +1093,24 @@ function M.bind_values(ast,map,expanded)
     for _,child in pairs(node) do visit(child) end
   end
   visit(ast)
+end
+
+function M.stub_diagnostics(map,source,diagnostics)
+  for _,part in ipairs(map) do
+    if part.macro_value and part.macro_value.stub and not part.bound_stub then
+      diagnostics[#diagnostics+1]={code='MACRO-STUB-CONTEXT',severity='error',
+        span=span.at(source,part.source_start,part.source_end),
+        message='A macro stub can supply a numeric expression or double-quoted text. Resolve structural SAS syntax before compiling.'}
+    end
+  end
+  local seen={}
+  for _,call in ipairs(map.stubs) do
+    if not seen[call.span.start_offset] then
+      diagnostics[#diagnostics+1]={code='MACRO-STUB',severity='warning',span=call.span,
+        message='Unsupported '..call.label..'. Implement '..call.name..' in the generated Python before running this job.'}
+      seen[call.span.start_offset]=true
+    end
+  end
 end
 
 -- Capture name templates before remapping offsets to the original SAS.

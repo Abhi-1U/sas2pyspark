@@ -467,7 +467,7 @@ function Parser:statement()
   if kw=='DELETE' or kw=='STOP' then
     self:take(); return node(self.src,kw=='DELETE' and 'DeleteStatement' or 'StopStatement',t.a,self:semicolon())
   end
-  if attribute_keywords[kw] then return self:attribute() end
+  if attribute_keywords[kw] and self:peek(1).v~='=' then return self:attribute() end
   if identifier(t) and (self:peek(1).v=='=' or self:peek(1).v=='+' or subscript_end[self:peek(1).v]) then
     return self:assignment(self:peek(1).v=='+')
   end

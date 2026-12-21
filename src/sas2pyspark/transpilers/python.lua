@@ -143,11 +143,56 @@ function M.input(ctx,name,quoted)
   return 'spark.table('..M.identifier(ctx.macro_parameters,'tables',name,quoted)..')'
 end
 
+-- Resolve physical Spark types once on the driver, before SAS date arithmetic.
+local date_inputs=[=[
+def _sas_date_inputs(frame, *names):
+    """Normalize Spark calendar values to days since 1960 for SAS numeric dates."""
+    fields = {name.lower(): (name, dtype) for name, dtype in frame.dtypes}
+    updates = {}
+    for name in names:
+        actual, dtype = fields[name.lower()]
+        quoted = "`" + actual.replace("`", "``") + "`"
+        value = F.col(quoted)
+        if dtype in ("date", "timestamp", "timestamp_ntz"):
+            day = value.cast("date")
+        elif dtype == "string":
+            text = F.trim(value)
+            day = F.coalesce(
+                F.when(text.rlike(r"^[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}([ T].*)?$"),
+                       F.try_to_timestamp(F.split(text, "[ T]")[0], F.lit("yyyy-M-d")).cast("date")),
+                F.when(text.rlike(r"^[0-9]{8}$"),
+                       F.try_to_timestamp(text, F.lit("yyyyMMdd")).cast("date")),
+                F.when(text.rlike(r"^[0-9]{1,2}[a-zA-Z]{3}[0-9]{4}$"),
+                       F.try_to_timestamp(text, F.lit("dMMMyyyy")).cast("date")),
+            )
+        else:
+            continue
+        days = F.datediff(day, F.lit("1960-01-01")).cast("double")
+        if dtype == "string":
+            days = F.when(text.rlike(r"^[+-]?[0-9]{1,7}([.][0-9]+)?$"),
+                          text.cast("double")).otherwise(days)
+        updates[actual] = days
+    return frame.withColumns(updates) if updates else frame
+
+]=]
+
 -- Apply input WHERE and observation bounds on physical columns, before
 -- projection or renaming. The SET count is bound once per DATA step.
 function M.scan(ctx,scan,quoted,options)
   options=options or {}
   local frame=M.input(ctx,scan.dataset,quoted)
+  local dates={frame}
+  local output=require('sas2pyspark.dialects.spark_output')
+  for _,c in ipairs(scan.columns) do
+    local kind=output.temporal_kind(c.type.semantic_kind,c.attributes or {},ctx.options.spark_fidelity)
+    if c.type.kind=='numeric' and (c.date_input or kind=='date' and not options.align_dates) then
+      dates[#dates+1]=M.literal(c.source_name or c.name)
+    end
+  end
+  if #dates>1 then
+    ctx.python_helpers.date_inputs=date_inputs
+    frame=M.call('_sas_date_inputs',dates)
+  end
   local slice=scan.slice
   if slice then
     local expressions=require('sas2pyspark.transpilers.dataframe_expressions')
@@ -436,20 +481,23 @@ def create_session() -> SparkSession:
   end
   if macros and macros.identifiers then lines[1]='import re\n'..lines[1] end
   for _,check in ipairs(checks) do lines[#lines+1]=check end
-  if #parameters>0 or append then
+  if #parameters>0 or append or macros and macros.deferred_parameters then
     local bindings=macros.parameters
     local names={}
     -- Native MDY reads the date argument directly. Only SQL fallback and
     -- parameterized helper plans need separate component bindings.
     for name,binding in pairs(bindings) do
-      if not binding.component or macros.needs_date_components then names[#names+1]=name end
+      if not binding.after_stub and (not binding.component or macros.needs_date_components) then names[#names+1]=name end
     end
     table.sort(names)
     if #names>0 then lines[#lines+1]='    sql_parameters = {' end
     for _,name in ipairs(names) do
       lines[#lines+1]='        "'..name..'": '..bindings[name].python..','
     end
-    if #names>0 then lines[#lines+1]='    }' end
+    if #names>0 then lines[#lines+1]='    }'
+    elseif macros.deferred_parameters then lines[#lines+1]='    sql_parameters = {}' end
+  end
+  if #parameters>0 or append then
     if not deployment then
       lines[4]='def run(\n    spark,\n    *,\n    '..table.concat(signature,',\n    ')..',\n):'
     else

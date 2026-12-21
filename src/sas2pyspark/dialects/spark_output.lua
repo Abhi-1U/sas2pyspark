@@ -40,7 +40,7 @@ local registry=require('sas2pyspark.dialects.format_registry')
 local function format_kind(format,fidelity)
   local name=type(format)=='string' and format:upper():match('^(.-)%d*%.%d*$')
   local def=name and registry[name]
-  if fidelity=='idiomatic' and def and def.dates then return 'date' end
+  if def and def.dates and (not def.idiomatic or fidelity=='idiomatic') then return 'date' end
   return name and format_kinds[name]
 end
 
@@ -49,10 +49,14 @@ function M.is_text(typ)
   return typ.kind=='character' and typ.semantic_kind~='digest'
 end
 
+function M.temporal_kind(kind,attributes,fidelity)
+  return kind or format_kind(attributes.format,fidelity) or format_kind(attributes.informat,fidelity)
+end
+
 function M.map_column(column,fidelity)
   local sas={type=column.type,length=column.length,label=column.label,format=column.format,informat=column.informat}
   if column.type=='numeric' and column.semantic_kind~='reference_id' then
-    local kind=column.semantic_kind or format_kind(column.format,fidelity) or format_kind(column.informat,fidelity)
+    local kind=M.temporal_kind(column.semantic_kind,column,fidelity)
     local units=temporal_units[kind]
     if units then
       sas.temporal={kind=kind,unit=units.unit,epoch=units.epoch}

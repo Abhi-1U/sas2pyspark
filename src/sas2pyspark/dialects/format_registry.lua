@@ -65,7 +65,7 @@ return {
   ['YYMMDDD']={modes='o', min=8, max=10, default=8, decimals=0, dates={[8]='yy-MM-dd', [10]='yyyy-MM-dd'}, idiomatic=true},
   ['DDMMYYD']={modes='o', min=8, max=10, default=8, decimals=0, dates={[8]='dd-MM-yy', [10]='dd-MM-yyyy'}, idiomatic=true},
   ['MMDDYYD']={modes='o', min=8, max=10, default=8, decimals=0, dates={[8]='MM-dd-yy', [10]='MM-dd-yyyy'}, idiomatic=true},
-  ['YYMMN']={modes='o', min=4, max=6, default=6, decimals=0, dates={[4]='yyMM', [6]='yyyyMM'}, idiomatic=true},
+  ['YYMMN']={modes='o', min=4, max=6, default=6, decimals=0, dates={[4]='yyMM', [6]='yyyyMM'}},
   ['MMYYN']={modes='o', min=4, max=6, default=6, decimals=0, dates={[4]='MMyy', [6]='MMyyyy'}, idiomatic=true},
   ['DDMMYYN']={modes='o', min=6, max=8, default=8, decimals=0, dates={[6]='ddMMyy', [8]='ddMMyyyy'}, idiomatic=true},
   ['MMDDYYN']={modes='o', min=6, max=8, default=8, decimals=0, dates={[6]='MMddyy', [8]='MMddyyyy'}, idiomatic=true},

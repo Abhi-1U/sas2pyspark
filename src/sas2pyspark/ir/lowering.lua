@@ -409,7 +409,8 @@ local function lookup_targets(step,names)
   return found
 end
 local function lower_loop(st,ctx)
-  local plan={start=lower_expr(st.start,ctx),stop=lower_expr(st.stop,ctx),
+  local plan={guard=st.guard and lower_expr(st.guard,ctx),
+    start=lower_expr(st.start,ctx),stop=lower_expr(st.stop,ctx),
     increment=lower_expr(st.increment,ctx),index=copy(st.index),
     fields=copy(st.fields),body={}}
   for _,op in ipairs(st.body) do
@@ -613,7 +614,7 @@ function M.lower_program(model,validation,opts)
     if graph then subgraphs[#subgraphs+1]=graph end
   end
   local has_error=#ctx.diagnostics>0
-  local result=I.lowered_node(ctx,'IRProgram',model,{subgraphs=subgraphs,nodes=ctx.nodes,lets=model.lets,
+  local result=I.lowered_node(ctx,'IRProgram',model,{subgraphs=subgraphs,nodes=ctx.nodes,lets=model.lets,macro_stubs=model.macro_stubs,
     internal_columns=copy(ctx.internals),validated=not has_error,
     authoritative=not has_error,missing_policy=ctx.opts.missing_policy or 'preserve'})
   if not has_error then

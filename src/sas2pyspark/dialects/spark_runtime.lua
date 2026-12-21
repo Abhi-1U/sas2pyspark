@@ -186,6 +186,14 @@ function M.resolve(node,name,arguments,resolve,reject)
     semantics=not volatile[name] and not name:match('^TZON') and {replay_safe=true} or nil}
 end
 
+-- These signatures are rendered as SQL expressions by bind below and can
+-- safely reference Spark higher-order lambda variables.
+function M.inline_call(expr)
+  local id=expr.function_id
+  return M.native[id] or M.cat[id] and id~='CATQ' or id=='FIND' and #expr.args==2 or
+    expr.resolved_signature and expr.resolved_signature.character_native
+end
+
 function M.bind(functions,used,patterns)
   local native={}
   for _,name in ipairs({'PRXMATCH','SCAN','COMPRESS','COUNTW'}) do native[name]=functions[name] end

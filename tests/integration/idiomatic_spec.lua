@@ -1146,7 +1146,32 @@ describe('Idiomatic observation order and control flow',function()
     assert.is_nil(has(result,'SEM-INPUT-SCHEMA'))
     assert.is_nil(has(result,'SEM-UNKNOWN-SCHEMA'))
   end)
-  it('adds calendar PUT formats only in idiomatic compilation and preserves DATE9.',function()
+  it('preserves YYMMN dates and supports formatted output in both modes',function()
+    for _,mode in ipairs{'strict','idiomatic'} do
+      local result=build([[
+        data calendar_day;
+          format year_month yymmn6.;
+          year_month=mdy(01,15,2026);
+        run;
+        data calendar_text;
+          set calendar_day;
+          displayed=vvalue(year_month);
+          explicit=put(year_month,yymmn6.);
+        run;
+      ]],{spark_fidelity=mode})
+      success(result)
+      for _,t in ipairs(result.sql.output_manifest.tables) do
+        local column=t.columns[1].sas
+        assert.equals('numeric',column.type)
+        assert.equals('yymmn6.',column.format:lower())
+        assert.equals('date',column.temporal.kind)
+      end
+      local display=build('data dated; set orders; format id yymmn6.; run;',{spark_fidelity=mode})
+      success(display)
+      assert.equals('date',display.sql.output_manifest.tables[1].columns[1].sas.temporal.kind)
+    end
+  end)
+  it('supports additional calendar PUT formats in idiomatic compilation and preserves DATE9.',function()
     local source=[[
       proc sql;create table calendar as select
         put(id,date9.) as dt,put(id,yymmn6.) as ym,put(id,ddmmyyd10.) as eu,
@@ -1154,9 +1179,6 @@ describe('Idiomatic observation order and control flow',function()
         input(code,b8601da8.) as iso from orders;quit;
     ]]
     local code=success(build(source))
-    local display=build('data dated; set orders; format id yymmn6.; run;')
-    success(display)
-    assert.equals('date',display.sql.output_manifest.tables[1].columns[1].sas.temporal.kind)
     for _,fmt in ipairs{'DATE9.','YYMMN6.','DDMMYYD10.','JULIAN7.','YEAR4.','B8601DA8.'} do
       assert.matches('"'..fmt..'"',code,1,true)
     end
@@ -1460,6 +1482,48 @@ describe('Idiomatic shared expressions and procedure outputs',function()
     end
   end)
 
+  it('guards counted loops in THEN and ELSE groups and freezes branch selection',function()
+    local program=[[
+      data warranty; set orders;
+        if id then do;
+          id=0;
+          do i=0 to intck('MONTH',amount,id);
+            monthdays=day(intnx('month',amount,0,'end'));
+          end;
+        end;
+        else do i=3 to 1 by -1;
+          monthdays=i;
+        end;
+      run;]]
+    local code=job(program)
+    assert.equals(2,select(2,code:gsub('SAS%.do_fold%(','')))
+    assert.matches('SAS.intck(',code,1,true)
+    assert.matches('SAS.intnx(',code,1,true)
+    local strict=generate(program,'strict')
+    assert.matches('CASE WHEN',strict,1,true)
+    assert.equals(2,select(2,strict:gsub('AGGREGATE%(','')))
+  end)
+
+  it('keeps guarded loop snapshots and a plain ELSE OUTPUT on a single DataFrame',function()
+    local code=job([[
+      data dst; set orders;
+        if id then do i=1 to amount; output; end;
+        else output;
+      run;]],{spark_lazy_work=true,spark_loop_strategy='auto'})
+    assert.matches('SAS.do_fold(',code,1,true)
+    assert.matches('F.transform(',code,1,true)
+    assert.equals(1,select(2,code:gsub('F%.explode%(','')))
+  end)
+
+  it('rejects reuse of an active index through a conditional nested loop',function()
+    local result=compiler.transpile([[
+      data dst;set orders;
+        do i=1 to 2; if id then do i=1 to 2; x=i; end; end;
+      run;]],{dialect='pyspark',schema_provider=schema,spark_fidelity='idiomatic'})
+    assert.is_false(result.ok)
+    assert.equals('SEM-DO-INDEX',result.diagnostics[1].code)
+  end)
+
   it('combines nested counted loops with multiple snapshots and dynamic reads',function()
     local code=job([[
       data dst; set orders; array vals[2] id amount;
@@ -1536,6 +1600,21 @@ describe('Idiomatic shared expressions and procedure outputs',function()
     assert.is_nil(code:find('SAS.register_sql(',1,true))
   end)
 
+  it('normalizes only direct date inputs once using their physical names',function()
+    for _,mode in ipairs{'idiomatic','strict'} do
+      local code=generate([[
+        data tagged;
+          set orders(rename=(amount=order_date));
+          format year_month yymmn6.;
+          year_month=mdy(month(order_date),10,year(order_date));
+        run;
+      ]],mode)
+      assert.matches('_sas_date_inputs(spark.table("`orders`"), "amount")',code,1,true)
+      local plain=generate('data tagged; set orders; total=amount+id; run;',mode)
+      assert.is_nil(plain:find('_sas_date_inputs',1,true))
+    end
+  end)
+
   it('uses DataFrame columns for aggregate NMISS and adjacent scalar steps',function()
     local code=generate([[
       data tagged;set orders;m=month(amount);run;
@@ -1544,7 +1623,7 @@ describe('Idiomatic shared expressions and procedure outputs',function()
     assert.matches('SAS.month(',code,1,true)
     assert.matches('F.count(F.when(',code,1,true)
     assert.is_nil(code:find('spark.sql(',1,true))
-    assert.matches('df_tagged = df_orders.withColumn',code,1,true)
+    assert.matches('df_tagged = _sas_date_inputs(df_orders, "amount").withColumn',code,1,true)
   end)
 
   it('projects guarded output after the window and snapshots repeated OUTPUT in order',function()
@@ -1707,14 +1786,39 @@ describe('Idiomatic binary keys, grouped aliases and loop capabilities',function
     end
   end)
 
-  it('keeps Python-dependent functions out of counted folds',function()
-    for _,expr in ipairs{'gamma(amount)','substrn(code,1,2)','prxchange("s/a*/x/",-1,code)',
-        'findw(code,"a"," ","b")','prxmatch("/[/",code)','prxmatch("/[z-a]/",code)',
+  it('computes unchanged scalar arguments before the outermost fold',function()
+    local result=compile([[data dst;set a;
+      if id then do i=1 to 2;
+        do j=1 to i;
+          if i=j then do;
+            z=gamma(amount); part=substrn(code,1,2); pos=findw(code,"a"," ","b");
+          end;
+          output;
+        end;
+      end;
+    run;]])
+    assert.is_true(result.ok,result.diagnostics[1] and result.diagnostics[1].message)
+    local code=result.sql.python
+    local advance=assert(code:find('def advance_',1,true))
+    for _,call in ipairs{'SAS.gamma(', 'SAS.substrn(', 'SAS.findw('} do
+      assert.is_true(assert(code:find(call,1,true))<advance,call)
+    end
+  end)
+
+  it('keeps changing Python calls and unverified patterns out of Spark lambdas',function()
+    for _,expr in ipairs{'gamma(i)','substrn(code,i,2)','prxchange("s/a*/x/",-1,code)',
+        'findw(code,put(i,1.)," ","b")','prxmatch("/[/",code)','prxmatch("/[z-a]/",code)',
         'prxmatch("/a**/",code)'} do
       local result=compile('data dst; set a; do i=1 to 2; x='..expr..';output;end;run;')
       assert.is_false(result.ok,expr)
       assert.equals('SPARK-DO-UDF',result.diagnostics[1].code)
     end
+  end)
+
+  it('does not freeze a scalar argument written later in the loop',function()
+    local r=compile('data dst; set a; do i=1 to 2; z=gamma(amount); amount=amount+1;end;run;')
+    assert.is_false(r.ok)
+    assert.equals('SPARK-DO-UDF',r.diagnostics[1].code)
   end)
 
   it('distinguishes driver interval parameters from per-row intervals',function()
@@ -2174,4 +2278,120 @@ describe('PySpark reference keys',function()
     assert.is_false(result.ok)
     assert.equals('SEM-ORDER-REQUIRED',result.diagnostics[1].code)
   end)
+end)
+
+describe('COMPRESS and concatenation',function()
+  local source=[[
+    data text;
+      set src;
+      yr=compress(year(d));
+      label=code || '-' || month(d);
+      stamp=compress(put(dt,datetime20.),,'kd');
+      if code||'X'='AB  X';
+    run;
+    proc sql;
+      create table report as
+      select compress(month(datepart(dt))) as mo,
+             code||'X' as joined,
+             compress(year(d)||put(month(d),z2.)) as period
+      from src where code||'X'='AB  X';
+    quit;
+  ]]
+  local fields={src={{name='d',type='numeric',format='DATE9.'},
+    {name='dt',type='numeric',format='DATETIME20.'},{name='code',type='character',length=4}}}
+  for _,mode in ipairs{'strict','idiomatic','spark'} do
+    it('preserves input bytes and numeric conversion widths in '..mode,function()
+      local opts={dialect='pyspark',schema_provider=fields}
+      if mode=='spark' then opts.dialect='spark' else opts.spark_fidelity=mode end
+      local r=compiler.transpile(source,opts)
+      assert.is_true(r.ok,r.diagnostics[1] and r.diagnostics[1].message)
+      local widths={}
+      for _,columns in pairs(r.semantic.output_schema) do
+        for _,c in ipairs(columns) do widths[c.name]=c.length end
+      end
+      assert.equals(12,widths.yr)
+      assert.equals(17,widths.label)
+      assert.equals(20,widths.stamp)
+      assert.equals(12,widths.mo)
+      assert.equals(5,widths.joined)
+      assert.equals(14,widths.period)
+      if mode=='idiomatic' then
+        assert.matches('F.concat(',r.sql.python,1,true)
+        assert.matches('SAS.compress(SAS.put(SAS.year(',r.sql.python,1,true)
+      end
+    end)
+  end
+end)
+
+describe('Function calls in DATA step branches',function()
+  local function compile(body,mode)
+    return compiler.transpile('data dst;set src;'..body..'run;',{
+      dialect='pyspark',spark_fidelity=mode,schema_provider={
+        src={{name='flag',type='numeric'},{name='s',type='character',length=12}}}})
+  end
+
+  it('converts comparison results in either assignment arm to SAS numbers',function()
+    for _,body in ipairs{
+      "if flag then z=0; else z=(index(s,'a')>0);",
+      "if flag then z=(index(s,'a')>0); else z=(length(s)>2);",
+    } do
+      local r=compile(body,'idiomatic')
+      assert.is_true(r.ok)
+      assert.equals('DOUBLE',r.sql.output_manifest.tables[1].columns[3].spark_type)
+    end
+  end)
+
+  for _,mode in ipairs{'idiomatic','strict'} do
+    it('applies declarations in nested DO groups to both branches in '..mode,function()
+      local r=compile([[
+        do;
+          do i=1 to 2;
+            if flag then do;
+              length tag $8;
+              format event yymmn6.;
+              label event="Event month";
+              informat event date9.;
+              event=mdy(1,i,2024);
+            end;
+            else do;
+              keep event tag;
+              rename tag=label_text;
+              tag=upcase(s);
+            end;
+            output;
+          end;
+        end;
+      ]],mode)
+      assert.is_true(r.ok)
+      local cols=r.sql.output_manifest.tables[1].columns
+      assert.equals(2,#cols)
+      assert.equals('label_text',cols[1].name)
+      assert.equals(8,cols[1].sas.length)
+      assert.equals('event',cols[2].name)
+      assert.equals('yymmn6.',cols[2].sas.format)
+      assert.equals('date9.',cols[2].sas.informat)
+      assert.equals('Event month',cols[2].sas.label)
+    end)
+
+    it('keeps regex captures local to the selected branch in '..mode,function()
+      local start="re=prxparse('/(a)/');"
+      for _,body in ipairs{
+        'if prxmatch(re,s) then z=prxposn(re,1,s);',
+        'if prxmatch(re,s)>0 then do; z=prxposn(re,1,s); g=prxparen(re); end;',
+        'm=prxmatch(re,s); if m then z=prxposn(re,1,s);',
+        'if flag then do; m=prxmatch(re,s); z=prxposn(re,1,s); end;',
+      } do
+        assert.is_true(compile(start..body,mode).ok,body)
+      end
+      for _,body in ipairs{
+        'if flag then do; m=prxmatch(re,s); end; else z=prxposn(re,1,s);',
+        'if flag then do; m=prxmatch(re,s); end; z=prxposn(re,1,s);',
+        'if prxmatch(re,s) then z=prxposn(re,1,"different");',
+      } do
+        local r=compile(start..body,mode)
+        assert.is_false(r.ok,body)
+        assert.equals('FUNC-PRX-CAPTURE',r.diagnostics[1].code)
+      end
+    end)
+  end
 end)

@@ -90,6 +90,7 @@
 ---@field dialect string
 ---@field output_manifest? table @Spark output tables with SAS descriptors and physical types.
 ---@field python? string @Executable PySpark source for dialect='pyspark'.
+---@field macro_stubs? table[] @Unimplemented calls in expansion order. These jobs require manual review.
 ---@field datalines_files? table[] @CSV artifacts with name, content, runtime path, and source span.
 
 ---@class Sas2PySparkCompileResult
@@ -335,7 +336,7 @@ local function finalize_sql(bundle, opts, bag)
   if not bundle then return nil end
   if has_errors(bag) and not opts.best_effort then return nil end
   assert(type(bundle)=='table' and type(bundle.statements)=='table', 'emitter must return SQL bundle')
-  bundle.authoritative = not has_errors(bag)
+  bundle.authoritative = not has_errors(bag) and not bundle.macro_stubs
   bundle.dialect = opts.dialect
   return bundle
 end
