@@ -2853,7 +2853,7 @@ function M.dataframe(graph, ctx, tables)
   if root.target.properties and root.target.properties.put_record then
     add('queries.append('..current..')')
   elseif deployment then
-    add(python.output_call(ctx.options.spark_profile,current,root.target.name,ctx.macro_parameters))
+    add(python.write(ctx,current,root.target.name,table_name(d,root.target.name)))
   else
     add('df.write.format('..py_literal(ctx.options.spark_table_provider or 'parquet')..
     ').mode("error").saveAsTable('..python.identifier(ctx.macro_parameters,'tables',root.target.name,table_name(d,root.target.name))..')')

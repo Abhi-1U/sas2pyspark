@@ -39,6 +39,7 @@ local inline_data = require('sas2pyspark.semantic.inline_data')
 local literals = require('sas2pyspark.lexer.literals')
 local numeric_functions = require('sas2pyspark.functions.numeric')
 local arrays = require('sas2pyspark.semantic.arrays')
+local assignment_types = require('sas2pyspark.semantic.assignment_types')
 local spark_numeric = require('sas2pyspark.dialects.spark_numeric')
 local spark_runtime = require('sas2pyspark.dialects.spark_runtime')
 local spark_scalar_functions = {INT=true,MISSING=true,ROUND=true}
@@ -704,9 +705,10 @@ local function scalar(n, bindings, ctx)
     end
   elseif n.tag=='BinaryExpr' then
     local left,right=scalar(n.left,bindings,ctx),scalar(n.right,bindings,ctx)
-    if ctx.options.spark_fidelity=='idiomatic' and comparisons[n.operator:lower()] then
-      if left.type.kind=='numeric' then right=implicit_number(right)
-      elseif right.type.kind=='numeric' then left=implicit_number(left) end
+    if ctx.options.dialect=='pyspark' and comparisons[n.operator:lower()] then
+      local convert=ctx.options.spark_fidelity=='idiomatic' and implicit_number or numeric_missing
+      if left.type.kind=='numeric' then right=convert(right,left.type)
+      elseif right.type.kind=='numeric' then left=convert(left,right.type) end
     end
     return binary(n,n.operator,left,right,spark(ctx))
   elseif spark(ctx) and n.tag=='InExpression' then
@@ -1464,9 +1466,11 @@ local function spark_data_step(ast,ctx)
   flatten(ast.statements)
   ast=setmetatable({statements=statements},{__index=ast})
   local step={kind='data_step',span=ast.span,inputs={},statements={},output_targets={},input_schema={}}
+  local policy=ctx.options.dialect=='pyspark' and assignment_types.new(ctx,step,reject)
+  local writes,plans={}
   local targets,bindings,keys,positions,declared,initials={}, {}, {}, {}, {}, {}
   local sums,skip,merge_flags,formats,informats,retained={},{},{},{},{},{}
-  local labels,format_widths,descriptors={},{},{}
+  local labels,descriptors={},{}
   ctx.labels,ctx.step_formats,ctx.date_inputs=labels,formats,{}
   local step_arrays,hidden={},{}
   bindings[array_scope]=step_arrays
@@ -1487,6 +1491,10 @@ local function spark_data_step(ast,ctx)
   end
   -- FORMAT and LABEL are compile-time metadata, even in an untaken arm.
   local function metadata(st)
+    if policy and ctx.options.spark_fidelity=='idiomatic' and
+        (st.kind=='Assignment' and not st.subscript or st.kind=='CountedDo') then
+      writes[#writes+1]=st
+    end
     if st.kind=='AttributeStatement' and st.attribute=='LABEL' then
       local entries=st.entries
       for i=1,#entries,3 do
@@ -1596,16 +1604,18 @@ local function spark_data_step(ast,ctx)
     -- A later SET or INPUT can supply the value. Reserve the original
     -- position now and resolve any remaining placeholders after binding.
     local key=id.key
-    if not descriptors[key] then descriptors[key]={id=id,spec=spec,statement=st} end
+    if not descriptors[key] then
+      local char=spec:sub(1,1)=='$'
+      local length=char and tonumber(spec:match('(%d+)%.%d*$')) or 8
+      if length<1 or length>32767 then reject(st,'SEM-FORMAT','Invalid character width') end
+      descriptors[key]={id=id,statement=st,type=char and {kind='character',length=length} or numeric}
+    end
   end
   -- A read before assignment observes the declared missing value too.
   bindings[descriptor_scope]=function(key)
     local descriptor=descriptors[key]
     if not descriptor then return end
-    local char=descriptor.spec:sub(1,1)=='$'
-    local length=char and tonumber(descriptor.spec:match('(%d+)%.%d*$')) or 8
-    if length<1 or length>32767 then reject(descriptor.statement,'SEM-FORMAT','Invalid character width') end
-    declare_missing(descriptor.id,char,length,descriptor.statement)
+    declare_missing(descriptor.id,descriptor.type.kind=='character',descriptor.type.length or 8,descriptor.statement)
     return bindings[key]
   end
   local function declare_lengths(st)
@@ -1653,7 +1663,13 @@ local function spark_data_step(ast,ctx)
     bind(col,st)
   end
   local function fit_assignment(value,typ,st)
-    if ctx.options.spark_fidelity=='idiomatic' then value=numeric_missing(value,typ) end
+    if policy then
+      local original=value
+      value=numeric_missing(value,typ)
+      if st.kind=='Assignment' and not st.subscript then
+        value=policy.fit(st,value,typ,value~=original)
+      end
+    end
     if typ.kind~=value.type.kind or typ.kind=='boolean' then
       reject(st,'SEM-ASSIGN','Incompatible SAS assignment type')
     end
@@ -1963,6 +1979,27 @@ local function spark_data_step(ast,ctx)
       if_true={kind='literal',value=1,type=numeric,span=st.span},
       if_false={kind='literal',value=0,type=numeric,span=st.span}}
   end
+  local function preview(st)
+    local scope={[array_scope]=step_arrays,[automatic_n]=function() return {type=numeric} end}
+    for key,col in pairs(bindings) do
+      if type(col)=='table' and col.type then
+        scope[key]={name=col.name,type=col.type,attributes=col.attributes,version_id=col.version_id}
+      end
+    end
+    for key,descriptor in pairs(descriptors) do
+      scope[key]=scope[key] or {name=descriptor.id.raw,type=descriptor.type,
+        attributes={format=formats[key],informat=informats[key]}}
+    end
+    local probe={options=ctx.options,formats=ctx.formats,step_formats=formats,labels=labels,
+      runtime_bindings=ctx.runtime_bindings,step=ast}
+    probe.queue_call=function(call,name)
+      local argument=scalar(call.arguments[1],scope,probe)
+      return {kind='variable',type=name=='DIF' and numeric or argument.type}
+    end
+    return assignment_types.preview(writes,st,scope,function(item,bindings)
+      return assignment_value(scalar(item.value or item.expression,bindings,probe),item)
+    end)
+  end
   local function assignment(st,guard,otherwise,body,resolved)
     if st.subscript then return array_assignment(st,guard,body) end
     local key=st.target.key
@@ -2030,11 +2067,18 @@ local function spark_data_step(ast,ctx)
       end
     end
     expr=assignment_value(expr,st)
+    -- A preceding numeric FORMAT or INFORMAT fixes the type before the
+    -- first assignment. In particular a blank THEN arm is numeric missing,
+    -- even if the first nonmissing value appears only in a later ELSE DO.
+    local descriptor=not old and descriptors[key]
     local typ=old and old.type or expr.type
-    -- A preceding FORMAT $w. establishes the width of a new character
-    -- variable before either IF branch is fitted to its destination.
-    if not old and typ.kind=='character' and format_widths[key] then
-      typ={kind='character',length=format_widths[key]}
+    if policy and not resolved and (not old or declared[key] and declared[key].initial==old and
+        not declared[key].from_input and declared[key].attribute) then
+      local explicit=old and old.type or descriptor and descriptor.type
+      if not explicit and not plans and ctx.options.spark_fidelity=='idiomatic' and assignment_types.blank(expr) then
+        plans=preview(st)
+      end
+      typ=policy.define(st,expr,plans and plans[key],explicit)
     end
     local attributes=old and old.attributes
     -- A SET variable keeps its PDV slot. SAS converts the function result
@@ -2101,7 +2145,9 @@ local function spark_data_step(ast,ctx)
       end
       expr={kind='conditional',test=guard,if_true=expr,if_false=no,type=typ,span=st.span}
     end
-    if typ.kind=='numeric' then typ=expr.type end
+    -- An unconditional copy from a date-formatted input carries its date
+    -- information in the input descriptor, not necessarily on expr.type.
+    if typ.kind=='numeric' and not (plans and plans[key] and plans[key].numeric==typ) then typ=expr.type end
     local col=version(old and old.name or spelling(st.target,ctx.options),typ,attributes)
     bind(col,st)
     local statements=body or step.statements
@@ -2702,9 +2748,6 @@ local function spark_data_step(ast,ctx)
           for _,id in ipairs(names) do
             remember_descriptor(id,entry.value,st)
             if mode=='INFORMAT' then informats[id.key]=entry.value end
-            if width and ctx.options.spark_fidelity=='idiomatic' then
-              format_widths[id.key]=format_widths[id.key] or width
-            end
           end
           names={}
         else
@@ -2784,7 +2827,19 @@ local function spark_data_step(ast,ctx)
       end
       for _,ref in ipairs(st.sources) do
         local name=dataset(ref,ctx,true)
-        if targets[symbols.dataset_key(name)] then reject(ref,'SEM-OVERWRITE','In-place DATA step requires replacement') end
+        local input_key=symbols.dataset_key(name)
+        local target=targets[input_key]
+        if target then
+          -- Lazy WORK rebinds a DataFrame. For persistent Delta, require the
+          -- explicit WORK schema on both sides (bare names use the current DB).
+          local lazy=ctx.options.spark_lazy_work and input_key:match('^work%.')
+          local delta=ctx.options.spark_profile=='minio-delta' and name:lower()==input_key
+            and target.name:lower()==input_key and input_key:match('^work%.') and #st.sources==1
+          if #ast.outputs~=1 or not (lazy or delta) then
+            reject(ref,'SEM-OVERWRITE','Use --spark-lazy-work for a single in-place WORK output or write a distinct dataset')
+          end
+          target.properties={work_update=true}
+        end
         local options=dataset_options(ref,ctx,false,ctx.options.dialect=='pyspark')
         local input={name=name,span=ref.span,columns={}}
         local scope={}
@@ -3128,7 +3183,8 @@ local function spark_data_step(ast,ctx)
       target[key]=effective[key]
     end
     if effective.keep and effective.drop then reject(ast,'SEM-PROJECTION','Combined KEEP and DROP is unsupported') end
-    visible[#visible+1]={name=target.name,columns=projection(order,effective,target,ctx)}
+    visible[#visible+1]={name=target.name,columns=projection(order,effective,target,ctx),
+      in_place=target.properties and target.properties.work_update}
   end
   -- A variable first assigned after an OUTPUT needs an initialized PDV value.
   -- The current SSA model requires it to exist at each reachable output.
@@ -3181,6 +3237,7 @@ local function spark_data_step(ast,ctx)
     if single_set_schema then inherit_loop_order(step,visible,ctx)
     elseif step.merge and not step.merge.sequential and step.merge.left_only then inherit_merge_keys(step,visible,ctx) end
   end
+  if policy then policy.finish() end
   step.final_versions=order
   return step,nil,nil,records and {} or visible
 end

@@ -175,7 +175,87 @@ def verify_order_date_types(spark):
                 assert [r.order_date for r in rows] == values
 
 
+def verify_checkout_month(spark):
+    from datetime import date
+    from sas_runtime.session import SasSession
+
+    source = """
+        data work.test;
+            set work.test;
+            format checkout_yearmonth yymmn6.;
+            if missing(checkout_date) or checkout_date = '' then do;
+                checkout_yearmonth = '';
+            end;
+            else do;
+                checkout_yearmonth = mdy(month(checkout_date),15,year(checkout_date));
+            end;
+        run;
+    """
+
+    def compile_job(mode, lazy=False, character=False):
+        field = "type='character',length=32" if character else "type='numeric'"
+        schema = '["work.test"]={{name="id",type="numeric"},{name="checkout_date",' + field + '}}'
+        options = f"spark_fidelity='{mode}',spark_lazy_work={str(lazy).lower()},"
+        config = LUA.replace("schema_provider={", options + "schema_provider={" + schema + ",")
+        scope = {}
+        exec(subprocess.check_output(["lua", "-e", config], cwd=ROOT, input=source, text=True), scope)
+        return scope["run"]
+
+    raw = spark.createDataFrame([(1., "2026-01-31"), (2., "2024-02-29"), (3., None)],
+                                "id double, checkout_date string")
+    epoch = date(1960, 1, 1)
+    expected = [(1., 24121., "202601"), (2., (date(2024, 2, 15) - epoch).days, "202402"), (3., None, "     .")]
+
+    def check(frame, original, want):
+        assert frame.columns == ["id", "checkout_date", "checkout_yearmonth"]
+        assert frame.dtypes[:2] == original.dtypes
+        assert frame.dtypes[-1][1] == "double"
+        actual = frame.orderBy("id").select("*", S.put(F.col("checkout_yearmonth"), "yymmn6.")).collect()
+        assert [row[:2] for row in actual] == original.orderBy("id").collect(), actual
+        assert [(row.id, row.checkout_yearmonth, row[-1]) for row in actual] == want, actual
+
+    numeric = raw.withColumn("checkout_date", F.datediff("checkout_date", F.lit(epoch)).cast("double"))
+    strings = raw.union(spark.createDataFrame([(4., ""), (5., "  ")], raw.schema))
+    with_blanks = expected + [(4., None, "     ."), (5., None, "     .")]
+    timestamps = raw.withColumn("checkout_date", F.concat("checkout_date", F.lit(" 19:15:00")).cast("timestamp"))
+    dates = raw.withColumn("checkout_date", F.col("checkout_date").cast("date"))
+    cases = [(numeric, expected), (dates, expected), (timestamps, expected), (strings, with_blanks)]
+    run = compile_job("idiomatic", lazy=True)
+    for frame, want in cases:
+        check(run(spark, inputs={"test": frame})[0]["test"], frame, want)
+    run = compile_job("idiomatic", lazy=True, character=True)
+    check(run(spark, inputs={"test": strings})[0]["test"], strings, with_blanks)
+
+    assert spark.conf.get("spark.sql.catalogImplementation") == "in-memory"
+    sas = SasSession(spark, partitions={})
+    for mode, frame, want in [("idiomatic", *pair) for pair in cases] + [("strict", numeric, expected)]:
+        sas.write(frame, "work.test")
+        try:
+            compile_job(mode)(spark, partitions={})
+            updated = sas.read("work.test")
+            check(updated, frame, want)
+            if mode != "strict":
+                continue
+            try:
+                sas.write(updated.drop("id"), "work.test", mode="replace", allow_work_additions=True)
+            except ValueError as error:
+                assert "column names, order or types differ" in str(error), error
+            else:
+                raise AssertionError("In-place WORK update dropped an existing field")
+            check(sas.read("work.test"), frame, want)
+        finally:
+            spark.sql("DROP TABLE work.test")
+    print("Conditional checkout month passed for lazy WORK and persistent Delta")
+
+
 def verify(spark, reference):
+    # A nested date parser must remain small enough for JVM code generation.
+    fallback = spark.conf.get("spark.sql.codegen.fallback")
+    try:
+        spark.conf.set("spark.sql.codegen.fallback", "false")
+        verify_checkout_month(spark)
+    finally:
+        spark.conf.set("spark.sql.codegen.fallback", fallback)
     verify_order_date_types(spark)
     verify_year_month(spark)
     verify_date_formats(spark)

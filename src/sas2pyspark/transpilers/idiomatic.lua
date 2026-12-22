@@ -509,6 +509,7 @@ function M.emit(graph,context,tables)
   local lines,refs,seen,names,typed={},{},{},{},{}
   local source=plan.source
   local native_source,unused_count
+  local date_refs={}
   local rows='rows'
   if source.kind=='Scan' then
     native_source=source
@@ -522,9 +523,15 @@ function M.emit(graph,context,tables)
     if facts.key and facts.stable and facts.unique and facts.source=='metadata' then
       known[facts.key:lower()]=true
     end
-    local input=py.scan(ctx,source,table_name(ctx,source.dataset),{inline_count=true})
+    -- Use day counts in expressions, but project the original physical values
+    -- for unchanged fields when updating the same native WORK table.
+    local preserve=ctx.work_update and ctx.options.spark_native_inputs and not source.slice
+    local input=py.scan(ctx,source,table_name(ctx,source.dataset),
+      {inline_count=true,date_refs=preserve and date_refs})
     if not input then return end
     if ctx.options.spark_lazy_work then rows=input else lines[1]='rows = '..input end
+    -- The final select omits the temporary day-count columns.
+    if next(date_refs) then native_source={columns=source.columns,full_width=false} end
     for _,c in ipairs(source.columns) do
       local name=c.source_name or c.name
       -- The temporary count is a scalar. Dead assignments will never
@@ -556,7 +563,7 @@ function M.emit(graph,context,tables)
       if not field.indicator then native_source.columns[#native_source.columns+1]=field.target end
     end
   end
-  local function resolve(node) return refs[node.version_id] end
+  local function resolve(node) return date_refs[node.version_id] or refs[node.version_id] end
   local function bind(step)
     -- Inline one-use replacements. Keep a named Column when later expressions
     -- also read it, so the generated code does not duplicate the expression.

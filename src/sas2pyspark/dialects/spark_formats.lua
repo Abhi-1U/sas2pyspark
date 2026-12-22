@@ -295,7 +295,16 @@ function M.functions.PUT(args,node,ctx)
     local full="DATE_FORMAT("..day..", 'MMMM"..tail.."')"
     output="IF(LENGTH("..full..") <= "..width..", "..full..", DATE_FORMAT("..day..", 'MMM"..tail.."'))"
   elseif spec.family=='BEST' then
-    local best=require('sas2pyspark.dialects.spark_native').SAS_BEST(args,node)
+    -- A strict implicit assignment can wrap an entire MDY or a volatile
+    -- expression. Bind it once before testing alternative BEST renderings.
+    if spec.implicit then
+      local best=native.SAS_BEST({'sas_value'},node)
+      -- BEST1. can round a tiny number to zero even though no fractional
+      -- digit or exponent fits. A genuinely oversized integer prints '*'.
+      if width==1 then best="CASE WHEN ABS(sas_value)<0.5D THEN '0' ELSE "..best.." END" end
+      return "ELEMENT_AT(TRANSFORM(ARRAY("..sql.."), sas_value -> LPAD("..best..", "..width..", ' ')), 1)"
+    end
+    local best=native.SAS_BEST(args,node)
     return "LPAD("..best..", "..width..", ' ')"
   elseif spec.family=='COMMA' then output="FORMAT_STRING('%,."..spec.decimals.."f', "..x..")"
   elseif spec.family=='COMMAX' then

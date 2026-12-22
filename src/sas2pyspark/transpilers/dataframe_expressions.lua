@@ -349,6 +349,10 @@ emit=function(node,ctx,resolve)
     if op=='and' or op=='or' then
       local left,right=predicate(node.left,ctx,resolve),predicate(node.right,ctx,resolve)
       if left and right then
+        -- MISSING(x) OR x='' can lower to two identical checks on one column.
+        if left==right and node.right.kind=='binary' and node.right.operator=='='
+            and node.right.left.kind=='variable' and
+            (node.right.right.kind=='missing' or node.right.right.kind=='literal') then return left end
         local join=op=='and' and '&' or '|'
         if ctx.data_step and #left+#right>80 then
           return '(\n    '..left..'\n    '..join..' '..right..'\n)'

@@ -175,10 +175,11 @@ end
 -- Resolve physical Spark types once on the driver, before SAS date arithmetic.
 local date_inputs=[=[
 def _sas_date_inputs(frame, *names):
-    """Normalize Spark calendar values to days since 1960 for SAS numeric dates."""
+    """Normalize dates to SAS days. A (source, temporary) pair keeps the source intact."""
     fields = {name.lower(): (name, dtype) for name, dtype in frame.dtypes}
     updates = {}
-    for name in names:
+    for item in names:
+        name, temporary = item if isinstance(item, tuple) else (item, None)
         actual, dtype = fields[name.lower()]
         quoted = "`" + actual.replace("`", "``") + "`"
         value = F.col(quoted)
@@ -195,12 +196,14 @@ def _sas_date_inputs(frame, *names):
                        F.try_to_timestamp(text, F.lit("dMMMyyyy")).cast("date")),
             )
         else:
+            if temporary:
+                updates[temporary] = value
             continue
         days = F.datediff(day, F.lit("1960-01-01")).cast("double")
         if dtype == "string":
             days = F.when(text.rlike(r"^[+-]?[0-9]{1,7}([.][0-9]+)?$"),
                           text.cast("double")).otherwise(days)
-        updates[actual] = days
+        updates[temporary or actual] = days
     return frame.withColumns(updates) if updates else frame
 
 ]=]
@@ -211,11 +214,24 @@ function M.scan(ctx,scan,quoted,options)
   options=options or {}
   local frame=M.input(ctx,scan.dataset,quoted)
   local dates={frame}
+  local reserved={}
+  if options.date_refs then
+    for _,c in ipairs(scan.columns) do reserved[(c.source_name or c.name):lower()]=true end
+  end
   local output=require('sas2pyspark.dialects.spark_output')
   for _,c in ipairs(scan.columns) do
     local kind=output.temporal_kind(c.type.semantic_kind,c.attributes or {},ctx.options.spark_fidelity)
     if c.type.kind=='numeric' and (c.date_input or kind=='date' and not options.align_dates) then
-      dates[#dates+1]=M.literal(c.source_name or c.name)
+      local name=M.literal(c.source_name or c.name)
+      if options.date_refs then
+        -- Bind each conversion once so nested date functions don't repeatedly
+        -- inline the entire string parser into the Spark-generated JVM method.
+        local temp='__sas_date_'..(#dates)
+        while reserved[temp] do temp=temp..'_' end
+        options.date_refs[c.version_id]='F.col('..M.literal(temp)..')'
+        name='('..name..', '..M.literal(temp)..')'
+      end
+      dates[#dates+1]=name
     end
   end
   if #dates>1 then
@@ -257,7 +273,7 @@ end
 -- Spark returns a signed Long. An integer offset keeps the key integral.
 M.reference_id='(F.monotonically_increasing_id() + 1)'
 
-function M.output_call(profile,frame,name,macros)
+function M.output_call(profile,frame,name,macros,work_update)
   local args={frame,M.identifier(macros,'tables',name)}
   if macros and macros.lazy_work then
     local state=macros.lazy_work
@@ -274,6 +290,7 @@ function M.output_call(profile,frame,name,macros)
   end
   if profile=='minio-delta' then
     args[3]='mode="replace"'
+    if work_update then args[4]='allow_work_additions=True' end
     return M.call('sas.write',args)
   end
   args[3]='layouts'
@@ -282,7 +299,9 @@ end
 
 function M.write(ctx,frame,name,quoted)
   local profile=ctx.options.spark_profile
-  if profile=='minio-delta' or profile=='minio-hive' then return M.output_call(profile,frame,name,ctx.macro_parameters) end
+  if profile=='minio-delta' or profile=='minio-hive' then
+    return M.output_call(profile,frame,name,ctx.macro_parameters,ctx.work_update)
+  end
   return frame..'.write.format('..M.literal(ctx.options.spark_table_provider or 'parquet')..
     ').mode("error").saveAsTable('..M.identifier(ctx.macro_parameters,'tables',name,quoted)..')'
 end

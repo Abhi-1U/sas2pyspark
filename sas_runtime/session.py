@@ -120,7 +120,7 @@ class SasSession:
             schema, table = self._resolve(dataset)
             self._replacement_txns[schema.lower(), table.lower()] = (run_id, 0)
 
-    def write(self, frame, dataset, *, mode="create", txn_id=None):
+    def write(self, frame, dataset, *, mode="create", txn_id=None, allow_work_additions=False):
         """Create, replace or append to a Delta table."""
         if mode not in {"create", "replace", "append"}:
             raise ValueError(f"Unsupported SAS Delta write mode: {mode!r}")
@@ -128,6 +128,9 @@ class SasSession:
             raise ValueError("Delta PROC APPEND requires a transaction ID")
         schema, table = self._resolve(dataset)
         target = ".".join(map(_identifier, (schema, table)))
+        if allow_work_additions and (mode != "replace" or schema.lower() != "work"
+                                     or not dataset.lower().startswith("work.")):
+            raise ValueError("Adding columns in place requires an explicit WORK replacement")
         key = schema.lower(), table.lower()
         configured_keys = self._partitions.get(key)
         # Delta deduplicates each write independently. Replacing the table
@@ -138,6 +141,8 @@ class SasSession:
             txn_id = f"{run_id}:{i}:replace"
             self._replacement_txns[key] = run_id, i + 1
         target_exists = self.spark.catalog.tableExists(target)
+        if allow_work_additions and not target_exists:
+            raise ValueError(f"Missing in-place WORK input: {dataset}")
         if len({column.lower() for column in frame.columns}) != len(frame.columns):
             raise ValueError(f"Ambiguous output columns for {dataset}")
         if target_exists and mode == "create":
@@ -154,8 +159,12 @@ class SasSession:
             ]:
                 raise ValueError(f"Existing Delta partition layout differs for {dataset}")
             existing = self.spark.table(target)
-            if existing.dtypes != frame.dtypes:
-                raise ValueError(f"Existing Delta column names, order or types differ for {dataset}")
+            before, after = existing.dtypes, frame.dtypes
+            if before != after:
+                if not allow_work_additions or after[:len(before)] != before:
+                    raise ValueError(f"Existing Delta column names, order or types differ for {dataset}")
+                # Publish additional fields and replacement rows in one commit.
+                writer = writer.option("mergeSchema", "true")
             if mode == "append":
                 writer.mode("append").save(detail["location"])
             else:

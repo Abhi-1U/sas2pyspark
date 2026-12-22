@@ -471,6 +471,9 @@ function Parser:statement()
   if identifier(t) and (self:peek(1).v=='=' or self:peek(1).v=='+' or subscript_end[self:peek(1).v]) then
     return self:assignment(self:peek(1).v=='+')
   end
+  if kw=='ELSE' then
+    return self:unsupported(t.a,'Unmatched ELSE. Check for a missing END; after THEN DO;')
+  end
   return self:unsupported(t.a,'Unsupported DATA-step statement: '..t.v)
 end
 local function new_parser(source,pos,ctx)

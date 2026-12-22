@@ -1148,6 +1148,79 @@ describe('Idiomatic observation order and control flow',function()
     assert.is_nil(has(result,'SEM-INPUT-SCHEMA'))
     assert.is_nil(has(result,'SEM-UNKNOWN-SCHEMA'))
   end)
+  local checkout=[[
+    data work.orders;
+      set work.orders;
+      format ym yymmn6.;
+      if missing(amount) or amount='' then do;
+        ym='';
+      end;
+      else do;
+        ym=mdy(month(amount),15,year(amount));
+      end;
+    run;
+  ]]
+  it('diagnoses unmatched ELSE and keeps distinct variable spellings separate',function()
+    local malformed=build(checkout:gsub('end;%s+else','else'),{spark_lazy_work=true})
+    assert.is_false(malformed.ok)
+    assert.matches('missing END;',has(malformed,'PAR-301').message,1,true)
+    local separate=checkout:gsub("ym=''","ym_blank=''"):gsub("ym=mdy","ym_value=mdy")
+    local result=build(separate,{spark_lazy_work=true})
+    success(result)
+    assert.is_truthy(has(result,'SAS-UNINITIALIZED'))
+    local columns=result.sql.output_manifest.tables[1].columns
+    assert.same({'ym','ym_blank','ym_value'},{columns[4].name,columns[5].name,columns[6].name})
+  end)
+  it('uses the numeric descriptor before fitting a blank first branch',function()
+    for _,mode in ipairs{'strict','idiomatic'} do
+      local result=build(checkout:gsub('data work.orders','data copy'),{spark_fidelity=mode})
+      success(result)
+      local field=result.sql.output_manifest.tables[1].columns[4].sas
+      assert.equals('numeric',field.type)
+      assert.equals('yymmn6.',field.format:lower())
+      assert.equals('date',field.temporal.kind)
+      local informat=build([[data copy; set orders; informat ym yymmdd10.;
+        if ''=amount then ym=' '; else ym=amount; run;]],{spark_fidelity=mode})
+      success(informat)
+      assert.equals('numeric',informat.sql.output_manifest.tables[1].columns[4].sas.type)
+    end
+    local text=build([[data copy; set orders; format ym $6.;
+      if missing(amount) then ym=''; else ym='202601'; run;]])
+    success(text)
+    assert.equals('character',text.sql.output_manifest.tables[1].columns[4].sas.type)
+    local source=checkout:gsub('data work.orders','data copy')
+    local inferred=build((source:gsub('format ym yymmn6%.;','')))
+    success(inferred)
+    assert.is_truthy(has(inferred,'SAS-TYPE-INFERENCE'))
+    assert.equals('date',inferred.sql.output_manifest.tables[1].columns[4].sas.temporal.kind)
+    assert.is_truthy(has(build((source:gsub("ym=''","ym='bad'"))),'SEM-ASSIGN'))
+  end)
+  it('rebinds WORK from the previous version and limits Delta schema additions to in-place WORK',function()
+    local lazy=build(checkout..'data orders; set work.orders; label_ym=put(ym,yymmn6.); run;',
+      {spark_lazy_work=true})
+    local code=success(lazy)
+    assert.is_true(lazy.sql.requires_python)
+    assert.equals(1,select(2,code:gsub('io%.read%("orders"%)','')))
+    assert.equals(1,select(2,code:gsub('F%.col%("__sas_date_1"%)%.isNull%(%)','')))
+    assert.is_nil(code:find('io.write(',1,true))
+    for _,mode in ipairs{'strict','idiomatic'} do
+      local opts={spark_profile='minio-delta',spark_fidelity=mode}
+      local persistent=success(build(checkout,opts))
+      assert.is_truthy(persistent:find('allow_work_additions=True',1,true))
+      local copy=success(build(checkout:gsub('data work.orders','data copy'),opts))
+      assert.is_nil(copy:find('allow_work_additions',1,true))
+    end
+    assert.is_truthy(has(build(checkout),'SEM-OVERWRITE'))
+    local raw=success(build(checkout,{spark_profile='minio-delta',spark_code_style='raw',spark_fidelity='strict'}))
+    assert.is_truthy(raw:find('allow_work_additions=True',1,true))
+    assert.is_truthy(has(build('data orders; set work.orders; run;',{spark_profile='minio-delta'}),'SEM-OVERWRITE'))
+    local dynamic='%let member=orders; data work.&member.; set work.&member.; run;'
+    assert.is_truthy(has(build(dynamic,{spark_lazy_work=true,retain_macros=true}),'SEM-OVERWRITE'))
+    for _,opts in ipairs{{spark_lazy_work=true},{spark_profile='minio-delta'}} do
+      assert.is_truthy(has(build('data mart.x; set mart.x; run;',opts),'SEM-OVERWRITE'))
+      assert.is_truthy(has(build('data orders copy; set orders; run;',opts),'SEM-OVERWRITE'))
+    end
+  end)
   it('preserves YYMMN dates and supports formatted output in both modes',function()
     for _,mode in ipairs{'strict','idiomatic'} do
       local result=build([[

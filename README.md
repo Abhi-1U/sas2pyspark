@@ -482,6 +482,14 @@ after the replacement or skip both writes after a successful batch. Keep
 the PROC APPEND BASE table outside the job's replacement outputs. With lazy WORK,
 appending to a fixed WORK member uses a DataFrame union and needs no run ID.
 
+For a DATA step with one output such as `data work.test; set work.test;`,
+`--spark-lazy-work` reads the previous DataFrame and returns a new
+`work["test"]`. The input table stays unchanged. With persistent
+`--spark-profile minio-delta`, use a single SET input and a fixed, fully
+qualified WORK name on both sides. This replaces the existing Delta table
+and allows new columns at the end. Existing names, types and order must
+match. Use a separate destination for other changes or storage profiles.
+
 On Trino 474, configure a catalog with `connector.name=delta_lake`,
 `hive.metastore.uri`, `fs.native-s3.enabled=true`, and the S3 endpoint,
 region, path-style access, and credentials for that catalog. The Trino endpoint
@@ -908,6 +916,49 @@ Both PySpark modes warn about unknown names in DROP lists. The compiler
 drops known columns and lists missing names in diagnostics and a generated
 `# WARNING SEM-PROJECTION` comment. Unknown KEEP and RENAME columns and
 projections that remove every column still cause errors.
+
+#### New columns initialized with a quoted blank
+
+For an undeclared column, a first assignment of `''` creates a one-byte
+character field in SAS. This applies even when the first branch never runs.
+Both PySpark modes report `SAS-TYPE-INFERENCE` in the diagnostics and add
+a reviewer comment for each affected column in the generated Python.
+
+```sas
+data work.report;
+    set orders;
+    if missing(checkout_date) then do;
+        month_day = '';
+        status = '';
+    end;
+    else do;
+        month_day = mdy(month(checkout_date),15,year(checkout_date));
+        status = 'READY';
+    end;
+run;
+```
+
+| Assignments in source order | Strict PySpark | Idiomatic PySpark |
+| --- | --- | --- |
+| `''` then `7` or `123` | BEST1. produces `'7'` or `'*'` | Numeric NULL, 7 or 123 |
+| `''` then MDY for January 2026 | The day count exceeds one byte and becomes `'*'` | Numeric NULL or 24121 with SAS date metadata |
+| `''` then `'READY'` | A blank or `'R'` | Five bytes, preserving `'READY'` |
+| Only `''` | One blank byte | One blank byte |
+| Numeric value first, then `''` | Numeric missing | Numeric missing |
+
+Idiomatic mode examines later assignments in the same DATA step, including
+nested IF/ELSE branches and counted DO loops. Review any changes from SAS,
+especially where a downstream join or filter used truncated text. If both
+nonblank character and numeric values are assigned to an undeclared column,
+idiomatic mode reports `SEM-ASSIGN` for review. Use INPUT or PUT to make the
+intended conversion explicit. Strict mode applies the first destination's
+type and width, including implicit conversions.
+
+Existing input columns and preceding LENGTH, FORMAT and INFORMAT declarations
+take precedence over inference. Use `.` for numeric missing and declare a date
+format when display metadata matters. The strict conversion warning describes
+possible data loss at compilation time. It does not reproduce the SAS log or
+the per-row `_ERROR_` flag.
 
 #### SET observation ranges and counts
 
@@ -2076,6 +2127,23 @@ month_text = vvalue(year_month);       /* "202601" */
 
 `put(year_month, yymmn6.)` returns the same text without requiring a FORMAT statement.
 
+A preceding numeric FORMAT or INFORMAT makes a quoted blank in the first
+assignment numeric missing. The following step also accepts `''` in place of
+the numeric missing value `.`.
+
+```sas
+data work.test;
+    set work.test;
+    format checkout_yearmonth yymmn6.;
+    if missing(checkout_date) then checkout_yearmonth = .;
+    else checkout_yearmonth = mdy(month(checkout_date),15,year(checkout_date));
+run;
+```
+
+For this in-place step, idiomatic PySpark with native inputs keeps the
+original Spark date, timestamp or string in `checkout_date`. Date arithmetic
+uses a temporary day count. Only `checkout_yearmonth` is added to the output.
+
 Idiomatic PySpark additionally accepts `B8601DA8.` for both INPUT and PUT.
 Additional PUT formats include `YEAR2.`, `YEAR4.`, `JULIAN5.`, `JULIAN7.`,
 `JULDAY3.`, `YYMM5.`–`YYMM7.` and `MMYY5.`–`MMYY7.`.
@@ -2612,10 +2680,15 @@ Run the migration regression tests from the package root in the Spark
 environment with Delta Lake enabled. Each script uses an isolated catalog.
 
 ```sh
-for suite in ordered_state review_values sql_review mutations; do
+for suite in ordered_state review_values sql_review mutations assignment_types; do
   PYTHONPATH=. python3 "tests/integration/spark_${suite}.py" || exit 1
 done
 ```
+
+To check blank-first assignments against MinIO, run
+`PYTHONPATH=. python3 tests/integration/spark_assignment_types.py --minio`
+in the Spark environment. The test uses an in-memory catalog and a private
+warehouse under `SAS_RUNTIME_WAREHOUSE`. It removes its test tables on exit.
 
 To exercise the Docker Hive metastore and MinIO warehouse, run
 `PYTHONPATH=. python3 tests/integration/spark_review_values.py --lakehouse`

@@ -449,7 +449,7 @@ local function run(options)
     output = require('sas2pyspark.output_manifest').encode(result.sql.output_manifest)
   else
     if result.sql.macro_stubs then fail('Unimplemented macros require PySpark Python output') end
-    if result.sql.requires_python then fail('Table mutations, PROC EXPORT and SELECT INTO require PySpark Python output') end
+    if result.sql.requires_python then fail('In-place WORK steps, table mutations, PROC EXPORT and SELECT INTO require PySpark Python output') end
     if result.sql.runtime_functions then fail('SAS runtime functions require PySpark Python output') end
     output = render_sql(result.sql.statements)
   end

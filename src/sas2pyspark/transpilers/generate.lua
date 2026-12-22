@@ -176,7 +176,7 @@ local function emit_python(steps,bundle,clean,profile)
     end
     if step.frame and step.target then
       definition[#definition+1]='    return '..step.frame
-      definition[#definition+1]=python.output_call(profile,name..'()',step.target,bundle.macro_parameters)
+      definition[#definition+1]=python.output_call(profile,name..'()',step.target,bundle.macro_parameters,step.work_update)
     else
       definition[#definition+1]=name..'()'
     end
@@ -248,7 +248,7 @@ local function emit_python(steps,bundle,clean,profile)
               call=python.output_call(profile,call,name,bundle.macro_parameters)
             else
               lines[#lines+1]=frame..' = '..call
-              call=python.output_call(profile,frame,name)
+              call=python.output_call(profile,frame,name,nil,step.work_update)
             end
           elseif root and root.macro_capture then
             if clean and (root.macro_capture_name or bundle.native_columns) then
@@ -375,20 +375,24 @@ function M.emit(ir, ctx)
     local names=ir.lets and ir.lets.steps[graph.origin.span.let_step]
     if bundle.macro_parameters then bundle.macro_parameters.names=names end
     local root=graph.roots[1]
+    local work_update=root and root.kind=='Emit' and root.target.properties and root.target.properties.work_update
     if root and root.macro_capture then bundle.requires_python,bundle.macro_capture=true,true end
     local export=root and root.kind=='Procedure' and root.plan.kind=='export' and root.plan
     if export then bundle.requires_python,bundle.has_export=true,true end
     local mutation=root and root.kind=='Procedure' and root.plan.kind=='mutation' and root.plan
-    if mutation then
-      bundle.requires_python,bundle.has_mutations=true,true
+    if work_update or mutation then
+      bundle.requires_python=true
       -- The macro pass records fixed spellings with a false sentinel.
-      -- An unrelated retained value must not block a static mutation.
+      -- A runtime override could redirect a WORK update to a permanent table.
       for _,template in pairs(names and names.tables or {}) do
         if template then
-          return nil,{{code='SEM-MUTATION',severity='error',span=graph.origin.span,
-            message='Table mutations require fixed dataset names'}}
+          return nil,{{code=work_update and 'SEM-OVERWRITE' or 'SEM-MUTATION',severity='error',span=graph.origin.span,
+            message=work_update and 'In-place WORK steps require fixed dataset names' or 'Table mutations require fixed dataset names'}}
         end
       end
+    end
+    if mutation then
+      bundle.has_mutations=true
       if mutation.action=='drop' or mutation.action=='rename' or mutation.action=='kill' then
         local key=mutation.target and dataset_key(mutation.target)
         local manifest=bundle.output_manifest.tables
@@ -487,6 +491,7 @@ function M.emit(ir, ctx)
     end
     emission_context.requires_column_fold=false
     emission_context.external_inputs=graph.external_inputs
+    emission_context.work_update=work_update
     emission_context.macro_parameters=bundle.macro_parameters
     if graph.sequential_merge or graph.reference_id then
       -- These operators require native DataFrames. Never replay a volatile
@@ -648,7 +653,7 @@ function M.emit(ir, ctx)
           end
         end
         if not native then
-          native,frame=data.dataframe(graph,(columns or names) and emission_context or ctx,tables)
+          native,frame=data.dataframe(graph,(columns or names or work_update) and emission_context or ctx,tables)
           if delta_builder and native and frame then
             native[#native]=nil
             target=root.target.name
@@ -749,8 +754,10 @@ function M.emit(ir, ctx)
       end
       local warnings={}
       if is_sort then warnings[1]=sort.order_warning(root.input.plan,line) end
-      for code,message in pairs(graph.warnings or {}) do
-        warnings[#warnings+1]='# WARNING '..code..' '..message:gsub('[\r\n]',' ')
+      for code,messages in pairs(graph.warnings or {}) do
+        for _,message in ipairs(type(messages)=='table' and messages or {messages}) do
+          warnings[#warnings+1]='# WARNING '..code..' '..message:gsub('[\r\n]',' ')
+        end
       end
       if emission_context.udf_candidates then
         -- Discard candidates from abandoned emission paths and pruned assignments.
@@ -776,7 +783,7 @@ function M.emit(ir, ctx)
       -- A stub can have side effects. Do not combine macro-generated
       -- operations across a call whose implementation is still unknown.
       if ir.macro_stubs then group=nil end
-      python_steps[index]={first=first,last=#bundle.statements,root=root,label=label,names=names,
+      python_steps[index]={first=first,last=#bundle.statements,root=root,label=label,names=names,work_update=work_update,
         stub_through=graph.origin.span.stub_through,lazy_reads=lazy_reads,
         order_warning=#warnings>0 and table.concat(warnings,'\n'),
         native=native,group=group,frame=frame,target=target,reads=reads,inputs=inputs,mutation=mutation}
