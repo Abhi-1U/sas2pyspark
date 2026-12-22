@@ -1,0 +1,5 @@
+libname,memname,name,type,length,varnum
+LIB,ORDERS,order_id,numeric,8,1
+LIB,ORDERS,amount,numeric,8,2
+LIB,PAYMENTS,order_id,numeric,8,1
+LIB,PAYMENTS,paid,numeric,8,2

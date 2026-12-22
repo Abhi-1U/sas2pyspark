@@ -1,0 +1,39 @@
+{
+  "latest": {
+    "WORK.ORDERS": "WORK.ORDERS_step_3"
+  },
+  "steps": [
+    {
+      "line": 1,
+      "kind": "DATA",
+      "reads": [
+        "LIB.ORDERS"
+      ],
+      "versions": {
+        "WORK.ORDERS": "WORK.ORDERS_step_1"
+      }
+    },
+    {
+      "line": 6,
+      "kind": "DATA",
+      "reads": [
+        "WORK.ORDERS_step_1"
+      ],
+      "versions": {
+        "WORK.ORDERS": "WORK.ORDERS_step_2"
+      }
+    },
+    {
+      "line": 11,
+      "kind": "DATA",
+      "reads": [
+        "WORK.ORDERS_step_2",
+        "LIB.PAYMENTS"
+      ],
+      "versions": {
+        "WORK.ORDERS": "WORK.ORDERS_step_3"
+      }
+    }
+  ],
+  "warnings": []
+}

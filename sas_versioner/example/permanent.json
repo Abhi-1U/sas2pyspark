@@ -1,0 +1,26 @@
+{
+  "latest": {
+    "A.ORDERS": "A.ORDERS_step_1"
+  },
+  "steps": [
+    {
+      "line": 1,
+      "kind": "DATA",
+      "reads": [
+        "A.ORDERS"
+      ],
+      "versions": {
+        "A.ORDERS": "A.ORDERS_step_1"
+      }
+    },
+    {
+      "line": 5,
+      "kind": "DATA",
+      "reads": [
+        "A.ORDERS_step_1"
+      ],
+      "versions": {}
+    }
+  ],
+  "warnings": []
+}
