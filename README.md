@@ -6,6 +6,8 @@ A Lua library for translating SAS DATA steps and procedures into SQL or a PySpar
 
 For input data, the standalone [sas2parquet CLI and Python library](sas2parquet/README.md) converts SAS7BDAT files, CSVs and pandas DataFrames to chunked Parquet locally or on MinIO.
 
+For independent validation, [sas_reconciler](sas_reconciler/README.md) compares a local SAS file with a Trino table using DuckDB. It reports keyed row counts, numeric sums and character frequencies in Excel without requiring Parquet access.
+
 ## Install and run
 
 The compiler requires only Lua 5.3 or 5.4 and LPeg 1.0 or later. From the unpacked package directory, install with LuaRocks.

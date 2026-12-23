@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sas-reconciler"
+version = "0.1.0"
+description = "Compare SAS datasets and Trino table aggregates in DuckDB"
+requires-python = ">=3.10"
+dynamic = ["dependencies"]
+readme = "README.md"
+
+[tool.setuptools.dynamic]
+dependencies = {file = ["requirements.txt"]}
+
+[project.scripts]
+sas-reconciler = "sas_reconciler.__main__:main"
+
+[tool.setuptools]
+packages = ["sas_reconciler"]
+package-dir = {sas_reconciler = "."}
+
+[tool.setuptools.package-data]
+sas_reconciler = ["example.json"]

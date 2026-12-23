@@ -1,0 +1,31 @@
+{
+  "source": {
+    "file": "orders.sas7bdat",
+    "keys": ["REGION", "CUSTOMER_ID"]
+  },
+  "target": {
+    "catalog": "iceberg",
+    "schema": "analytics",
+    "table": "orders",
+    "keys": ["region_code", "Customer ID"]
+  },
+  "numeric_columns": {
+    "TOTAL_AMOUNT": "Total Amount",
+    "INTEREST_TAX": "Interest+Tax"
+  },
+  "character_columns": {
+    "STATUS": "Customer:Status",
+    "SEGMENT": "customer_segment"
+  },
+  "comparison": {
+    "absolute_tolerance": 0.01,
+    "relative_tolerance": 0,
+    "batch_size": 50000,
+    "character_batch_size": 8,
+    "max_report_rows": 50000
+  },
+  "output": {
+    "report": "orders-check.xlsx",
+    "database": "orders-check.duckdb"
+  }
+}
