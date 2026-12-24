@@ -161,7 +161,7 @@ local function projection(c,s,ctx)
   end
   local sql=scalar(c.expr,s,ctx); if not sql then return nil end
   local alias=c.alias
-  if ctx.distinct and s.dialect.render_partition_key and c.expr.type then
+  if (ctx.distinct or c.set_key) and s.dialect.render_partition_key and c.expr.type then
     sql=s.dialect.render_partition_key(sql,c.expr.type)
     alias=alias or c.expr.output_name
   elseif ctx.group_keys then
@@ -598,7 +598,7 @@ emit_query=function(q,s,target)
     if #references({q.where,q.joins,q.group_by,q.having},{calculated=true,CalculatedRef=true})>0 then
       return add(s,'SQL-030','Unlowered CALCULATED outside SELECT/ORDER BY',q)
     end
-    if not q.distinct and s.ctx.options and s.ctx.options.spark_native_inputs and #(q.group_by or {})==0
+    if not q.distinct and not q.hidden_join_columns and s.ctx.options and s.ctx.options.spark_native_inputs and #(q.group_by or {})==0
         and (not target or s.dialect.create_projected_table_as) then
       for _,field in ipairs(q.columns) do
         if field.wildcard_width then

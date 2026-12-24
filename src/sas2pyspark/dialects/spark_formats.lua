@@ -350,7 +350,15 @@ function M.functions.INPUT(args,node,ctx)
   local spec=node.resolved_signature
   local sql=args[1]
   if spec.custom then return custom(sql,spec.custom,ctx) end
-  if spec.family:sub(1,1)=='$' then return native.SAS_CHAR_PAD({sql,tostring(spec.width)}) end
+  if spec.family:sub(1,1)=='$' then
+    local width=tostring(spec.width)
+    local field=native.SAS_CHAR_PAD({sql,width})
+    if spec.family=='$' then
+      local shifted=native.SAS_CHAR_PAD({"NULLIF(TRIM(field), '.')",width})
+      return 'ELEMENT_AT(TRANSFORM(ARRAY('..field..'), field -> '..shifted..'), 1)'
+    end
+    return field
+  end
   sql='SUBSTRING('..sql..', 1, '..spec.width..')'
   sql='TRIM('..sql..')'
   if spec.pattern or spec.family=='ANYDTDTE' then return input_date(sql,spec) end

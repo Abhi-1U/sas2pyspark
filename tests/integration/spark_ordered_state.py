@@ -67,6 +67,19 @@ data runs(keep=x total);
     total+y;
     if last.x then output;
 run;
+data guarded;
+    set src;
+    by x notsorted;
+    retain total high low;
+    if first.x then do; total=0; high=.; low=.; end;
+    if seq ne 2 then prior=lag(y);
+    if x=1 then prior2=lag2(y);
+    if not missing(y) then do;
+        total+y;
+        high=max(high,y);
+        low=min(low,y);
+    end;
+run;
 """
 
 
@@ -102,7 +115,7 @@ def verify(spark):
                 work["emitted"] = spark.table("delta_copy")
         else:
             scope["run"](spark)
-            work = {name: spark.table(name) for name in ("emitted", "exitval", "nested", "runs")}
+            work = {name: spark.table(name) for name in ("emitted", "exitval", "nested", "runs", "guarded")}
             assert verify_schema(spark, manifest) == []
 
         for name, count in (("emitted", 2), ("exitval", 1), ("nested", 4)):
@@ -117,6 +130,12 @@ def verify(spark):
                     assert row.last_id == (row.id if row.j == 2 else None), row
         runs = Counter(tuple(row) for row in work["runs"].select("x", "total").collect())
         assert runs == expected, (mode, native, runs)
+        guarded = work["guarded"].orderBy("seq").select("prior", "prior2", "total", "high", "low").collect()
+        assert [tuple(row) for row in guarded] == [
+            (None, None, 10, 10, 10), (None, None, 20, 20, 20), (10, None, 30, 30, 30),
+            (30, 10, 35, 30, 5), (5, None, 0, None, None), (None, None, 6, 6, 6),
+            (6, 30, 0, None, None), (None, None, 8, 8, 8),
+        ], (mode, native, guarded)
         print(mode, "native inputs", native, "BIGINT and NOTSORTED passed", flush=True)
 
 

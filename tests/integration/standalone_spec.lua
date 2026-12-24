@@ -31,31 +31,73 @@ describe('Standalone runtime',function()
     return r.sql.python
   end
 
-  it('embeds every runtime module except the optional math and workbook writers',function()
+  it('includes only the selected SQL function and its dependencies',function()
     local job=generate('minio-delta','strict',true)
-    local expected,actual={},{}
-    for name in require('lfs').dir('sas_runtime') do
-      if name:match('%.py$') and name~='_mpmath.py' and name~='_xlsx.py' then expected[name]=true end
+    for _,name in ipairs{'fact','scalar','register_sql','write','_resolve'} do
+      assert.is_truthy(job:find('def '..name..'(',1,true),name)
     end
-    for name in job:gmatch('\n    "([%w_]+%.py)": ') do actual[name]=true end
-    assert.same(expected,actual)
-    assert.is_nil(job:find('openpyxl',1,true))
-    assert.is_nil(job:find('et_xmlfile',1,true))
-    assert.is_nil(job:match('# %%%% Generated PySpark job.*warnings%.warn%('))
+    for _,name in ipairs{'gamma','mort','prxmatch','strict_errors','read','libname','protect_replacements'} do
+      assert.is_nil(job:find('def '..name..'(',1,true),name)
+    end
+    assert.is_nil(job:find('warnings.warn(',1,true))
     assert.equals(job,generate('minio-delta','strict',true))
   end)
 
+  it('resolves generated character kernels and ignores helper names in literals',function()
+    local r=compiler.transpile([[
+      data result; x=anydigit('a1'); y=kupcase('a'); z='SAS.mort(1,2,3)'; run;
+    ]],{dialect='pyspark',spark_profile='generic',standalone=true})
+    assert.is_true(r.ok,r.diagnostics[1] and r.diagnostics[1].message)
+    local job=r.sql.python
+    for _,snippet in ipairs{'anydigit = _class_function(', 'def _bytes(', 'def _position_range(',
+        'def upcase(', 'def kupcase(', 'SAS.mort(1,2,3)'} do
+      assert.is_truthy(job:find(snippet,1,true),snippet)
+    end
+    for _,snippet in ipairs{'anyalpha =', 'def lowcase(', 'def mort(', 'globals()'} do
+      assert.is_nil(job:find(snippet,1,true),snippet)
+    end
+  end)
+
+  it('adds no helper block to a native Spark job',function()
+    local r=compiler.transpile('data result; x=5; run;',{
+      dialect='pyspark',spark_profile='generic',standalone=true,
+    })
+    assert.is_true(r.ok)
+    assert.is_nil(r.sql.python:find('_sas_helpers',1,true))
+    assert.is_nil(r.sql.python:find('sas_runtime',1,true))
+  end)
+
+  it('retains the date normalizer defined by the generated job',function()
+    local r=compiler.transpile('data result; set src; part=day(d); run;',{
+      dialect='pyspark',spark_fidelity='idiomatic',spark_lazy_work=true,standalone=true,
+      schema_provider={src={{name='d',type='numeric',format='DATE9.'}}},
+    })
+    assert.is_true(r.ok,r.diagnostics[1] and r.diagnostics[1].message)
+    local job=r.sql.python
+    assert.is_truthy(job:find('def _sas_date_inputs(',1,true))
+    assert.is_truthy(job:find('_sas_date_inputs(df_src, "d")',1,true))
+    assert.is_nil(job:find('sas_runtime',1,true))
+  end)
+
   for _,profile in ipairs{'generic','minio-hive','minio-delta'} do
-    it('uses the embedded package only when requested for '..profile,function()
+    it('copies definitions only in standalone mode for '..profile,function()
       for _,mode in ipairs{'strict','idiomatic'} do
         local job=generate(profile,mode,true)
-        local name=assert(job:match('_load_sas_runtime%("(_sasrt_%x+)"'))
-        assert.is_nil(job:find('from sas_runtime',1,true))
-        assert.is_truthy(job:find('from '..name..' import functions as SAS',1,true))
-        assert.is_truthy(job:find('    _distribute_sas_runtime(spark)',1,true))
+        for _,snippet in ipairs{'sas_runtime','_sasrt_','addPyFile','zipfile','importlib',
+            'TemporaryDirectory','sys.path','exec(','openpyxl','mpmath'} do
+          assert.is_nil(job:find(snippet,1,true),snippet)
+        end
+        assert.is_truthy(job:find('def fact(',1,true))
+        assert.is_truthy(job:find('def column(',1,true))
+        if mode=='idiomatic' then
+          assert.is_truthy(job:find('SAS.fact(',1,true))
+          assert.is_nil(job:find('def register_sql(',1,true))
+        else
+          assert.is_truthy(job:find('SAS.register_sql(',1,true))
+        end
         local default=generate(profile,mode,nil)
         assert.is_truthy(default:find('from sas_runtime import functions as SAS',1,true))
-        assert.is_nil(default:find('_load_sas_runtime',1,true))
+        assert.is_nil(default:find('def fact(',1,true))
       end
     end)
   end
@@ -86,7 +128,7 @@ describe('Standalone workbook exports',function()
       assert.is_truthy(job:find('# WARNING '..d.code..' '..d.message,1,true))
       assert.is_truthy(job:find('warnings.warn("'..d.message..'", RuntimeWarning)',1,true))
       assert.is_nil(job:find('from openpyxl',1,true))
-      assert.is_nil(job:find('import export_file',1,true))
+      assert.is_nil(job:find('def export_file(',1,true))
       assert.is_nil(job:find('out.xlsx',1,true))
       assert.is_nil(job:find('io.read(',1,true))
     end
@@ -104,6 +146,9 @@ describe('Standalone workbook exports',function()
     assert.equals(3,#r.diagnostics)
     assert.equals('SEM-STANDALONE-MPMATH',r.diagnostics[2].code)
     assert.equals(2,select(2,r.sql.python:gsub('warnings%.warn%("Skipped PROC EXPORT','')))
+    assert.is_truthy(r.sql.python:find('def _csv(',1,true))
+    assert.is_nil(r.sql.python:find('write_workbook',1,true))
+    assert.is_nil(r.sql.python:find('def put(',1,true))
     assert.is_truthy(r.sql.python:find('dbms="csv"',1,true))
     assert.is_nil(r.sql.python:find('dbms="xlsx"',1,true))
   end)

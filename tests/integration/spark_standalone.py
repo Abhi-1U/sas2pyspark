@@ -35,16 +35,19 @@ import runpy
 import subprocess
 import sys
 import warnings
+from importlib import import_module
 from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from pyspark.sql import SparkSession
 
 COMPILER = Path(__file__).resolve().parents[2] / "cli/sas2pyspark"
 SOURCE = """proc sql;
 select n, sqrt(n) as root, fact(n) as factorial,
-       putn(n, fmt) as rendered, beta(n, 2) as skipped
+       putn(n, fmt) as rendered, prxmatch(pattern, fmt) as matchpos,
+       beta(n, 2) as skipped
 from sample;
 quit;
 """
@@ -57,37 +60,52 @@ quit;
 EXPORT = """proc export data=unavailable outfile="report.xlsx" dbms=xlsx replace;
 sheet="Monthly";
 run;
-proc export data=sample outfile="report.csv" dbms=csv replace;
+proc export data=sample(keep=n fmt) outfile="report.csv" dbms=csv replace;
 run;
 """
 SCHEMA = """libname,memname,name,type,length,varnum
 WORK,SAMPLE,n,numeric,8,1
 WORK,SAMPLE,fmt,character,12,2
+WORK,SAMPLE,pattern,character,12,3
 """
 
 
-def check_isolation(_=None):
+def check_isolation(task=None):
     for name in ("sas_runtime", "mpmath", "openpyxl", "et_xmlfile"):
         assert find_spec(name) is None, f"Use a clean PySpark environment without {name}"
+    if task is not None:
+        assert find_spec("standalone_strict_job") is None, "Driver module leaked to worker"
 
 
-def check_imports(source, filename):
-    """Check the job and the embedded module sources, including unexecuted branches."""
+def check_helpers(source, filename, program):
+    """Require ordinary Python definitions and no runtime package delivery."""
     tree = ast.parse(source, filename=filename)
+    forbidden = {"sas_runtime", "mpmath", "openpyxl", "et_xmlfile", "zipfile", "zipimport", "importlib"}
+    if program != EXPORT:  # CSV export uses a temporary directory for its output.
+        forbidden.add("tempfile")
+    definitions = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             modules = [alias.name for alias in node.names]
-        elif isinstance(node, ast.ImportFrom) and not node.level:
+        elif isinstance(node, ast.ImportFrom):
+            assert not node.level, f"{filename}:{node.lineno} uses a relative import"
             modules = [node.module]
-        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-              and node.func.id == "_load_sas_runtime"):
-            for name, text in ast.literal_eval(node.args[1]).items():
-                check_imports(text, name)
-            continue
         else:
+            if isinstance(node, ast.FunctionDef):
+                definitions.add(node.name.rsplit("_", 1)[-1])
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name):
+                    assert node.func.id not in {"__import__", "exec", "eval", "compile"}, filename
+                if isinstance(node.func, ast.Attribute):
+                    assert node.func.attr not in {"addPyFile", "import_module"}, filename
             continue
         for module in modules:
-            assert module.split(".")[0] != "sas_runtime", f"{filename}:{node.lineno} imports {module}"
+            assert module.split(".")[0] not in forbidden and not module.startswith("_sasrt_"), \
+                f"{filename}:{node.lineno} imports {module}"
+    unused = definitions & {"mort", "compfuzz", "prxchange"}
+    assert not unused, f"{filename} includes unused helpers {unused}"
+    for helper in ("fact", "prxmatch"):
+        assert (helper in definitions) == (program == SOURCE), (filename, helper)
 
 
 def generate(job, mode, program=SOURCE):
@@ -100,24 +118,31 @@ def generate(job, mode, program=SOURCE):
         result = subprocess.run([
             "lua", COMPILER, "-i", source, "-s", schema, "-t", "pyspark",
             "--spark-profile", "minio-delta", "--spark-fidelity", mode, *flags,
-            "--standalone", "-o", "-",
+            "--standalone", "--fail-on-incomplete", "--allow-incomplete", "mpmath,openpyxl", "-o", "-",
         ], cwd=staging, check=True, stdout=subprocess.PIPE)
-        check_imports(result.stdout, job.name)
+        check_helpers(result.stdout, job.name, program)
         job.write_bytes(result.stdout)
 
 
 def verify(spark, directory, options):
     # Check the Python executor environment before any job can ship its runtime.
     spark.sparkContext.parallelize([0, 1], 2).foreach(check_isolation)
-    sample = spark.createDataFrame([(1., "date9."), (4., "yymmdd10.")], "n double, fmt string")
+    sample = spark.createDataFrame([(1., "date9.", "/[0-9]+/"), (4., "yymmdd10.", "/mm/")],
+                                   "n double, fmt string, pattern string")
     sample.createOrReplaceTempView("sample")
 
     # Exercise both SQL UDF registration and direct Column expressions in one
     # session. Defer actions until both generated modules have been loaded.
     with warnings.catch_warnings(record=True) as seen:
         warnings.simplefilter("always", RuntimeWarning)
-        strict = runpy.run_path(str(directory / "strict.py"))["run"]
-        sql_result, = strict(spark, partitions={})
+        # A named import lets cloudpickle choose a module reference if the
+        # generated helpers aren't self-contained. Only the driver sees it.
+        sys.path.insert(0, str(directory / "driver"))
+        try:
+            strict = import_module("standalone_strict_job")
+        finally:
+            sys.path.pop(0)
+        sql_result, = strict.run(spark, partitions={})
         lazy = runpy.run_path(str(directory / "idiomatic.py"))["run"]
         _, (column_result,) = lazy(spark, inputs={"sample": sample}, partitions={})
     assert sum("BETA requires mpmath" in str(w.message) for w in seen) == 2
@@ -125,8 +150,8 @@ def verify(spark, directory, options):
         assert dict(result.dtypes)["skipped"] == "double"
         rows = result.orderBy("n").collect()
         assert [tuple(row) for row in rows] == [
-            (1., 1., 1., "02JAN1960", None),
-            (4., 2., 24., "1960-01-05", None),
+            (1., 1., 1., "02JAN1960", 5., None),
+            (4., 2., 24., "1960-01-05", 3., None),
         ], rows
 
     # No schema or Spark table is supplied for the skipped Excel export.
@@ -160,8 +185,9 @@ def main():
     os.environ["PYSPARK_PYTHON"] = sys.executable
     with TemporaryDirectory() as temp:
         directory = Path(temp)
-        for mode in ("strict", "idiomatic"):
-            generate(directory / f"{mode}.py", mode)
+        (directory / "driver").mkdir()
+        generate(directory / "driver" / "standalone_strict_job.py", "strict")
+        generate(directory / "idiomatic.py", "idiomatic")
         generate(directory / "export.py", "strict", EXPORT)
         builder = (SparkSession.builder.master("local[2]").appName("Standalone jobs")
                    .config("spark.sql.catalogImplementation", "in-memory")
@@ -182,7 +208,9 @@ def main():
             spark = builder.getOrCreate()
             spark.sparkContext.setLogLevel("ERROR")
             try:
-                verify(spark, directory, args)
+                with patch.object(spark.sparkContext, "addPyFile",
+                                  side_effect=AssertionError("Standalone jobs may not ship packages")):
+                    verify(spark, directory, args)
             finally:
                 spark.stop()
         finally:

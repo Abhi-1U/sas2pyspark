@@ -49,9 +49,80 @@ local function present(d,key)
   return is_text(key.type) and sql.." <> ''" or sql..' IS NOT NULL'
 end
 
+-- The SQL form is also used by strict standalone jobs. These Spark aggregates
+-- mirror the native Column helpers and never expand FREQ into duplicate rows.
+local function summary_pairs(x,mass)
+  return "COLLECT_LIST(CASE WHEN "..x.." IS NOT NULL AND "..mass.." > 0 THEN NAMED_STRUCT("..
+    "'x', CAST("..x.." AS DOUBLE), 'w', CAST("..mass.." AS DOUBLE)) END)"
+end
+
+local function summary_quantile(x,mass,percent)
+  local items='SORT_ARRAY('..summary_pairs(x,mass)..')'
+  local target='AGGREGATE('..items..', 0D, (s,r) -> s + r.w) * '..(percent/100)..'D'
+  return 'AGGREGATE('..items..", NAMED_STRUCT('target', "..target..", 'total', 0D, "..
+    "'previous', CAST(NULL AS DOUBLE), 'answer', CAST(NULL AS DOUBLE)), "..
+    "(s,r) -> NAMED_STRUCT('target', s.target, 'total', s.total + r.w, 'previous', r.x, "..
+    "'answer', COALESCE(s.answer, CASE WHEN s.total + r.w > s.target THEN "..
+    "CASE WHEN s.total = s.target THEN s.previous / 2D + r.x / 2D ELSE r.x END END)), s -> s.answer)"
+end
+
+local function summary_variance(x,mass,divisor)
+  local fold='AGGREGATE('..summary_pairs(x,mass)..", NAMED_STRUCT('w', 0D, 'mean', 0D, 'm2', 0D), "..
+    "(s,r) -> NAMED_STRUCT('w', s.w + r.w, 'mean', s.mean + (r.w / (s.w + r.w)) * (r.x - s.mean), "..
+    "'m2', s.m2 + s.w * (r.w / (s.w + r.w)) * (r.x - s.mean) * (r.x - s.mean)), "..
+    "s -> CASE WHEN s.w > 0 THEN s.m2 END)"
+  return 'CASE WHEN '..divisor..' > 0 THEN TRY_DIVIDE('..fold..', '..divisor..') END'
+end
+
+local function summary_stat(d,plan,fn,x,freq,mass)
+  local function count(missing)
+    if not plan.freq then return missing and 'COUNT(CASE WHEN '..x..' IS NULL THEN 1 END)' or 'COUNT('..x..')' end
+    return 'COALESCE(SUM(CASE WHEN '..x..(missing and ' IS NULL' or ' IS NOT NULL')..' THEN '..freq..' END), 0D)'
+  end
+  local weighted=plan.weight or plan.freq
+  local function finite(value)
+    return d.finite_summary and d.finite_summary('SUM',value) or value
+  end
+  if fn=='COUNT' or fn=='NMISS' then return count(fn=='NMISS') end
+  if fn=='RANGE' then return finite('MAX('..x..') - MIN('..x..')') end
+  if fn=='QRANGE' then return finite(summary_quantile(x,mass,75)..' - '..summary_quantile(x,mass,25)) end
+  if fn==50 then fn='MEDIAN' end
+  if type(fn)=='number' or fn=='MEDIAN' and weighted then
+    return summary_quantile(x,mass,fn=='MEDIAN' and 50 or fn)
+  end
+  local sumwgt='COALESCE(SUM(CASE WHEN '..x..' IS NOT NULL THEN '..mass..' END), 0D)'
+  if fn=='SUMWGT' then return finite(sumwgt) end
+  if fn=='SUM' or fn=='AVG' then
+    if not weighted and fn=='AVG' then return finite('AVG('..x..')') end
+    local term=weighted and x..' * '..mass or x
+    local total='COALESCE(SUM('..term..'), 0D)'
+    return finite(fn=='SUM' and total or 'TRY_DIVIDE('..total..', '..sumwgt..')')
+  end
+  if fn=='VAR_SAMP' or fn=='STDDEV_SAMP' then
+    if weighted then
+      local divisor=({DF=count(false)..' - 1D',N=count(false),WDF=sumwgt..' - 1D',WGT=sumwgt})[plan.vardef]
+      local variance=summary_variance(x,mass,'('..divisor..')')
+      return finite(fn=='STDDEV_SAMP' and 'SQRT('..variance..')' or variance)
+    elseif plan.vardef=='N' or plan.vardef=='WGT' then fn=fn:gsub('SAMP','POP') end
+  end
+  return fn..'('..x..')'
+end
+
 local function means(d,plan)
   local groups,classes,selects,where={},{},{},{}
   local names={}
+  local freq='1D'
+  if plan.freq then
+    freq='CAST(FLOOR('..physical(d,plan.freq)..') AS DOUBLE)'
+    where[#where+1]=freq..' >= 1D'
+  end
+  local mass=freq
+  if plan.weight then
+    local weight='NANVL(CAST('..physical(d,plan.weight)..' AS DOUBLE), CAST(NULL AS DOUBLE))'
+    where[#where+1]=weight..(plan.exclude_nonpositive and ' > 0D' or ' IS NOT NULL')
+    mass='('..freq..' * GREATEST('..weight..', 0D))'
+  end
+  local mask_name=d.quote_identifier(plan.mask_name)
   for _,key in ipairs(plan.by) do
     local sql=normalized(d,key)
     groups[#groups+1]=sql
@@ -60,6 +131,9 @@ local function means(d,plan)
   end
   for i,key in ipairs(plan.class) do
     local sql=normalized(d,key)
+    if plan.types then
+      sql='CASE WHEN ('..mask_name..' & '..(1 << (#plan.class-i))..') <> 0 THEN '..sql..' END'
+    end
     classes[i]=sql
     selects[#selects+1]=output_group(d,sql,key)
     names[#names+1]=d.quote_identifier(key.name)
@@ -67,22 +141,23 @@ local function means(d,plan)
   end
   local mask=tostring((1 << #classes)-1)
   local type_value=mask
-  if #classes>0 and not plan.nway then
-    type_value=mask..' - GROUPING_ID('..table.concat(classes,', ')..')'
+  if #classes>0 and not plan.nway and not plan.types then
+    type_value=mask..' - GROUPING_ID()'
     groups[#groups+1]='CUBE ('..table.concat(classes,', ')..')'
   else
     for _,key in ipairs(classes) do groups[#groups+1]=key end
   end
+  if plan.types then
+    type_value=mask_name
+    groups[#groups+1]=mask_name
+  end
   selects[#selects+1]=type_value..' AS '..d.quote_identifier('_TYPE_')
-  selects[#selects+1]='COUNT(*) AS '..d.quote_identifier('_FREQ_')
+  local frequency=plan.freq and 'COALESCE(SUM('..freq..'), 0D)' or 'COUNT(*)'
+  selects[#selects+1]=frequency..' AS '..d.quote_identifier('_FREQ_')
   names[#names+1]=d.quote_identifier('_TYPE_')
   names[#names+1]=d.quote_identifier('_FREQ_')
   local function aggregate(stat)
-    local fn,arg=stat.stat,physical(d,stat.column)
-    if fn=='NMISS' then fn,arg='COUNT','CASE WHEN '..arg..' IS NULL THEN 1 END' end
-    local expr=fn..'('..arg..')'
-    if fn=='SUM' then expr='COALESCE('..expr..', 0D)' end
-    if d.finite_summary then expr=d.finite_summary(fn,expr) end
+    local expr=summary_stat(d,plan,stat.stat,physical(d,stat.column),freq,mass)
     selects[#selects+1]=expr..' AS '..d.quote_identifier(stat.name)
   end
   for _,stat in ipairs(plan.stats) do aggregate(stat) end
@@ -103,44 +178,61 @@ local function means(d,plan)
     end
   end
   local query='SELECT '..table.concat(selects,', ')..'\nFROM '..table_name(d,plan.source)
+  if plan.types then
+    query=query..'\nLATERAL VIEW EXPLODE(ARRAY('..table.concat(plan.types,', ')..')) sas_types AS '..mask_name
+  end
   if #where>0 then query=query..'\nWHERE '..table.concat(where,' AND ') end
   if #groups>0 then query=query..'\nGROUP BY '..table.concat(groups,', ') end
   if #rows>0 then query='WITH sas_statistics AS (\n'..query..'\n)\n'..table.concat(rows,'\nUNION ALL\n') end
+  if plan.project then
+    local fields={}
+    for i,item in ipairs(plan.project) do
+      fields[i]=d.quote_identifier(item.name)..' AS '..d.quote_identifier(item.alias)
+    end
+    query='SELECT '..table.concat(fields,', ')..' FROM (\n'..query..'\n) AS sas_summary'
+  end
   return query
 end
 
 local function freq(d,plan)
-  local groups,selects,conditions,fields,sort={},{},{},{},{}
+  local groups,selects,conditions={},{},{}
   local q=d.quote_identifier
-  local count='f'
+  local function key(value)
+    groups[#groups+1]=value
+    selects[#selects+1]=value..' AS '..q('k'..#groups)
+  end
+  for _,col in ipairs(plan.by) do key(normalized(d,col)) end
   if not plan.include_missing then
-    for i,key in ipairs(plan.dims) do conditions[i]=present(d,key) end
-    count='(CASE WHEN '..q('k1')..' IS NOT NULL THEN f END)'
+    for i,col in ipairs(plan.dims) do conditions[i]=present(d,col) end
   end
   local complete=table.concat(conditions,' AND ')
-  for i,key in ipairs(plan.dims) do
-    local sql=normalized(d,key)
-    if not plan.include_missing then sql='CASE WHEN '..complete..' THEN '..sql..' END' end
-    groups[i]=sql
-    local alias=q('k'..i)
-    selects[i]=sql..' AS '..alias
-    fields[i]=output_group(d,alias,key)
-    sort[i]=alias..' ASC NULLS FIRST'
+  for i,col in ipairs(plan.dims) do
+    local value=normalized(d,col)
+    -- Pearson OUTPUT has a separate NMISS within each stratum. Keep its
+    -- leading keys even when a row or column level is missing.
+    if not plan.include_missing and (not plan.statistics or i>#plan.dims-2) then
+      value='CASE WHEN '..complete..' THEN '..value..' END'
+    end
+    key(value)
   end
-  selects[#selects+1]='COUNT(*) AS f'
-  fields[#fields+1]='f AS '..q('COUNT')
-  local function percent(partition)
-    return 'TRY_DIVIDE('..count..' * 100D, SUM('..count..') OVER ('..(partition or '')..'))'
+  local where=''
+  if plan.weight then
+    local weight='NANVL(CAST('..physical(d,plan.weight)..' AS DOUBLE), CAST(NULL AS DOUBLE))'
+    selects[#selects+1]='SUM('..weight..') AS f'
+    selects[#selects+1]='MIN('..weight..') AS smallest_weight'
+    where='\nWHERE '..weight..' <> 0'
+  else selects[#selects+1]='COUNT(*) AS f' end
+  local grouped='SELECT '..table.concat(selects,', ')..'\nFROM '..table_name(d,plan.source)..where..
+    '\nGROUP BY '..table.concat(groups,', ')
+  local query=require('sas2pyspark.transpilers.frequency').project(d,plan,grouped,output_group)
+  if plan.project then
+    -- Apply output options last. A hidden grouping column may still be
+    -- needed in the denominator, cumulative window, or test stratum.
+    local fields={}
+    for i,item in ipairs(plan.project) do fields[i]=q(item.name)..' AS '..q(item.alias) end
+    query='SELECT '..table.concat(fields,', ')..' FROM (\n'..query..'\n) AS sas_frequencies'
   end
-  fields[#fields+1]=percent()..' AS '..q('PERCENT')
-  if plan.outpct then
-    fields[#fields+1]=percent()..' AS '..q('PCT_TABL')
-    fields[#fields+1]=percent('PARTITION BY '..q('k1'))..' AS '..q('PCT_ROW')
-    fields[#fields+1]=percent('PARTITION BY '..q('k2'))..' AS '..q('PCT_COL')
-  end
-  local query='SELECT '..table.concat(fields,', ')..'\nFROM (SELECT '..table.concat(selects,', ')..
-    '\nFROM '..table_name(d,plan.source)
-  return query..'\nGROUP BY '..table.concat(groups,', ')..') AS counts\nORDER BY '..table.concat(sort,', ')
+  return query
 end
 
 local function rank(d,plan)
@@ -319,18 +411,56 @@ end
 
 local function frame_means(plan,ctx,lines,groups,fields)
   local stats,defaults,analysis={},{},{}
-  local function aggregate(fn,key,name)
+  local weighted=plan.weight or plan.freq
+  local function ref(key)
     local value=source_column(ctx,key)
-    value=analysis[value] or value
-    if fn=='NMISS' then fn,value='COUNT','F.when('..value..'.isNull(), 1)' end
-    local result='F.'..fn:lower()..'('..value..')'
-    if fn=='SUM' then result='F.coalesce('..result..', F.lit(0.0))' end
-    if fn=='SUM' or fn=='AVG' then result='SAS.finite('..result..')' end
-    stats[#stats+1]=alias(result..'.cast("double")',name)
+    return analysis[value] or value
+  end
+  local function total(value)
+    return 'F.coalesce(F.sum('..value..'), F.lit(0.0))'
+  end
+  local function statistic(fn,x)
+    local function count(missing)
+      local test=x..(missing and '.isNull()' or '.isNotNull()')
+      if plan.freq then return total('F.when('..test..', repetitions)') end
+      return 'F.count('..(missing and 'F.when('..test..', 1)' or x)..')'
+    end
+    if fn=='COUNT' or fn=='NMISS' then return count(fn=='NMISS') end
+    if fn=='RANGE' then return 'SAS.finite(F.max('..x..') - F.min('..x..'))' end
+    local function percentile(p)
+      return 'SAS.summary_percentile('..x..', '..(weighted and 'mass' or 'F.lit(1.0)')..', '..p..')'
+    end
+    if fn=='QRANGE' then return 'SAS.finite('..percentile(75)..' - '..percentile(25)..')' end
+    if fn==50 then fn='MEDIAN' end
+    if type(fn)=='number' or fn=='MEDIAN' and weighted then return percentile(fn=='MEDIAN' and 50 or fn) end
+    local sumwgt=weighted and total('F.when('..x..'.isNotNull(), mass)') or count(false)
+    if fn=='SUMWGT' then return 'SAS.finite('..sumwgt..')' end
+    if fn=='SUM' or fn=='AVG' then
+      if not weighted and fn=='AVG' then return 'SAS.finite(F.avg('..x..'))' end
+      local sum=total(weighted and x..' * mass' or x)
+      return 'SAS.finite('..(fn=='SUM' and sum or 'F.try_divide('..sum..', '..sumwgt..')')..')'
+    end
+    if fn=='VAR_SAMP' or fn=='STDDEV_SAMP' then
+      if weighted then
+        local divisor=({DF=count(false)..' - 1',N=count(false),WDF=sumwgt..' - 1',WGT=sumwgt})[plan.vardef]
+        local variance='SAS.summary_variance('..x..', mass, '..divisor..')'
+        return fn=='STDDEV_SAMP' and 'F.sqrt('..variance..')' or variance
+      elseif plan.vardef=='N' or plan.vardef=='WGT' then fn=fn:gsub('SAMP','POP') end
+    end
+    return 'F.'..fn:lower()..'('..x..')'
+  end
+  local function aggregate(fn,key,name)
+    stats[#stats+1]=alias(statistic(fn,ref(key))..'.cast("double")',name)
   end
   local mask=(1 << #plan.class)-1
-  local cube=mask>0 and not plan.nway
+  local cube=mask>0 and not plan.nway and not plan.types
   local grouped='rows'
+  if plan.types then
+    local types={}
+    for i,t in ipairs(plan.types) do types[i]='F.lit('..t..')' end
+    lines[#lines+1]='rows = '..call('rows.withColumn',{lit(plan.mask_name),call('F.explode',{call('F.array',types)})})
+    groups[#groups+1]=col(plan.mask_name)
+  end
   if #groups>0 then
     -- A single struct keeps BY columns together when generating subtotals.
     if cube then
@@ -358,13 +488,24 @@ local function frame_means(plan,ctx,lines,groups,fields)
       end
       for _,stat in ipairs(plan.stats) do project(stat.column) end
       for _,key in ipairs(plan.default_variables or {}) do project(key) end
+      if plan.weight then project(plan.weight) end
+      if plan.freq then project(plan.freq) end
       lines[#lines+1]='rows = '..call('rows.select',keys)
       stats[#stats+1]='F.grouping_id().alias("group_id")'
       grouped=call('rows.cube',dimensions)
     else grouped=call('rows.groupBy',groups) end
   end
-  fields[#fields+1]=cube and '(F.lit('..mask..') - F.col("group_id"))' or 'F.lit('..mask..')'
-  stats[#stats+1]='F.count(F.lit(1)).alias("frequency")'
+  if plan.freq then
+    lines[#lines+1]='repetitions = F.floor('..ref(plan.freq)..').cast("double")'
+    lines[#lines+1]='rows = rows.filter(repetitions >= 1)'
+  end
+  if plan.weight then
+    lines[#lines+1]='weight = F.nanvl('..ref(plan.weight)..'.cast("double"), F.lit(None).cast("double"))'
+    lines[#lines+1]='rows = rows.filter('..(plan.exclude_nonpositive and 'weight > 0' or 'weight.isNotNull()')..')'
+    lines[#lines+1]='mass = F.greatest(weight, F.lit(0.0))'..(plan.freq and ' * repetitions' or '')
+  elseif plan.freq then lines[#lines+1]='mass = repetitions' end
+  fields[#fields+1]=plan.types and col(plan.mask_name) or cube and '(F.lit('..mask..') - F.col("group_id"))' or 'F.lit('..mask..')'
+  stats[#stats+1]=alias(plan.freq and total('repetitions') or 'F.count(F.lit(1))','frequency')
   fields[#fields+1]=col('frequency')
   for i,stat in ipairs(plan.stats) do
     aggregate(stat.stat,stat.column,'stat_'..i)
@@ -393,26 +534,47 @@ local function frame_means(plan,ctx,lines,groups,fields)
   end
 end
 
-local function frame_freq(plan,lines,groups,fields)
-  lines[#lines+1]='summary = '..call('rows.groupBy',groups)..'.agg(F.count(F.lit(1)).alias("frequency"))'
+local function frame_freq(plan,ctx,lines,groups,fields)
+  local first,final=#plan.by+1,#groups
+  local function partition(n,other)
+    local keys={table.unpack(fields,1,n)}
+    if other then keys[#keys+1]=fields[other] end
+    return call('Window.partitionBy',keys)
+  end
+  local agg='F.count(F.lit(1)).alias("frequency")'
+  if plan.weight then
+    lines[#lines+1]='weight = F.nanvl('..source_column(ctx,plan.weight)..'.cast("double"), F.lit(None).cast("double"))'
+    lines[#lines+1]='rows = rows.filter(weight != 0)'
+    agg='F.sum(weight).alias("frequency"), F.min(weight).alias("smallest_weight")'
+  end
+  lines[#lines+1]='summary = '..call('rows.groupBy',groups)..'.agg('..agg..')'
   local count=col('frequency')
   if not plan.include_missing then
-    lines[#lines+1]='eligible_count = F.when('..fields[1]..'.isNotNull(), '..count..')'
+    lines[#lines+1]='eligible_count = F.when('..fields[first]..'.isNotNull(), '..count..')'
     count='eligible_count'
   end
-  local function percent(key)
-    return 'F.try_divide('..count..' * 100.0, F.sum('..count..').over(Window.partitionBy('..(key or '')..')))'
+  if plan.weight then
+    lines[#lines+1]='nonnegative = F.min(F.col("smallest_weight")).over('..partition(first-1)..') >= 0'
+  end
+  local function guarded(value)
+    return plan.weight and 'F.when(nonnegative, '..value..')' or value
+  end
+  local function percent(window)
+    return guarded('F.try_divide('..count..' * 100.0, F.sum('..count..').over('..window..'))')
   end
   fields[#fields+1]=col('frequency')
-  fields[#fields+1]=percent()
+  fields[#fields+1]=percent(partition(first-1))
   if plan.outpct then
-    fields[#fields+1]=percent()
-    fields[#fields+1]=percent(fields[1])
-    fields[#fields+1]=percent(fields[2])
+    fields[#fields+1]=percent(partition(final-2))
+    fields[#fields+1]=percent(partition(final-1))
+    fields[#fields+1]=percent(partition(final-2,final))
   end
 end
 
 function M.dataframe(plan,ctx,schema)
+  if plan.kind=='freq' and (plan.statistics or plan.outcum or plan.outexpect or plan.frequency_order or plan.project) then
+    return -- SQL projection shares the marginal totals and ordering windows.
+  end
   if plan.kind=='transpose' then return transpose.dataframe(plan.spec,ctx,schema) end
   if plan.kind~='rank' and plan.kind~='means' and plan.kind~='freq' then return end
   local source=py.input(ctx,plan.source,table_name(ctx.dialect,plan.source))
@@ -437,12 +599,25 @@ function M.dataframe(plan,ctx,schema)
       -- FREQ OUT= combines incomplete observations into a missing-count
       -- row and excludes them from all percentage calculations.
       lines[#lines+1]='complete = '..complete
-      for i,value in ipairs(groups) do groups[i]=call('F.when',{'complete',value}) end
+      for i=#plan.by+1,#groups do groups[i]=call('F.when',{'complete',groups[i]}) end
     else lines[#lines+1]='rows = '..call('rows.filter',{complete}) end
   end
-  for i,value in ipairs(groups) do groups[i]=alias(value,'key_'..i) end
+  for i,value in ipairs(groups) do
+    if plan.kind=='means' and plan.types and i>#plan.by then
+      local bit=1 << (#groups-i)
+      value='F.when('..col(plan.mask_name)..'.bitwiseAND('..bit..') != 0, '..value..')'
+    end
+    groups[i]=alias(value,'key_'..i)
+  end
   if plan.kind=='means' then frame_means(plan,ctx,lines,groups,fields)
-  else frame_freq(plan,lines,groups,fields) end
+  else frame_freq(plan,ctx,lines,groups,fields) end
+  if plan.kind=='means' and plan.project then
+    local projected,selected={},{}
+    for i,item in ipairs(plan.project) do
+      projected[i],selected[i]=fields[item.index],keys[item.index]
+    end
+    fields,keys=projected,selected
+  end
   for i,field in ipairs(fields) do
     local key,output=keys[i],schema.columns[i]
     if key and is_text(key.type) then
@@ -454,8 +629,9 @@ function M.dataframe(plan,ctx,schema)
   if plan.kind=='freq' then
     -- Window partitioning can reorder the rows, so apply ORDER=INTERNAL last.
     local order={}
-    for i in ipairs(plan.dims) do
-      order[i]=col(ctx.dialect.quote_identifier(schema.columns[i].name))..'.asc_nulls_first()'
+    for i in ipairs(groups) do
+      local direction=plan.descending[i] and '.desc_nulls_last()' or '.asc_nulls_first()'
+      order[i]=col(ctx.dialect.quote_identifier(schema.columns[i].name))..direction
     end
     lines[#lines+1]='result = '..call('result.orderBy',order)
   end
@@ -476,7 +652,9 @@ function M.emit(plan,ctx)
     return {statements={append(d,plan)}},{}
   end
   local query,issues
-  if plan.kind=='transpose' then
+  if plan.kind=='contents' or plan.kind=='compare' then
+    query=require('sas2pyspark.transpilers.inspection').query(d,plan)
+  elseif plan.kind=='transpose' then
     local bundle
     bundle,issues=transpose.emit(plan.spec,ctx)
     query=bundle.sql
@@ -484,6 +662,7 @@ function M.emit(plan,ctx)
     query=({rank=rank,means=means,freq=freq})[plan.kind](d,plan)
   end
   if not query then return nil,issues end
+  if plan.report then return {statements={query}},{} end
   local sql,issue=d.create_table_as(table_name(d,plan.target),query)
   if not sql then return nil,{issue} end
   return {statements={sql}},{}

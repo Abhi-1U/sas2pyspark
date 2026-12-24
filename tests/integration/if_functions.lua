@@ -139,7 +139,7 @@ for _,mode in ipairs{'idiomatic','strict'} do
     local numeric=col.sas.type=='numeric'
     local other=numeric and '0' or col.spark_type=='BINARY' and expr or "' '"
     local test=numeric and expr..'>0' or expr.." ne ' '"
-    for _,body in ipairs{
+    for branch,body in ipairs{
       'if flag then '..assign,
       'if flag then '..assign..' else z='..other..';',
       'if flag then z='..other..';else '..assign,
@@ -148,11 +148,7 @@ for _,mode in ipairs{'idiomatic','strict'} do
     } do
       local result=compile(body,mode)
       local diagnostic=result.diagnostics[1] or {}
-      if queues[name] then
-        assert(not result.ok and diagnostic.code=='SEM-LAG-CONTEXT',mode..' '..body)
-      else
-        assert(result.ok,mode..' '..body..' '..(diagnostic.message or ''))
-      end
+      assert(result.ok,mode..' '..body..' '..(diagnostic.message or ''))
     end
     loops=loops+check_loops(mode,name,assign,other,test)
     -- Use the same calls with newly assigned arguments. A scalar Python
@@ -175,5 +171,5 @@ for _,mode in ipairs{'idiomatic','strict'} do
   assert(changing>=(mode=='idiomatic' and 178 or 110),mode..' lost loop-carried function coverage')
   print(mode,changing..' changing-input calls compiled',blocked..' restricted')
   print(mode,loops..' loop combinations compiled',(#order*4-loops)..' expected restrictions')
-  print(mode,supported..' conditional calls supported',restricted..' queue calls rejected as expected')
+  print(mode,supported..' scalar calls supported',restricted..' queue calls supported in assignments and conditions')
 end

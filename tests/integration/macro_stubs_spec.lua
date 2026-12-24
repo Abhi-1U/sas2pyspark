@@ -83,8 +83,8 @@ describe('Unimplemented macro calls in generated Python',function()
 
   it('binds nested scalar results through local variables and supported macro arguments',function()
     local code,r=review([[
-      %let today=%sysfunc(today());
-      %let month=%sysfunc(intnx(month,&today,0,b),yymmn6.);
+      %let today=%sysfunc(custom_today());
+      %let month=%sysfunc(custom_intnx(month,&today,0,b),yymmn6.);
       %macro emit(value);
         %local label;
         %let label=period-&value;
@@ -96,8 +96,8 @@ describe('Unimplemented macro calls in generated Python',function()
       %mend;
       %emit(&month);
     ]],{spark_lazy_work=true,retain_macros=true})
-    ordered(code,{'def run(','stub_value_1 = stub_sysfunc_today(spark)',
-      'float(stub_value_1)','stub_sysfunc_intnx(spark, "month", str(stub_value_1), "0", "b", "yymmn6.")',
+    ordered(code,{'def run(','stub_value_1 = stub_sysfunc_custom_today(spark)',
+      'float(stub_value_1)','stub_sysfunc_custom_intnx(spark, "month", str(stub_value_1), "0", "b", "yymmn6.")',
       'fit_sas_text("period-" + str(stub_value_2), 16)','stub_macro_newfn(spark, "7")',
       'float(stub_value_3)','F.lit(sql_parameters['})
     assert.is_nil(code:find('SAS_TODAY:',1,true))
@@ -160,8 +160,8 @@ describe('Unimplemented macro calls in generated Python',function()
       %known(%length(abc));
     ]],{spark_lazy_work=true})
     assert.is_true(r.ok)
-    assert.is_true(r.sql.authoritative)
-    assert.equals(0,#r.diagnostics)
+    assert.is_false(r.sql.authoritative)
+    assert.same({'SAS-OPTIONS-IGNORED','SAS-LIBNAME-IGNORED'},r.metadata.incomplete_codes)
     assert.is_nil(r.sql.macro_stubs)
     assert.is_nil(r.sql.python:find('NotImplementedError',1,true))
     assert.matches('n=3;',r.ast.expanded_source,1,true)

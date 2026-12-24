@@ -44,7 +44,8 @@ local comparison={['=']=true,['<>']=true,['^=']=true,['~=']=true,['!=']=true,
   ['<']=true,['<=']=true,['>']=true,['>=']=true}
 local literal=python.literal
 
-local function numeric_literal(value)
+local function numeric_literal(value,typ)
+  if typ and typ.semantic_kind=='reference_id' then return tostring(math.tointeger(value)) end
   local number=('%.17g'):format(value)
   return number:find('[.eE]') and number or number..'.0'
 end
@@ -237,7 +238,10 @@ local function membership(node,ctx,resolve)
         items[i]='SAS.trimn('..other..')'
       end
     elseif item.kind=='literal' and not item.macro_parts and type(item.value)=='number' then
-      items[#items+1]=numeric_literal(item.value)
+      items[#items+1]=numeric_literal(item.value,item.type)
+    elseif item.kind=='unary' and (item.operator=='-' or item.operator=='+')
+        and item.operand.kind=='literal' and not item.operand.macro_parts and type(item.operand.value)=='number' then
+      items[#items+1]=item.operator..numeric_literal(item.operand.value,item.operand.type)
     elseif item.kind=='missing' and item.null_represents_ordinary_missing then
       has_missing=true
     else
@@ -267,7 +271,7 @@ emit=function(node,ctx,resolve)
     if node.macro_parts and ctx.macro_parameters then
       return 'F.lit('..parameter_value(ctx,node)..')'
     end
-    if type(node.value)=='number' then return 'F.lit('..numeric_literal(node.value)..')' end
+    if type(node.value)=='number' then return 'F.lit('..numeric_literal(node.value,node.type)..')' end
     if type(node.value)=='string' then return 'F.lit('..literal(node.value,true)..')' end
   elseif kind=='missing' and node.type then
     if ctx.options.native_columns and node.type.kind=='character' and node.type.length then
@@ -321,6 +325,16 @@ emit=function(node,ctx,resolve)
   elseif kind=='in_list' and ctx.options.spark_fidelity=='idiomatic' then
     return membership(node,ctx,resolve)
   elseif kind=='conditional' then
+    if node.select_branch then
+      -- Keep long SELECT groups within Python's expression nesting limit.
+      -- The branch identifier is a single first-match CASE.
+      local branches,current={},node
+      while current.kind=='conditional' do
+        branches[#branches+1]={when=current.test,then_expr=current.if_true}
+        current=current.if_false
+      end
+      return emit({kind='case',branches=branches,else_expr=current,type=node.type},ctx,resolve)
+    end
     local test=predicate(node.test,ctx,resolve)
     if test and ctx.data_step and node.type.kind=='character' then
       local yes,no=text_literal(node.if_true),text_literal(node.if_false)
@@ -333,10 +347,24 @@ emit=function(node,ctx,resolve)
     end
     local yes,no=emit(node.if_true,ctx,resolve),emit(node.if_false,ctx,resolve)
     if test and yes and no then return python.call('F.when',{test,yes})..'.otherwise('..no..')' end
+  elseif kind=='like' then
+    local value,pattern=emit(node.value,ctx,resolve),emit(node.pattern,ctx,resolve)
+    if not value or not pattern then return end
+    if node.escape_backslashes then
+      pattern=python.call('F.replace',{text_key(pattern),
+        'F.lit('..literal('\\')..')','F.lit('..literal('\\\\')..')'})
+    end
+    local args={text_key(value),pattern}
+    if node.escape then args[3]='F.lit('..literal(node.escape)..')' end
+    local test=python.call('F.like',args)
+    return node.negated and '(~'..test..')' or test
   elseif kind=='between' and ctx.options.spark_fidelity=='idiomatic' then
     local value=emit(node.value,ctx,resolve)
     local low,high=emit(node.low,ctx,resolve),emit(node.high,ctx,resolve)
     if not value or not low or not high then return end
+    if node.integer_range then
+      return 'F.coalesce(('..value..').between('..low..', '..high..'), F.lit(False))'
+    end
     local char=node.operand_type=='character'
     -- SAS accepts either endpoint order, including bounds supplied per row.
     local function within(a,b)
@@ -367,6 +395,20 @@ emit=function(node,ctx,resolve)
       local lhs=node.left.type and node.left.type.kind
       local rhs=node.right.type and node.right.type.kind
       if lhs~=rhs or lhs~='numeric' and lhs~='character' then return end
+      if node.character_mode=='prefix' then
+        -- A literal that fits the stored width and ends in a nonblank
+        -- cannot match any bytes introduced by blank padding.
+        local field,prefix=node.left,node.right
+        if ctx.options.spark_fidelity=='idiomatic' and (op=='=' or op=='^=')
+            and field.function_id=='SAS_CHAR_PAD' and prefix.kind=='literal' and not prefix.macro_parts
+            and prefix.value:match('[^ ]$') and #prefix.value<=field.type.length then
+          local column=emit(field.args[1],ctx,resolve)
+          if not column then return end
+          local test='F.coalesce(('..column..').startswith('..literal(prefix.value,true)..'), F.lit(False))'
+          return op=='=' and test or '(~'..test..')'
+        end
+        return python.call('SAS.prefix_compare',{left,right,literal(op)})
+      end
       if ctx.options.native_columns and lhs=='character' then
         local ne=op=='<>' or op=='^=' or op=='~=' or op=='!='
         if ctx.options.spark_fidelity=='idiomatic' and (op=='=' or ne) then
@@ -396,6 +438,7 @@ emit=function(node,ctx,resolve)
     end
     if node.type and node.type.kind=='numeric' then
       -- Guard intermediate results too: a later comparison may observe missingness.
+      if op=='**' then return 'SAS.finite(F.pow('..left..', '..right..'))' end
       if op=='/' then return 'SAS.finite(F.try_divide('..left..', '..right..'))' end
       if op=='+' or op=='-' or op=='*' then
         return 'SAS.finite('..left..' '..op..' '..right..')'
@@ -404,7 +447,8 @@ emit=function(node,ctx,resolve)
   elseif kind=='unary' then
     if node.operator:lower()=='not' then
       if ctx.data_step and node.operand.operator=='^=' and node.operand.operand_type=='character' then
-        local equal={kind='binary',operator='=',left=node.operand.left,right=node.operand.right}
+        local equal={kind='binary',operator='=',left=node.operand.left,right=node.operand.right,
+          character_mode=node.operand.character_mode}
         return emit(equal,ctx,resolve)
       end
       local value=predicate(node.operand,ctx,resolve)
@@ -416,6 +460,9 @@ emit=function(node,ctx,resolve)
   elseif kind=='call' then
     local id=node.function_id
     local spec=node.resolved_signature
+    if id=='SAS_SELECT_UNMATCHED' then
+      return 'F.raise_error(F.lit("SAS SELECT has no matching WHEN and no OTHERWISE")).cast("double")'
+    end
     if ctx.options.native_columns and (id=='SAS_ARRAY_INDEX' or id=='SAS_ARRAY_GET') then
       local args=args_of(node.args,ctx,resolve)
       if not args then return end
@@ -539,7 +586,15 @@ emit=function(node,ctx,resolve)
       end
       if args then return python.call('SAS.'..id:lower():gsub('^sas_',''),args) end
     elseif ctx.options.native_columns and id=='SAS_RUNTIME_NUMBER' and node.args[1].kind=='literal' then
-      return 'F.lit(macro_numbers['..node.args[1].value..']).cast("double")'
+      local typ=(node.type or node.value_type).kind=='character' and 'string' or 'double'
+      return 'F.lit(macro_numbers['..node.args[1].value..']).cast("'..typ..'")'
+    elseif ctx.options.native_columns and id=='SAS_RUNTIME_IN' then
+      local value=emit(node.args[1],ctx,resolve)
+      if not value then return end
+      local text=(node.args[1].type or node.args[1].value_type).kind=='character'
+      if text then value=text_key(value) end
+      local values='macro_numbers['..node.args[2].value..']'
+      return 'F.exists(F.lit('..values..').cast("array<'..(text and 'string' or 'double')..'>"), lambda v: v.eqNullSafe('..value..'))'
     elseif id=='MDY' then
       local first=node.args[1].macro_parts
       if first and first[1].component=='month' and not ctx.parameter_names then

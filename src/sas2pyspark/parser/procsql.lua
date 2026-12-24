@@ -241,10 +241,10 @@ function Parser:expression(minbp)
       self:take();local neg=self:accept('NOT')~=nil
       local null=self:accept('MISSING') or self:expect('NULL')
       x=self:node('IsNullExpression',x.span.start_offset,(null or self.t[self.i-1]).finish,{value=x,negated=neg})
-    elseif (upper=='IN' or upper=='BETWEEN' or upper=='LIKE' or upper=='NOT') and 7>=minbp then
+    elseif (upper=='IN' or upper=='BETWEEN' or upper=='LIKE' or upper=='CONTAINS' or upper=='NOT') and 7>=minbp then
       local neg=false;if upper=='NOT' then
         local nextup=self:peek().upper
-        if nextup~='IN' and nextup~='BETWEEN' and nextup~='LIKE' then break end
+        if nextup~='IN' and nextup~='BETWEEN' and nextup~='LIKE' and nextup~='CONTAINS' then break end
         self:take();neg=true;upper=self:at().upper
       end
       self:take()
@@ -259,7 +259,9 @@ function Parser:expression(minbp)
         x=self:node('BetweenExpression',x.span.start_offset,self.t[self.i-1].finish,{value=x,low=low,high=high,negated=neg})
       else
         local rhs=self:expression(8)
-        x=self:node('LikeExpression',x.span.start_offset,self.t[self.i-1].finish,{value=x,pattern=rhs,negated=neg})
+        local escape=upper=='LIKE' and self:accept('ESCAPE') and self:expression(8)
+        x=self:node(upper=='LIKE' and 'LikeExpression' or 'ContainsExpression',x.span.start_offset,self.t[self.i-1].finish,
+          {value=x,pattern=rhs,negated=neg,escape=escape})
       end
     else
       local b=infix[upper]
@@ -368,7 +370,19 @@ function Parser:select_core()
     local name=self:name()
     if name then
       local trimmed=self:accept('TRIMMED')~=nil
-      into=self:node('IntoMacro',into_token.start,self.t[self.i-1].finish,{name=name,trimmed=trimmed})
+      local separator,last
+      if self:accept('SEPARATED') then
+        self:expect('BY')
+        local token=self:at()
+        if token.kind~='string' or token.value.suffix then
+          self:diag('PAR-304','Expected quoted SQL macro list separator',token)
+        else separator=self:take().value.text end
+      elseif self:accept('-') then
+        self:expect(':')
+        last=self:name()
+      end
+      into=self:node('IntoMacro',into_token.start,self.t[self.i-1].finish,
+        {name=name,trimmed=trimmed,separator=separator,last=last})
     end
   end
   local from,where,group_by,having,order_by={},nil,{},nil,{}
@@ -429,10 +443,17 @@ end
 function Parser:select()
   local base=self:select_core();if not base then return nil end
   local unions={}
-  while self:accept('UNION') do
+  while self:is('UNION') or self:is('OUTER') do
+    local outer=self:accept('OUTER')~=nil
+    if not self:expect('UNION') then break end
     local all=self:accept('ALL')~=nil
+    local corr=(self:accept('CORR') or self:accept('CORRESPONDING'))~=nil
+    if corr and not all then all=self:accept('ALL')~=nil end
+    if outer and (not corr or all) then
+      self:diag('PAR-SQL-UNION','Expected OUTER UNION CORR without ALL')
+    end
     local rhs=self:select_core();if not rhs then break end
-    unions[#unions+1]={kind='UnionArm',all=all,query=rhs,span=rhs.span}
+    unions[#unions+1]={kind='UnionArm',all=all or outer,corresponding=corr,outer=outer,query=rhs,span=rhs.span}
   end
   if #unions==0 then return base end
   return self:node('SetQuery',base.span.start_offset,self.t[self.i-1].finish,{first=base,unions=unions})

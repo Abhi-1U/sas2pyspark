@@ -88,6 +88,11 @@ function L.sas_date_to_days(y,m,d)
   if not valid_date(y,m,d) then return nil, 'invalid Gregorian calendar date' end
   return civil_to_days(y,m,d) - epoch
 end
+function L.iso_date_to_days(text)
+  if type(text)~='string' then return end
+  local y,m,d=text:match('^(%d%d%d%d)%-(%d%d)%-(%d%d)$')
+  if y then return L.sas_date_to_days(tonumber(y),tonumber(m),tonumber(d)) end
+end
 function L.days_to_ymd(days)
   if type(days) ~= 'number' or days ~= floor(days) or days ~= days then
     return nil, 'day offset must be an integer'

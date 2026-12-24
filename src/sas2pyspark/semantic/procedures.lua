@@ -25,11 +25,11 @@ local symbols=require('sas2pyspark.semantic.symbols')
 local M={}
 local numeric={kind='numeric'}
 
-local function options(list,allowed,reject)
+local function options(list,allowed,reject,repeatable)
   local values={}
   for _,option in ipairs(list or {}) do
     local key=option.name.key
-    if option.kind~='ProcOption' or not allowed[key] or values[key] then
+    if option.kind~='ProcOption' or not allowed[key] or values[key] and not (repeatable and repeatable[key]) then
       reject(option,'SEM-PROC-OPTION','Unsupported or repeated option '..key)
     end
     values[key]=option
@@ -82,82 +82,310 @@ local function plain_groups(keys,st,reject)
   end
 end
 
-local statistics={N='COUNT',NMISS='NMISS',SUM='SUM',MEAN='AVG',MIN='MIN',MAX='MAX',
-  STD='STDDEV_SAMP',VAR='VAR_SAMP',MEDIAN='MEDIAN'}
+local statistics={N='COUNT',NMISS='NMISS',SUM='SUM',SUMWGT='SUMWGT',MEAN='AVG',MIN='MIN',MAX='MAX',
+  STD='STDDEV_SAMP',STDDEV='STDDEV_SAMP',VAR='VAR_SAMP',MEDIAN='MEDIAN',RANGE='RANGE',QRANGE='QRANGE',
+  Q1=25,Q3=75,P1=1,P5=5,P10=10,P25=25,P50=50,P75=75,P90=90,P95=95,P99=99}
+local summary_options=setmetatable({DATA=true,NOPRINT=true,PRINT=true,NWAY=true,MISSING=true,
+  EXCLNPWGT=true,VARDEF=true,QMETHOD=true,QNTLDEF=true,PCTLDEF=true},{__index=statistics})
 
-local function means(ast,source,scope,header,ctx,api)
-  local reject=api.reject
-  local body=statements(ast,{CLASS=true,VAR=true,BY=true,OUTPUT=true},reject)
-  if not body.OUTPUT or not body.VAR then reject(ast,'SEM-MEANS','Expected VAR and OUTPUT OUT= with explicit statistics') end
-  local analysis=column_list(body.VAR,scope,reject)
-  for _,col in ipairs(analysis) do
-    if col.type.kind~='numeric' then reject(body.VAR,'SEM-MEANS','VAR requires numeric analysis variables') end
+-- The leftmost CLASS variable is the high bit in SAS _TYPE_. Generate only
+-- requested masks so WAYS 1 does not materialize a full cube for wide inputs.
+local function summary_types(body,class,reject)
+  local st=body.WAYS or body.TYPES
+  if not st then return end
+  if #class==0 or body.WAYS and body.TYPES then
+    reject(st,'SEM-MEANS','Specify one of WAYS or TYPES together with CLASS')
   end
+  local tokens=st.tokens
+  local masks,used={},{}
+  local function add(mask)
+    if used[mask] then return end
+    if #masks==1024 then reject(st,'SEM-MEANS','Too many requested CLASS combinations (maximum 1024)') end
+    used[mask]=true
+    masks[#masks+1]=mask
+  end
+  if body.WAYS then
+    local function choose(remaining,bits,mask)
+      if remaining==0 then add(mask); return end
+      for pos=remaining,bits do choose(remaining-1,pos-1,mask | (1 << (pos-1))) end
+    end
+    for i=2,#tokens do
+      local n=tokens[i].raw:match('^%d+$') and tonumber(tokens[i].raw)
+      if not n or n>#class then reject(st,'SEM-MEANS','WAYS expects integers from zero to the number of CLASS variables') end
+      choose(n,#class,0)
+    end
+  else
+    local bits={}
+    for i,col in ipairs(class) do bits[col.name:lower()]=1 << (#class-i) end
+    local i=2
+    while i<=#tokens do
+      local mask=0
+      if tokens[i].raw=='(' and tokens[i+1] and tokens[i+1].raw==')' then
+        i=i+2
+      else
+        repeat
+          local t=tokens[i]
+          local key=t and (t.type=='word' or t.type=='literal') and symbols.identifier(t.raw).key
+          local bit=bits[key]
+          if not bit or (mask & bit)~=0 then reject(st,'SEM-MEANS','TYPES expects (), CLASS names or explicit interactions such as a*b') end
+          mask=mask | bit
+          i=i+1
+          if not tokens[i] or tokens[i].raw~='*' then break end
+          i=i+1
+        until false
+      end
+      add(mask)
+    end
+  end
+  if #masks==0 then reject(st,'SEM-MEANS','Supply at least one requested CLASS combination') end
+  table.sort(masks)
+  return masks
+end
+
+local function means(ast,source,scope,header,ctx,api,input)
+  local reject=api.reject
+  local body=statements(ast,{CLASS=true,VAR=true,BY=true,OUTPUT=true,WEIGHT=true,FREQ=true,WAYS=true,TYPES=true},reject)
+  local report=not body.OUTPUT
+  if report and (header.NOPRINT or ast.procedure=='SUMMARY' and not header.PRINT) then
+    reject(ast,'SEM-MEANS','Expected OUTPUT OUT= or an enabled summary report')
+  end
+  local vardef=header.VARDEF and header.VARDEF.value:upper() or 'DF'
+  if vardef=='WEIGHT' then vardef='WGT' end
+  if not ({DF=true,WDF=true,N=true,WGT=true})[vardef] then
+    reject(header.VARDEF,'SEM-MEANS','VARDEF must be DF, N, WEIGHT, WGT or WDF')
+  end
+  local definition=header.QNTLDEF or header.PCTLDEF
+  if header.QMETHOD and header.QMETHOD.value:upper()~='OS' or
+      definition and (definition.value~='5' or header.QNTLDEF and header.PCTLDEF) then
+    reject(header.QMETHOD or definition,'SEM-MEANS','Supported quantiles use QMETHOD=OS and QNTLDEF=5')
+  end
+  local excluded={}
+  local function control(st)
+    if not st then return end
+    local cols=column_list(st,scope,reject)
+    if #cols~=1 or cols[1].type.kind~='numeric' then
+      reject(st,'SEM-MEANS',st.name.key..' requires one numeric column')
+    end
+    excluded[cols[1].name:lower()]=true
+    return cols[1]
+  end
+  local weight,freq=control(body.WEIGHT),control(body.FREQ)
   local class=column_list(body.CLASS,scope,reject)
   local by=api.by(source,body.BY,scope,ctx)
   plain_groups(class,body.CLASS,reject)
-  local limit=31
-  if #class>limit then reject(body.CLASS,'SEM-MEANS','At most '..limit..' CLASS columns are supported for this grouping') end
-  local output=options(body.OUTPUT.options,setmetatable({OUT=true,AUTONAME=true},{__index=statistics}),reject)
-  local target=api.target(output.OUT,ast,ctx)
+  if #class>31 then reject(body.CLASS,'SEM-MEANS','At most 31 CLASS columns are supported for this grouping') end
+  local types=summary_types(body,class,reject)
+  local mask_name='__sas_summary_type'
+  while scope[mask_name] do mask_name=mask_name..'_' end
   local columns={}
-  for _,group in ipairs{by,class} do for _,col in ipairs(group) do columns[#columns+1]=col end end
-  columns[#columns+1]={name='_TYPE_',type=numeric}
-  columns[#columns+1]={name='_FREQ_',type=numeric}
-  local stats={}
-  for _,option in ipairs(body.OUTPUT.options) do
-    local key=option.name.key
-    if statistics[key] then
-      local aliases=option.value_tokens
-      if #aliases~=#analysis or not option.explicit_names then
-        reject(option,'SEM-MEANS','Supply one '..key..' output name per VAR column')
-      end
-      for i,col in ipairs(analysis) do
-        local name=api.spelling(aliases[i].identifier,ctx.options)
-        columns[#columns+1]={name=name,type=numeric,attributes={
-          format=key~='N' and key~='NMISS' and col.attributes and col.attributes.format or nil}}
-        stats[#stats+1]={column=col,stat=statistics[key],name=name}
-      end
+  for _,group in ipairs{by,class} do
+    for _,col in ipairs(group) do
+      columns[#columns+1]=col
+      excluded[col.name:lower()]=true
     end
   end
-  if output.AUTONAME then reject(body.OUTPUT,'SEM-MEANS','Use explicit statistic aliases in place of AUTONAME') end
-  local defaults=#stats==0
-  if defaults then
+  columns[#columns+1]={name='_TYPE_',type=numeric}
+  columns[#columns+1]={name='_FREQ_',type=numeric}
+  local analysis=column_list(body.VAR,scope,reject)
+  if not body.VAR then
+    for _,col in ipairs(input) do
+      if col.type.kind=='numeric' and not excluded[col.name:lower()] then analysis[#analysis+1]=col end
+    end
+  end
+  if #analysis==0 then reject(ast,'SEM-MEANS','Expected at least one numeric analysis variable') end
+  local analyzed={}
+  for _,col in ipairs(analysis) do
+    if col.type.kind~='numeric' then reject(body.VAR,'SEM-MEANS','VAR requires numeric analysis variables') end
+    analyzed[col.name:lower()]=col
+  end
+  local requested=report and ast.options or body.OUTPUT.options
+  local output=not report and options(requested,setmetatable({OUT=true,AUTONAME=true},{__index=statistics}),reject,statistics)
+  local stats,seen={},{}
+  for _,col in ipairs(columns) do seen[col.name:lower()]=true end
+  local function automatic(name,key)
+    local counter=1
+    local suffix='_'..key:sub(1,1)..key:sub(2):lower()
+    while true do
+      local ending=suffix..(counter==1 and '' or tostring(counter))
+      local stem=name:sub(1,32-#ending)
+      -- Truncating a quoted SAS name must not split a UTF-8 character.
+      while not utf8.len(stem) do stem=stem:sub(1,-2) end
+      local candidate=stem..ending
+      if not seen[candidate:lower()] then return candidate end
+      counter=counter+1
+    end
+  end
+  local function add(key,option)
+    local aliases=option and option.value_tokens or {}
+    local selected=option and option.variables and column_list(option.variables,analyzed,reject) or analysis
+    if #aliases>0 and (#aliases~=#selected or not option.explicit_names) or
+        not report and #aliases==0 and option.value~='' then
+      reject(option,'SEM-MEANS','Supply one '..key..' output name per selected analysis column or leave the list empty')
+    end
+    for i,col in ipairs(selected) do
+      local name=col.name
+      if aliases[i] then name=api.spelling(aliases[i].identifier,ctx.options)
+      elseif report or output.AUTONAME then name=automatic(col.name,key) end
+      seen[name:lower()]=true
+      columns[#columns+1]={name=name,type=numeric,attributes={
+        format=key~='N' and key~='NMISS' and key~='SUMWGT' and col.attributes and col.attributes.format or nil}}
+      stats[#stats+1]={column=col,stat=statistics[key],name=name}
+    end
+  end
+  for _,option in ipairs(requested) do
+    local key=option.name.key
+    if statistics[key] then add(key,option) end
+  end
+  if report and #stats==0 then
+    for _,key in ipairs{'N','MEAN','STD','MIN','MAX'} do add(key) end
+  end
+  if #stats==0 then
     columns[#columns+1]={name='_STAT_',type={kind='character',length=8}}
     for _,col in ipairs(analysis) do columns[#columns+1]=col end
   end
-  -- PROC MEANS reports may request other statistics than its OUTPUT dataset.
-  return {kind='means',source=source,target=target,by=by,class=class,
-    include_missing=header.MISSING~=nil,nway=header.NWAY~=nil,stats=stats,
-    default_variables=defaults and analysis or nil},columns
+  local target,project
+  if not report then
+    if not output.OUT or not output.OUT.dataset then reject(body.OUTPUT,'SEM-MEANS','Expected OUTPUT OUT=dataset') end
+    local unique={}
+    for _,col in ipairs(columns) do
+      if unique[col.name:lower()] then reject(body.OUTPUT,'SEM-PROC-COLUMN','Duplicate summary column '..col.name) end
+      unique[col.name:lower()]=true
+    end
+    target,columns,project=api.project_output(output.OUT,columns)
+  end
+  return {kind='means',source=source,target=target,report=report,by=by,class=class,
+    include_missing=header.MISSING~=nil,nway=not types and (header.NWAY~=nil or report),stats=stats,
+    default_variables=#stats==0 and analysis or nil,weight=weight,freq=freq,types=types,
+    mask_name=mask_name,exclude_nonpositive=header.EXCLNPWGT~=nil,vardef=vardef,project=project},columns
+end
+
+-- One TABLES statement can request many reports, but its OUT= only
+-- describes the last request. OUTPUT OUT= refers to the last request in
+-- the entire PROC. Give each resulting data set its own schema and write.
+function M.frequency_steps(ast)
+  local common,requests={},{}
+  for _,st in ipairs(ast.statements) do
+    if st.name and (st.name.key=='TABLES' or st.name.key=='TABLE') then
+      if #st.requests==0 then return {ast} end
+      for i,request in ipairs(st.requests) do
+        requests[#requests+1]={statement=st,request=request,final=i==#st.requests}
+      end
+    else common[#common+1]=st end
+  end
+  if #requests==0 then return {ast} end
+  local expanded={}
+  local function add(item,last,statistics)
+    local unit={}
+    for k,v in pairs(ast) do unit[k]=v end
+    unit.statements={table.unpack(common)}
+    unit.statements[#unit.statements+1]=item.statement
+    unit.frequency={request=item.request,final=item.final,last=last,statistics=statistics}
+    expanded[#expanded+1]=unit
+  end
+  for i,item in ipairs(requests) do
+    add(item,i==#requests,false)
+    for _,opt in ipairs(item.statement.options) do
+      if opt.name.key=='CHISQ' then add(item,i==#requests,true);break end
+    end
+  end
+  return expanded
 end
 
 local function freq(ast,source,scope,header,ctx,api)
   local reject=api.reject
-  local body=statements(ast,{TABLES=true,TABLE=true},reject)
+  local body=statements(ast,{TABLES=true,TABLE=true,BY=true,WEIGHT=true,OUTPUT=true},reject)
   local statement=body.TABLES or body.TABLE
-  if not statement or body.TABLES and body.TABLE or #statement.requests~=1 then
-    reject(ast,'SEM-FREQ','Expected one TABLES request with one or two dimensions')
+  local spec=ast.frequency
+  if not statement or not spec then reject(ast,'SEM-FREQ','Expected at least one explicit TABLES request') end
+  local request=spec.request
+  if #request.variables<1 or not request.explicit_names then
+    reject(request,'SEM-FREQ','Use explicit column names separated by * in each TABLES request')
   end
-  local request=statement.requests[1]
-  local dims={}
-  if #request.variables<1 or #request.variables>2 or request.cross_tab~=(#request.variables==2) or
-      not request.explicit_names then reject(statement,'SEM-FREQ','Unsupported TABLES request') end
-  for _,id in ipairs(request.variables) do dims[#dims+1]=column(scope,id,statement,reject) end
+  local dims,by,descending,seen={},{},{},{}
+  local function key(id,ref)
+    local col=column(scope,id,ref,reject)
+    if seen[col.name:lower()] then reject(ref,'SEM-FREQ','Repeated BY or TABLES variable '..col.name) end
+    seen[col.name:lower()]=true
+    return col
+  end
+  if body.BY then
+    -- Counts depend on the BY key, never on observation order. NOTSORTED
+    -- would split the same key into runs, which does require an order.
+    if body.BY.notsorted or #body.BY.variables==0 then reject(body.BY,'SEM-PROC-BY','Expected ordinary BY keys') end
+    for i,item in ipairs(body.BY.variables) do
+      by[i]=key(item.name,body.BY)
+      descending[i]=item.descending==true
+    end
+    plain_groups(by,body.BY,reject)
+  end
+  for i,id in ipairs(request.variables) do dims[i]=key(id,request) end
   plain_groups(dims,statement,reject)
-  local opts=options(statement.options,{OUT=true,MISSING=true,OUTPCT=true,NOPERCENT=true,NOCUM=true,NOROW=true,NOCOL=true},reject)
-  if header.ORDER and header.ORDER.value:upper()~='INTERNAL' then
-    reject(header.ORDER,'SEM-FREQ','Only ORDER=INTERNAL is supported')
+  local weight
+  if body.WEIGHT then
+    local vars=column_list(body.WEIGHT,scope,reject)
+    if #vars~=1 or vars[1].type.kind~='numeric' then
+      reject(body.WEIGHT,'SEM-FREQ','WEIGHT requires exactly one numeric column')
+    end
+    weight=vars[1]
   end
-  local target=api.target(opts.OUT,ast,ctx)
-  local columns={table.unpack(dims)}
-  for _,name in ipairs({'COUNT','PERCENT'}) do columns[#columns+1]={name=name,type=numeric} end
-  if opts.OUTPCT then
-    if #dims~=2 then reject(opts.OUTPCT,'SEM-FREQ','OUTPCT requires a two-way table') end
-    for _,name in ipairs({'PCT_TABL','PCT_ROW','PCT_COL'}) do columns[#columns+1]={name=name,type=numeric} end
+  local opts=options(statement.options,{OUT=true,MISSING=true,OUTPCT=true,OUTCUM=true,OUTEXPECT=true,
+    NOPERCENT=true,NOCUM=true,NOROW=true,NOCOL=true,NOPRINT=true,CHISQ=true,LIST=true,CROSSLIST=true},reject)
+  local order=header.ORDER and header.ORDER.value:upper() or 'INTERNAL'
+  if order~='INTERNAL' and order~='FREQ' then
+    reject(header.ORDER,'SEM-FREQ','Use ORDER=INTERNAL or ORDER=FREQ')
   end
-  return {kind='freq',source=source,target=target,dims=dims,
-    include_missing=header.MISSING~=nil or opts.MISSING~=nil,outpct=opts.OUTPCT~=nil},columns
+  local output
+  if body.OUTPUT and spec.last then
+    local values=options(body.OUTPUT.options,{OUT=true,PCHI=true,CHISQ=true},reject)
+    if not values.OUT or not values.PCHI or values.CHISQ or not opts.CHISQ then
+      reject(body.OUTPUT,'SEM-FREQ','Use TABLES ... / CHISQ and OUTPUT OUT=dataset PCHI for Pearson results')
+    end
+    output=values.OUT
+  end
+  local destination
+  if spec.statistics then destination=output
+  elseif spec.final then destination=opts.OUT end
+  if not destination and (header.NOPRINT or opts.NOPRINT) then
+    if spec.last and not opts.OUT and not output then
+      reject(statement,'SEM-FREQ','NOPRINT requires a named OUT= or OUTPUT OUT= result')
+    end
+    return {suppressed=true}
+  end
+  local columns={table.unpack(by)}
+  local function variables(names)
+    for _,name in ipairs(names) do columns[#columns+1]={name=name,type=numeric} end
+  end
+  local plan={kind='freq',source=source,report=not destination,dims=dims,by=by,weight=weight,
+    descending=descending,frequency_order=order=='FREQ',statistics=spec.statistics,
+    include_missing=header.MISSING~=nil or opts.MISSING~=nil}
+  if spec.statistics then
+    for i=1,#dims-2 do columns[#columns+1]=dims[i] end
+    variables{'N','NMISS','_PCHI_','DF_PCHI','P_PCHI'}
+    if plan.report then
+      local message='CHISQ returns the Pearson test in a separate result. Additional association and exact tests are outside this subset.'
+      plan.warnings={['SAS-FREQ-CHISQ']=message}
+      ctx.report({code='SAS-FREQ-CHISQ',severity='warning',span=opts.CHISQ.span,message=message})
+    end
+  else
+    for _,col in ipairs(dims) do columns[#columns+1]=col end
+    variables{'COUNT','PERCENT'}
+    plan.outpct=opts.OUTPCT~=nil and #dims>=2
+    plan.outexpect=opts.OUTEXPECT~=nil and #dims>=2
+    plan.outcum=opts.OUTCUM~=nil and #dims==1
+    if plan.outexpect then variables{'EXPECTED'} end
+    if plan.outpct then variables{'PCT_TABL','PCT_ROW','PCT_COL'} end
+    if plan.outcum then variables{'CUM_FREQ','CUM_PCT'} end
+  end
+  if destination then
+    if not destination.dataset then reject(destination,'SEM-FREQ','Expected OUT=dataset') end
+    local names={}
+    for _,col in ipairs(columns) do
+      if names[col.name:lower()] then reject(destination,'SEM-PROC-COLUMN','Duplicate frequency column '..col.name) end
+      names[col.name:lower()]=true
+    end
+    plan.target,columns,plan.project=api.project_output(destination,columns)
+  end
+  return plan,columns
 end
 
 local function append(ast,source,scope,header,ctx,api,data)
@@ -379,8 +607,7 @@ function M.build(ast,ctx,api)
   local kind=ast.procedure
   if kind=='EXPORT' then return export_file(ast,ctx,api) end
   local allowed={
-    MEANS=setmetatable({DATA=true,NOPRINT=true,NWAY=true,MISSING=true},{__index=statistics}),
-    SUMMARY=setmetatable({DATA=true,NOPRINT=true,NWAY=true,MISSING=true},{__index=statistics}),
+    MEANS=summary_options, SUMMARY=summary_options,
     FREQ={DATA=true,NOPRINT=true,ORDER=true,MISSING=true},
     RANK={DATA=true,OUT=true,GROUPS=true,TIES=true,DESCENDING=true,PERCENT=true,FRACTION=true,NPLUS1=true},
     TRANSPOSE={DATA=true,OUT=true,NAME=true,LET=true},
@@ -393,8 +620,9 @@ function M.build(ast,ctx,api)
   for _,col in ipairs(input) do scope[col.name:lower()]=col end
   local method=({RANK=rank,MEANS=means,SUMMARY=means,FREQ=freq,APPEND=append,TRANSPOSE=transpose})[kind]
   local plan,columns=method(ast,source,scope,opts,ctx,api,input)
+  if plan.suppressed then return end
   plan.procedure_name=kind
-  if kind~='APPEND' and symbols.dataset_key(plan.target)==symbols.dataset_key(source) then
+  if plan.target and kind~='APPEND' and symbols.dataset_key(plan.target)==symbols.dataset_key(source) then
     api.reject(ast,'SEM-OVERWRITE','Procedure output cannot overwrite its input')
   end
   local seen={}

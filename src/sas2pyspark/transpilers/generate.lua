@@ -29,6 +29,7 @@ local python = require('sas2pyspark.transpilers.python')
 local spark_layout = require('sas2pyspark.transpilers.spark_layout')
 local datalines_csv = require('sas2pyspark.transpilers.datalines_csv')
 local macro_parameters=require('sas2pyspark.transpilers.macro_parameters')
+local runtime_macros=require('sas2pyspark.transpilers.runtime_macros')
 local dataframe_query=require('sas2pyspark.transpilers.dataframe_query')
 local list_macro=require('sas2pyspark.transpilers.list_macro')
 local dataset_key=require('sas2pyspark.semantic.symbols').dataset_key
@@ -131,7 +132,9 @@ local function input_relations(graph,dialect)
   local function visit(node)
     if not node or seen[node] then return end
     seen[node]=true
-    if node.kind=='Scan' then add(node.dataset)
+    if node.kind=='Scan' then
+      add(node.dataset)
+      for _,lookup in ipairs(node.lookups or {}) do add(lookup.source) end
     elseif node.kind=='RelationalQuery' then query(node.plan)
     elseif node.kind=='Procedure' and node.plan.kind=='mutation' then
       local p=node.plan
@@ -140,6 +143,8 @@ local function input_relations(graph,dialect)
     elseif node.kind=='Procedure' and type(node.plan.source)=='string' then
       local plan=node.plan
       add(plan.source)
+      if plan.compare then add(plan.compare) end
+      if plan.score then add(plan.score) end
       if plan.kind=='append' and not plan.create and not plan.external and (not plan.target:find('.',1,true) or plan.target:lower():match('^work%.')) then
         add(plan.target)
       end
@@ -152,7 +157,7 @@ local function input_relations(graph,dialect)
   return names
 end
 
-local function emit_python(steps,bundle,clean,profile,standalone)
+local function emit_python(steps,bundle,clean,profile,standalone_warnings)
   local rendered={}
   local lazy=bundle.macro_parameters and bundle.macro_parameters.lazy_work
   local bound_reads={}
@@ -223,7 +228,8 @@ local function emit_python(steps,bundle,clean,profile,standalone)
           local target,query
           if statement.write_target then
             target=statement.write_target
-          elseif profile=='minio-hive' and step.root and step.root.kind~='RelationalQuery' then
+          elseif profile=='minio-hive' and step.root and step.root.kind~='RelationalQuery' and
+              not (step.root.kind=='Procedure' and step.root.plan.report) then
             target,query=hive_query(source)
             assert(target,'Expected generated Parquet table query')
             source=query
@@ -250,23 +256,16 @@ local function emit_python(steps,bundle,clean,profile,standalone)
               lines[#lines+1]=frame..' = '..call
               call=python.output_call(profile,frame,name,nil,step.work_update)
             end
-          elseif root and root.macro_capture then
-            if clean and (root.macro_capture_name or bundle.native_columns) then
-              local macro=root.macro_capture_name or 'value'
-              local capture='macro_'..macro:gsub('[^%w_]','_')..'_'..root.macro_capture
-              lines[#lines+1]='# SELECT INTO :'..macro
-              lines[#lines+1]=capture..' = '..call..'.first()[0]'
-              if bundle.native_columns then lines[#lines+1]='macro_numbers['..root.macro_capture..'] = '..capture end
-              call='macro_values['..root.macro_capture..'] = numeric_sql('..capture..')'
-            else
-              call='macro_values['..root.macro_capture..'] = numeric_sql('..call..'.first()[0])'
-            end
-          elseif statement.kind=='put_record' or root and root.kind=='RelationalQuery' and not root.noprint then
+          elseif root and (root.macro_capture or step.symputx) then
+            step.capture_frame,call=call,nil
+          elseif statement.kind=='put_record' or root and (root.kind=='RelationalQuery' and not root.noprint or
+              root.kind=='Procedure' and root.plan.report) then
             call=clean and python.call('queries.append',{call}) or 'queries.append('..call..')'
           end
           lines[#lines+1]=call
         end
       end
+      if step.capture_frame then runtime_macros.emit(lines,bundle,step.root,step.capture_frame,clean) end
       if step.order_warning then table.insert(lines,1,step.order_warning) end
       if clean and step.label then table.insert(lines,1,step.label) end
       if step.reads then
@@ -311,7 +310,7 @@ local function emit_python(steps,bundle,clean,profile,standalone)
     functions=#needed>0 and needed or nil
   end
   return python.emit(rendered,clean,bundle.macro_capture,profile,bundle.macro_parameters,bundle.macro_helpers,
-    functions,bundle.runtime_patterns,bundle.temporary_views,bundle.native_columns,bundle.has_export,bundle.has_mutations,standalone)
+    functions,bundle.runtime_patterns,bundle.temporary_views,bundle.native_columns,bundle.has_export,bundle.has_mutations,standalone_warnings)
 end
 
 function M.emit(ir, ctx)
@@ -345,7 +344,15 @@ function M.emit(ir, ctx)
     bundle.macro_stubs=ir.macro_stubs
     bundle.requires_python=true
   end
-  if profile=='minio-hive' or profile=='minio-delta' or ctx.options.retain_macros or ir.macro_stubs then
+  local captures
+  for _,graph in ipairs(ir.subgraphs) do
+    local root=graph.roots[1]
+    if root and (root.macro_capture or root.target and root.target.properties and root.target.properties.symputx) then
+      captures=true
+      break
+    end
+  end
+  if profile=='minio-hive' or profile=='minio-delta' or ctx.options.retain_macros or ir.macro_stubs or captures then
     bundle.macro_parameters=macro_parameters.new()
     bundle.macro_parameters.lets=ir.lets
     if ctx.options.spark_lazy_work then
@@ -376,7 +383,8 @@ function M.emit(ir, ctx)
     if bundle.macro_parameters then bundle.macro_parameters.names=names end
     local root=graph.roots[1]
     local work_update=root and root.kind=='Emit' and root.target.properties and root.target.properties.work_update
-    if root and root.macro_capture then bundle.requires_python,bundle.macro_capture=true,true end
+    local symputx=root and root.target and root.target.properties and root.target.properties.symputx
+    if root and (root.macro_capture or symputx) then bundle.requires_python,bundle.macro_capture=true,true end
     local export=root and root.kind=='Procedure' and root.plan.kind=='export' and root.plan
     if export and not export.skipped then bundle.requires_python,bundle.has_export=true,true end
     local mutation=root and root.kind=='Procedure' and root.plan.kind=='mutation' and root.plan
@@ -408,6 +416,9 @@ function M.emit(ir, ctx)
     end
     local is_sort=root and root.input and root.input.kind=='Sort'
     local procedure=root and root.input and root.input.kind=='Procedure' and root.input.plan
+    local analytical=root and root.kind=='Procedure' and root.plan or procedure
+    analytical=analytical and analytical.kind=='analytics' and analytical
+    if analytical then bundle.requires_python=true end
     local is_append=python_steps and procedure and procedure.kind=='append' and profile~='minio-hive'
       and (ctx.options.spark_fidelity=='idiomatic' or procedure.create or procedure.force or profile=='minio-delta')
     local special_append=is_append and (procedure.create or procedure.force or profile=='minio-delta')
@@ -498,8 +509,10 @@ function M.emit(ir, ctx)
       -- reference key through an independently generated SQL statement.
       bundle.requires_python=true
       result,issues={statements={} },{}
-    elseif export or mutation or special_append then
+    elseif analytical or export or mutation or special_append then
       result,issues={statements={} },{}
+    elseif root and root.kind=='Procedure' and root.plan.report then
+      result,issues=procedures.emit(root.plan,emission_context)
     elseif graph.source_kind=='data_step' then
       result,issues=data.emit(graph,emission_context)
     elseif is_sort then
@@ -577,6 +590,7 @@ function M.emit(ir, ctx)
     if python_steps then
       if ctx.options.spark_fidelity=='idiomatic' then emission_context.udf_candidates={} end
       local operation=export and 'EXPORT' or root and (root.procedure or root.input and root.input.procedure)
+      if root and root.kind=='Procedure' and root.plan.report then operation=root.plan.procedure_name end
       if root and root.input and root.input.kind=='Procedure' then operation=root.input.plan.procedure_name or operation end
       local line=graph.origin.span.start_line
       local label=line and ('# SAS line %d: %s'):format(line,
@@ -621,10 +635,14 @@ function M.emit(ir, ctx)
           if var then snapshots[var]=nil end
         end
       end
-      local native,frame,target,reads,unused_count
+      local native,frame,target,reads,unused_count,capture_frame
       local delta_builder=clean and profile=='minio-delta' and not ctx.options.spark_lazy_work
       local columns=delta_builder or bundle.native_columns
-      if mutation then
+      if analytical then
+        bundle.analytical_imports=bundle.analytical_imports or {}
+        native=require('sas2pyspark.transpilers.analytics').emit(analytical,emission_context,
+          tables and tables[1],bundle.analytical_imports)
+      elseif mutation then
         label=('# SAS line %s: PROC %s %s'):format(line or '?',mutation.procedure_name,mutation.action:upper())
         native,reads=require('sas2pyspark.transpilers.mutations').emit(mutation,emission_context,index)
         if not native then
@@ -643,10 +661,19 @@ function M.emit(ir, ctx)
         local frame,quoted=procedures.append_dataframe(procedure,emission_context,tables[1])
         native={'append_rows = '..frame,
           python.append(emission_context,'append_rows',procedure.target,quoted,tables[1],procedure.create,procedure.external)}
+      elseif symputx then
+        local columns={}
+        for i,c in ipairs(root.input.columns) do
+          columns[i]={name=c.name,spark_type=c.type.kind=='character' and 'STRING' or 'DOUBLE'}
+        end
+        if ctx.options.spark_fidelity=='idiomatic' then
+          native,capture_frame=data.dataframe(graph,emission_context,{{columns=columns}})
+          if native then native[#native]=nil end -- Capture the frame instead of returning a PUT result.
+        end
       elseif graph.source_kind=='data_step' and root and root.target.properties and root.target.properties.put_record
           and ctx.options.spark_fidelity=='idiomatic' then
         native=data.dataframe(graph,emission_context,{{columns={{name='line',spark_type='STRING'}}}})
-      elseif graph.source_kind=='data_step' and tables and (not bound or columns) then
+      elseif graph.source_kind=='data_step' and not graph.hash_lookup and tables and (not bound or columns) then
         if ctx.options.spark_fidelity=='idiomatic' and not ctx.options.spark_stage_run_id and
             ctx.options.spark_output_policy~='replace' then
           native=not ctx.options.spark_lazy_work and list_macro.stack(graph,bundle,tables,emission_context)
@@ -677,12 +704,7 @@ function M.emit(ir, ctx)
               native[#native+1]=python.write(emission_context,frame,target,table.concat(parts,'.'))
             end
           elseif root.macro_capture then
-            local macro=root.macro_capture_name or 'value'
-            local name='macro_'..macro:gsub('[^%w_]','_')..'_'..root.macro_capture
-            native[#native+1]='# SELECT INTO :'..macro
-            native[#native+1]=name..' = '..frame..'.first()[0]'
-            if bundle.native_columns then native[#native+1]='macro_numbers['..root.macro_capture..'] = '..name end
-            native[#native+1]='macro_values['..root.macro_capture..'] = numeric_sql('..name..')'
+            capture_frame=frame
           elseif not root.noprint then
             native[#native+1]='queries.append('..frame..')'
           end
@@ -786,7 +808,7 @@ function M.emit(ir, ctx)
       -- operations across a call whose implementation is still unknown.
       if ir.macro_stubs then group=nil end
       python_steps[index]={first=first,last=#bundle.statements,root=root,label=label,names=names,work_update=work_update,
-        stub_through=graph.origin.span.stub_through,lazy_reads=lazy_reads,
+        stub_through=graph.origin.span.stub_through,lazy_reads=lazy_reads,capture_frame=capture_frame,symputx=symputx,
         order_warning=#warnings>0 and table.concat(warnings,'\n'),
         native=native,group=group,frame=frame,target=target,reads=reads,inputs=inputs,mutation=mutation}
     end
@@ -798,14 +820,19 @@ function M.emit(ir, ctx)
   local patterns=ctx.dialect.runtime_patterns
   if patterns and #patterns>0 then bundle.runtime_patterns=patterns end
   if python_steps then
-    local standalone,issue
-    if ctx.options.standalone then
-      standalone,issue=require('sas2pyspark.transpilers.standalone').build(ir)
-      if not standalone then
-        return nil,{{code='PY-STANDALONE',severity='error',message=issue}}
-      end
+    local standalone=ctx.options.standalone and require('sas2pyspark.transpilers.standalone')
+    bundle.python=emit_python(python_steps,bundle,clean,profile,standalone and standalone.warnings(ir))
+    if bundle.analytical_imports then
+      local imports={}
+      for statement in pairs(bundle.analytical_imports) do imports[#imports+1]=statement end
+      table.sort(imports)
+      bundle.python=table.concat(imports,'\n')..'\n'..bundle.python
     end
-    bundle.python=emit_python(python_steps,bundle,clean,profile,standalone)
+    if standalone then
+      local job,issue=standalone.inline(bundle.python)
+      if not job then return nil,{{code='PY-STANDALONE',severity='error',message=issue}} end
+      bundle.python=job
+    end
   end
   return bundle,diagnostics
 end

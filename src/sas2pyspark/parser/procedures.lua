@@ -135,12 +135,33 @@ local function list_items(s, toks, a, b)
   end
   return out
 end
+local summary_header = {DATA='value',NOPRINT='flag',PRINT='flag',MISSING='flag',NWAY='flag',
+  MAXDEC='value',FW='value',ALPHA='value',EXCLNPWGT='flag',VARDEF='value',
+  QMETHOD='value',QNTLDEF='value',PCTLDEF='value'}
+local summary_output = {OUT='value',AUTONAME='flag'}
+for name in ('N NMISS SUM SUMWGT MEAN MIN MAX RANGE STD STDDEV VAR MEDIAN Q1 Q3 QRANGE P1 P5 P10 P25 P50 P75 P90 P95 P99'):gmatch('%S+') do
+  summary_header[name]='flag'
+  summary_output[name]='value'
+end
+-- Analytical procedures have their own statement grammars. Keep their
+-- original tokens and spans for the corresponding semantic planner.
+local analytical={}
+for module,names in pairs{
+  reporting='PRINT REPORT TABULATE SGPLOT SGPANEL GCHART',
+  statistics='UNIVARIATE CORR STDIZE STANDARD SURVEYSELECT SURVEYMEANS TTEST NPAR1WAY ANOVA',
+  models='REG LOGISTIC GLM GENMOD MIXED PHREG LIFETEST SCORE CLUSTER PRINCOMP',
+  forecast='TIMESERIES ARIMA ESM EXPAND'
+} do
+  for name in names:gmatch('%S+') do analytical[name]=module end
+end
 local HEADER = {
+  CONTENTS={DATA='value',OUT='value',VARNUM='flag',NOPRINT='flag',SHORT='flag'},
+  COMPARE={BASE='value',COMPARE='value',COMP='value',OUT='value',OUTBASE='flag',OUTCOMP='flag',
+    OUTDIF='flag',OUTPERCENT='flag',OUTNOEQUAL='flag',OUTALL='flag',NOPRINT='flag',METHOD='value',CRITERION='value'},
   RANK={DATA='value',OUT='value',GROUPS='value',TIES='value',DESCENDING='flag',
     PERCENT='flag',FRACTION='flag',NPLUS1='flag'},
   SORT={DATA='value',OUT='value',NODUPKEY='flag',NODUP='flag',NODUPRECS='flag',EQUALS='flag',NOEQUALS='flag',TAGSORT='flag',DUPOUT='value'},
-  MEANS={DATA='value',N='flag',NMISS='flag',SUM='flag',MEAN='flag',MIN='flag',MAX='flag',STD='flag',VAR='flag',MEDIAN='flag',NOPRINT='flag',PRINT='flag',MISSING='flag',NWAY='flag',MAXDEC='value',FW='value',ALPHA='value'},
-  SUMMARY={DATA='value',N='flag',NMISS='flag',SUM='flag',MEAN='flag',MIN='flag',MAX='flag',STD='flag',VAR='flag',MEDIAN='flag',NOPRINT='flag',PRINT='flag',MISSING='flag',NWAY='flag',MAXDEC='value',FW='value',ALPHA='value'},
+  MEANS=summary_header, SUMMARY=summary_header,
   FREQ={DATA='value',ORDER='value',NOPRINT='flag',NLEVELS='flag',MISSING='flag'},
   TRANSPOSE={DATA='value',OUT='value',PREFIX='value',SUFFIX='value',NAME='value',LABEL='value',DELIMITER='value',LET='flag'},
   DELETE={}, DATASETS={},
@@ -149,6 +170,7 @@ local HEADER = {
   FORMAT={},
 }
 local BODY = {
+  CONTENTS={},COMPARE={ID=true,VAR=true,WITH=true,BY=true},
   RANK={BY=true,VAR=true,RANKS=true},
   SORT={BY=true,WHERE=true},
   MEANS={CLASS=true,VAR=true,BY=true,WEIGHT=true,OUTPUT=true,WAYS=true,TYPES=true,ID=true,FREQ=true,WHERE=true},
@@ -168,18 +190,47 @@ local function parse_options(s, toks, from, to, spec, diagnostics, context)
     else
       local k=tokvalue(t)
       local mode=spec and spec[k]
-      local eq=toks[i+1] and toks[i+1].raw=='='
       local j=i+1
-      local dataset
+      local dataset,variables
+      if spec==summary_output and mode=='value' and k~='OUT' and j<=to and toks[j].raw=='(' then
+        local start=j
+        j=j+1
+        local explicit=true
+        while j<=to and toks[j].raw~=')' do
+          if toks[j].type~='word' and not identifier(toks[j]).quoted then explicit=false end
+          j=j+1
+        end
+        if j<=to then
+          variables=node('VariableList',s,toks[start].start,toks[j].finish,
+            {items=list_items(s,toks,start+1,j-1),explicit_names=explicit})
+          j=j+1
+        else mode=nil end
+      end
+      local eq=j<=to and toks[j].raw=='='
+      local first=j+1
       if eq then
-        j=i+2
+        j=first
         -- One option value may be parenthesized, or consist of dot-qualified names.
-        if toks[j] and (k=='DATA' or k=='OUT' or k=='BASE' or k=='DUPOUT') then
+        if spec==summary_output and k~='OUT' then
+          -- An empty alias list (mean= sum= / autoname) is legal.
+          while j<=to and toks[j].raw~=',' do
+            if j<to and (toks[j+1].raw=='=' or toks[j+1].raw=='(') then break end
+            j=j+1
+          end
+        elseif toks[j] and (k=='DATA' or k=='OUT' or k=='BASE' or k=='DUPOUT' or k=='COMPARE' or k=='COMP') then
           local ref,after,issues=datastep.parse_dataset_ref(s,toks[j].start)
           for _,issue in ipairs(issues) do diagnostics[#diagnostics+1]=issue end
           if ref then
             dataset=ref
             while j<=to and toks[j].start<after do j=j+1 end
+          end
+        elseif k=='CRITERION' and toks[j] then
+          if toks[j].raw=='.' then j=j+1 end
+          if toks[j] and toks[j].type=='number' then
+            local scientific=toks[j].raw:match('[eE]$')
+            j=j+1
+            if scientific and toks[j] and (toks[j].raw=='-' or toks[j].raw=='+') and
+                toks[j+1] and toks[j+1].type=='number' then j=j+2 end
           end
         elseif toks[j] and toks[j].raw=='(' then
           local depth=1; j=j+1
@@ -189,7 +240,7 @@ local function parse_options(s, toks, from, to, spec, diagnostics, context)
             j=j+1
           end
         else
-          if toks[j] then j=j+1 end
+          if j<=to then j=j+1 end
           while j+1<=to and toks[j].raw=='.' do j=j+2 end
           if (context=='OUTPUT' and k~='OUT') then
             while j<=to and toks[j].raw~=',' and
@@ -200,14 +251,14 @@ local function parse_options(s, toks, from, to, spec, diagnostics, context)
       end
       local last=toks[math.max(i,j-1)] or t
       local kind=mode and 'ProcOption' or 'UnsupportedProcOption'
-      local value=eq and trim(s:sub(toks[i+2] and toks[i+2].start or last.finish,last.finish-1)) or nil
-      local explicit_names=eq and j>i+2
-      for index=i+2,j-1 do
+      local value=eq and trim(s:sub(toks[first] and toks[first].start or last.finish,last.finish-1)) or nil
+      local explicit_names=eq and j>first
+      for index=first,j-1 do
         local item=toks[index]
         if item.type~='word' and not identifier(item).quoted then explicit_names=false end
       end
       out[#out+1]=node(kind,s,t.start,last.finish,{name=identifier(t),value=value,
-        value_tokens=eq and list_items(s,toks,i+2,j-1) or {}, option_type=eq and 'value' or 'flag',
+        value_tokens=eq and list_items(s,toks,first,j-1) or {}, option_type=eq and 'value' or 'flag',variables=variables,
         context=context,dataset=dataset,explicit_names=explicit_names})
       if not mode or (mode=='flag' and eq) or (mode=='value' and not eq) then
         out[#out].kind='UnsupportedProcOption'
@@ -272,13 +323,19 @@ local function parse_tables(s,toks,diagnostics)
     end
   end
   flush()
-  local allowed={OUT='value',OUTPCT='flag',MISSING='flag',MISSPRINT='flag',NOCUM='flag',NOPERCENT='flag',NOROW='flag',NOCOL='flag',CHISQ='flag',LIST='flag',CROSSLIST='flag',SPARSE='flag',EXACT='flag'}
+  local allowed={OUT='value',OUTPCT='flag',OUTCUM='flag',OUTEXPECT='flag',MISSING='flag',
+    MISSPRINT='flag',NOCUM='flag',NOPERCENT='flag',NOROW='flag',NOCOL='flag',NOPRINT='flag',
+    CHISQ='flag',LIST='flag',CROSSLIST='flag',SPARSE='flag',EXACT='flag'}
   local opts=parse_options(s,toks,slash+1,#toks,allowed,diagnostics,'TABLES')
   return requests,opts
 end
 local function statement(s,a,b,proc,diagnostics)
   local toks=tokenize(s,a,b-1)
   if #toks==0 then return nil end
+  if analytical[proc] then
+    if toks[1].raw=='*' then return end
+    return node('ProcStatement',s,a,b,{name=identifier(toks[1]),tokens=toks,items={},options={}})
+  end
   local name=tokvalue(toks[1]); local known=BODY[proc] and BODY[proc][name]
   local kind=known and 'ProcStatement' or 'UnsupportedProcStatement'
   local st=node(kind,s,a,b,{name=identifier(toks[1]),items={},options={}})
@@ -295,6 +352,21 @@ local function statement(s,a,b,proc,diagnostics)
     for _,issue in ipairs(issues) do diagnostics[#diagnostics+1]=issue end
   elseif name=='TABLES' or name=='TABLE' then
     st.requests,st.options=parse_tables(s,toks,diagnostics)
+  elseif proc=='FREQ' and name=='OUTPUT' then
+    st.options=parse_options(s,toks,2,#toks,{OUT='value',PCHI='flag',CHISQ='flag'},diagnostics,'FREQ OUTPUT')
+  elseif (proc=='MEANS' or proc=='SUMMARY') and (name=='WAYS' or name=='TYPES') then
+    st.tokens=toks
+  elseif (proc=='MEANS' or proc=='SUMMARY') and name=='OUTPUT' then
+    local slash=split_slash(toks)
+    st.options=parse_options(s,toks,2,slash-1,summary_output,diagnostics,'OUTPUT')
+    if slash==#toks then
+      diagnostics[#diagnostics+1]=diag('PAR-230','Expected an option after /',s,toks[slash].start,toks[slash].finish,'error')
+    end
+    if slash<=#toks then
+      for _,option in ipairs(parse_options(s,toks,slash+1,#toks,{AUTONAME='flag'},diagnostics,'OUTPUT')) do
+        st.options[#st.options+1]=option
+      end
+    end
   elseif name=='OUTPUT' then
     st.options=parse_options(s,toks,2,#toks,{OUT='value',SUM='value',MEAN='value',MIN='value',MAX='value',N='value',NMISS='value',STD='value',VAR='value',MEDIAN='value',AUTONAME='flag',PCTSUM='value'},diagnostics,'OUTPUT')
   else
@@ -365,15 +437,39 @@ local function parse(source,pos,opts)
   local header_end,terminated=scan_stmt(source,pos)
   local ht=tokenize(source,name_end,terminated and header_end-1 or header_end)
   local management=name=='DELETE' or name=='DATASETS'
-  local options=management and {} or parse_options(source,ht,1,#ht,HEADER[name],diagnostics,'PROC '..name)
-  local supported=BODY[name]~=nil
+  local options=(management or analytical[name]) and {} or parse_options(source,ht,1,#ht,HEADER[name],diagnostics,'PROC '..name)
+  local supported=BODY[name]~=nil or analytical[name]~=nil
   local step=node(supported and 'ProcStep' or 'UnsupportedProcStep',source,pos,header_end,
     {name=identifier({raw=source:sub(name_start,name_end-1)}),procedure=name,
+     analytical=analytical[name],header_tokens=analytical[name] and ht or nil,
      management=management and ht or nil,options=options,statements={},terminator=nil,header_span=span(source,pos,header_end),
      support_status=supported and 'unvalidated' or 'unsupported'})
   if not terminated then
     diagnostics[#diagnostics+1]=diag('PAR-201','Unterminated PROC header',source,pos,header_end,'error')
     return step,header_end,diagnostics
+  end
+  if analytical[name] then
+    local remaining,i,depth={},1,0
+    while i<=#ht do
+      local t=ht[i]
+      local prev=ht[i-1]
+      local option=depth==0 and not (prev and prev.raw:match('^[=+%.%-]$'))
+      if option and (t.key=='DATA' or t.key=='OUT' or name=='SCORE' and t.key=='SCORE') and ht[i+1] and ht[i+1].raw=='=' then
+        local ref,after,issues=datastep.parse_dataset_ref(source,ht[i+2] and ht[i+2].start or header_end-1)
+        for _,issue in ipairs(issues) do diagnostics[#diagnostics+1]=issue end
+        if not ref then
+          diagnostics[#diagnostics+1]=diag('PAR-230','Expected dataset after '..t.key..'=',source,t.start,t.finish,'error')
+          break
+        end
+        options[#options+1]=node('ProcOption',source,t.start,after,{name=identifier(t),dataset=ref,option_type='value',value=ref.raw})
+        repeat i=i+1 until not ht[i] or ht[i].start>=after
+      else
+        if t.raw=='(' then depth=depth+1 elseif t.raw==')' then depth=depth-1 end
+        remaining[#remaining+1]=t
+        i=i+1
+      end
+    end
+    step.header_tokens=remaining
   end
   local cursor=header_end
   while cursor<=#source do
@@ -383,6 +479,7 @@ local function parse(source,pos,opts)
       diagnostics[#diagnostics+1]=diag('PAR-202','PROC step missing RUN/QUIT before next step',source,cursor,math.min(cursor+4,#source+1))
       break
     end
+    local statement_start=cursor
     local finish,complete=scan_stmt(source,cursor)
     local keyword=upper(first_word(source,cursor,finish))
     if keyword=='RUN' or keyword=='QUIT' then
@@ -403,7 +500,7 @@ local function parse(source,pos,opts)
       cursor=finish
     end
     if not complete then
-      diagnostics[#diagnostics+1]=diag('PAR-203','Unterminated procedure statement',source,step.statements[#step.statements].span.start_offset,finish,'error')
+      diagnostics[#diagnostics+1]=diag('PAR-203','Unterminated procedure statement',source,statement_start,finish,'error')
       break
     end
   end

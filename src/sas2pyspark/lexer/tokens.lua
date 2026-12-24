@@ -90,7 +90,7 @@ T.first_last_ref = C((ci('first') + ci('last')) * P('.') * dot_seg * -P('.')) /
     return { raw = raw, group = head:lower(), variable = identifier(tail) }
   end
 
-local symbolic_list = { '**', '<=', '>=', '^=', '~=', '==', '<>', '><', '||', '&&',
+local symbolic_list = { '**', '<=', '>=', '^=', '~=', '==', '<>', '><', '||', '!!', '&&',
   '+', '-', '*', '/', '=', '<', '>', '^', '~', '&', '|', '!' }
 local symbolic = P(false)
 for _, v in ipairs(symbolic_list) do symbolic = symbolic + P(v) end

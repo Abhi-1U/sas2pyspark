@@ -29,9 +29,9 @@ local M = {}
 local identifier = '[%a_][%w_]*'
 local libname = '[Ll][Ii][Bb][Nn][Aa][Mm][Ee]%f[^%w_]()'
 local options_stmt = '[Oo][Pp][Tt][Ii][Oo][Nn][Ss]%f[^%w_]()'
-local directives = {LET=true,LOCAL=true,MACRO=true,MEND=true,DO=true,END=true,IF=true,ELSE=true}
+local directives = {LET=true,LOCAL=true,GLOBAL=true,INCLUDE=true,PUT=true,MACRO=true,MEND=true,DO=true,END=true,IF=true,ELSE=true}
 local reserved = {THEN=true,TO=true,BY=true}
-local functions = {EVAL=true,LENGTH=true,SCAN=true,SYSFUNC=true}
+local functions = {EVAL=true,SYSEVALF=true,UPCASE=true,LOWCASE=true,STR=true,LENGTH=true,SCAN=true,SYSFUNC=true}
 local max_integer = 9007199254740991
 local scan_delimiters = ' !$%&()*+,-./;<^|'
 local months={'JAN','FEB','MAR','APR','MAY','JUN','JUL','AUG','SEP','OCT','NOV','DEC'}
@@ -51,22 +51,86 @@ local function integer(s)
   if v and v>=-max_integer and v<=max_integer then return v end
 end
 
-local function arithmetic(s,p,fail)
+-- Date-only macro calls use the compiler's Gregorian calendar. Evaluate
+-- whole periods in calendar space so leap days and month ends survive.
+local function calendar_date(text)
+  local days=integer(text)
+  if not days then
+    local date,issues=literals.scan(text,1)
+    if date and date.kind=='date' and #issues==0 and date.span.end_offset==#text+1 then days=date.value end
+  end
+  if days and math.abs(days)<=4000000 then
+    local y,m,d=literals.days_to_ymd(days)
+    if y>=1 and y<=9999 then return days,y,m,d end
+  end
+end
+
+local function calendar_shift(args)
+  if #args<3 or #args>4 then return end
+  local unit=args[1].text:upper():gsub('S$','')
+  local days,y,m,d=calendar_date(args[2].text)
+  local offset=integer(args[3].text)
+  local mode=args[4] and args[4].text:upper() or 'B'
+  mode=({B='B',BEGINNING='B',E='E',END='E',S='S',SAME='S',SAMEDAY='S',M='M',MIDDLE='M'})[mode]
+  if not days or not offset or math.abs(offset)>4000000 or not mode then return end
+  local start,finish,same
+  if unit=='DAY' or unit=='WEEK' then
+    local width=unit=='DAY' and 1 or 7
+    same=days+offset*width
+    start=same-(same+5)%width -- The SAS epoch is a Friday.
+    finish=start+width-1
+  else
+    local width=({MONTH=1,QTR=3,YEAR=12})[unit]
+    if not width then return end
+    local target=(m-1)+offset*width
+    local first=target-target%width
+    local function date(index,day)
+      return literals.sas_date_to_days(y+index//12,index%12+1,day)
+    end
+    start=date(first,1)
+    if not start then return end
+    finish=(date(first+width,1) or literals.sas_date_to_days(9999,12,31)+1)-1
+    same=date(target,d)
+    while not same and d>28 do d=d-1; same=date(target,d) end
+  end
+  local result=({B=start,E=finish,M=(start+finish)//2,S=same})[mode]
+  return result and calendar_date(result)
+end
+
+local function calendar_text(days,format)
+  if not format then return tostring(days) end
+  local _,y,m,d=calendar_date(days)
+  if not y then return end
+  format=format:upper()
+  if format=='DATE9.' then return ('%02d%s%04d'):format(d,months[m],y) end
+  if format=='YYMMN6.' then return ('%04d%02d'):format(y,m) end
+  if format=='YYMMDDN8.' then return ('%04d%02d%02d'):format(y,m,d) end
+  if format=='YYMMDD10.' or format=='E8601DA.' then return ('%04d-%02d-%02d'):format(y,m,d) end
+  if format=='MONYY7.' then return ('%s%04d'):format(months[m],y) end
+end
+
+local function arithmetic(s,p,fail,float)
   local pos=1
+  local label=float and '%sysevalf' or '%eval'
   local function checked(v)
+    if float then
+      v=tonumber(v)
+      if v and math.abs(v)<math.huge then return v+0.0 end
+      fail(p,'Expected a finite number in %sysevalf')
+    end
     return integer(v) or fail(p,'Macro %eval integer is out of range')
   end
   local precedence={['+']=1,['-']=1,['*']=2,['/']=2}
   local expression
   expression=function(min,depth)
     pos=space(s,pos)
-    if depth>32 then fail(p,'Macro %eval nesting exceeded 32') end
+    if depth>32 then fail(p,'Macro '..label..' nesting exceeded 32') end
     local char=s:sub(pos,pos)
     local value
     if char=='(' then
       pos=pos+1
       value=expression(1,depth+1)
-      if s:sub(pos,pos)~=')' then fail(p,'Expected closing parenthesis in %eval') end
+      if s:sub(pos,pos)~=')' then fail(p,'Expected closing parenthesis in '..label) end
       pos=pos+1
     elseif char=='+' or char=='-' then
       pos=pos+1
@@ -74,6 +138,11 @@ local function arithmetic(s,p,fail)
       if char=='-' then value=-value end
     else
       local digits,after=s:match('^(%d+)()',pos)
+      if float then
+        digits,after=s:match('^(%d*%.?%d+[eE][+-]?%d+)()',pos)
+        if not digits then digits,after=s:match('^(%d*%.?%d+)()',pos) end
+        if not digits then fail(p,'Expected a numeric expression in %sysevalf') end
+      end
       if not digits then fail(p,'Macro %eval requires an integer expression') end
       value,pos=checked(digits),after
     end
@@ -85,10 +154,13 @@ local function arithmetic(s,p,fail)
       if op=='+' then value=checked(value+right)
       elseif op=='-' then value=checked(value-right)
       elseif op=='*' then
-        if right~=0 and math.abs(value)>max_integer//math.abs(right) then
+        if not float and right~=0 and math.abs(value)>max_integer//math.abs(right) then
           fail(p,'Macro %eval integer is out of range')
         end
-        value=value*right
+        value=checked(value*right)
+      elseif float then
+        if right==0 then fail(p,'Division by zero in macro %sysevalf') end
+        value=checked(value/right)
       else
         if right==0 then fail(p,'Division by zero in macro %eval') end
         local magnitude=math.abs(value)//math.abs(right)
@@ -99,15 +171,29 @@ local function arithmetic(s,p,fail)
     return value
   end
   local value=expression(1,0)
-  if pos<=#s then fail(p,'Unsupported operator in macro %eval') end
+  if pos<=#s then fail(p,'Unsupported operator in macro '..label) end
   return value
 end
 
-function M.expand(source,preserve_values,preserve_lists,retain,pyspark,sql_run)
+function M.expand(source,preserve_values,preserve_lists,retain,pyspark,sql_run,opts)
   if not source:find('[&%%][%a_&]') and not (sql_run and source:find('%%%s+[Ll][Ee][Tt]%s')) and not source:find(':',1,true)
-      and not (pyspark and (source:find(libname) or source:find(options_stmt))) then return source,{} end
-  local locate=span.index(source)
+      and not (pyspark and (source:find(libname) or source:find(options_stmt) or source:lower():find('symputx'))) then return source,{} end
+  local main_locate=span.index(source)
   local n=#source
+  local original_size,includes,active_includes=n,{},{}
+  local function location(p,after)
+    if p>original_size+1 then
+      for i=#includes,1,-1 do
+        local include=includes[i]
+        if p>=include.first then return include.p,include.after,include.path end
+      end
+    end
+    return p,after
+  end
+  local function locate(p,after)
+    local a,b=location(p,after)
+    return main_locate(a,b)
+  end
   local function fail(pos,message)
     pos=math.min(pos,n+1)
     error({macro_error=true,code='MACRO-SUBSET',severity='error',message=message,
@@ -200,7 +286,7 @@ function M.expand(source,preserve_values,preserve_lists,retain,pyspark,sql_run)
       local closing
       node.body,after,closing=body(p,after,name=='DO' and 'END' or 'MEND')
       node.closing=closing
-    elseif name~='LET' and name~='LOCAL' then
+    elseif name~='LET' and name~='LOCAL' and name~='GLOBAL' and name~='INCLUDE' and name~='PUT' then
       fail(p,'Unexpected %'..name:lower())
     end
     return node,after
@@ -234,9 +320,8 @@ function M.expand(source,preserve_values,preserve_lists,retain,pyspark,sql_run)
       end
       if config_end then
         copy(p)
-        if c=='l' or c=='L' then
-          nodes[#nodes+1]={kind='LIBNAME',p=p,arg=arg_start,after=config_end}
-        end
+        nodes[#nodes+1]={kind=(c=='l' or c=='L') and 'LIBNAME' or 'OPTIONS',
+          p=p,arg=arg_start,after=config_end}
         if single then return nodes,config_end end
         p,mark=config_end,config_end
       elseif raw then protect(raw)
@@ -301,9 +386,18 @@ function M.expand(source,preserve_values,preserve_lists,retain,pyspark,sql_run)
         if sql and token and token:upper()=='INTO' then
           name,finish=source:match('^%s*:%s*('..identifier..')()',after)
         end
-        if name then
+        local symputx=not sql and pyspark and token and token:upper()=='CALL' and
+          source:match('^%s+[sS][yY][mM][pP][uU][tT][xX]%s*()%(',after)
+        if symputx then
+          local args,stop=arguments(source,symputx,1)
           copy(p)
-          nodes[#nodes+1]={kind='INTO',p=p,after=finish,name=name:upper()}
+          nodes[#nodes+1]={kind='SYMPUTX',p=p,after=stop,args=args}
+          p,mark=stop,stop
+        elseif name then
+          copy(p)
+          local last,stop=source:match('^%s*%-%s*:%s*('..identifier..')()',finish)
+          finish=stop or finish
+          nodes[#nodes+1]={kind='INTO',p=p,after=finish,name=name:upper(),last=last and last:upper()}
           p,mark=finish,finish
         else p=after or p+1 end
         beginning=false
@@ -343,7 +437,11 @@ function M.expand(source,preserve_values,preserve_lists,retain,pyspark,sql_run)
   end
   local function emit(s,p,after,direct,runtime_kind,binding)
     if s=='' then return end
-    if size+#s>math.max(8*1024*1024,n) then fail(p,'Macro expansion exceeded the output size limit') end
+    if size+#s>math.max(8*1024*1024,original_size) then fail(p,'Macro expansion exceeded the output size limit') end
+    if p>original_size+1 then
+      p,after=location(p,after)
+      direct=false
+    end
     local last=map[#map]
     if direct and not runtime_kind and last and last.direct and not last.runtime_kind and last.source_end==p then
       last.expanded_end,last.source_end=size+#s+1,after
@@ -390,14 +488,48 @@ function M.expand(source,preserve_values,preserve_lists,retain,pyspark,sql_run)
     if chars:find('[\128-\255]') then fail(p,'Macro word functions require ASCII delimiters') end
     return text:gmatch('[^'..chars:gsub('(%W)','%%%1')..']+')
   end
+  local today
+  local automatic_days={}
+  local function day_binding(item)
+    map.day_bindings=map.day_bindings or {}
+    map.day_bindings[#map.day_bindings+1]=item
+    return item
+  end
+  local function automatic_day(key,value)
+    if not automatic_days[key] then assign(automatic_days,key,value) end
+    local item=binding(automatic_days,key)
+    item.date9=key=='SYSDATE9'
+    return day_binding(item)
+  end
+  local function plain_day(text)
+    local fn=text:lower():match('^%%sysfunc%s*%(%s*(%a+)%s*%(%s*%)%s*%)$')
+    return fn=='today' or fn=='date'
+  end
+  local function current_day(p,finish)
+    if opts and opts.batch_date then return literals.iso_date_to_days(opts.batch_date) end
+    if not today then
+      local now=os.date('*t')
+      today=literals.sas_date_to_days(now.year,now.month,now.day)
+    end
+    map.today=map.today or locate(p,finish)
+    map.today_calls=(map.today_calls or 0)+1
+    return today
+  end
   local function sysfunc(text,p,format,allow_stub,finish)
     local name,opening=text:match('^%s*('..identifier..')%s*()%(')
     if not name then fail(p,'Expected %sysfunc(function(arguments))') end
     local args,after=arguments(text,opening,p)
     if trim(text:sub(after))~='' then fail(p,'Unexpected text in %sysfunc') end
     name=name:upper()
-    if format and not allow_stub then fail(p,'Invalid argument count for %sysfunc') end
-    if not format and name=='MDY' and #args==3 then
+    if name=='TODAY' or name=='DATE' then
+      if #args~=1 or args[1].text~='' then fail(p,'TODAY and DATE take no arguments') end
+      local date=calendar_text(current_day(p,finish),format)
+      if date then return date end
+    elseif name=='INTNX' then
+      local days=calendar_shift(args)
+      local date=days and calendar_text(days,format)
+      if date then return date end
+    elseif name=='MDY' and #args==3 then
       local function component(arg)
         local _,unquoted=arg.text:match([[^(['"])(.-)%1$]])
         return integer(unquoted or arg.text)
@@ -405,13 +537,14 @@ function M.expand(source,preserve_values,preserve_lists,retain,pyspark,sql_run)
       local m,d,y=component(args[1]),component(args[2]),component(args[3])
       if not y or y<1000 or y>9999 then fail(p,'%sysfunc MDY requires a four-digit year') end
       local days=literals.sas_date_to_days(y,m,d)
-      return days and tostring(days) or '.'
-    elseif not format and name=='PUTN' and #args==2 and args[2].text:lower()=='date9.' then
+      if not days then return '.' end
+      local date=calendar_text(days,format)
+      if date then return date end
+    elseif not format and name=='PUTN' and #args==2 then
       if args[1].text=='.' then return '.' end
-      local days=integer(args[1].text)
-      local y,m,d=literals.days_to_ymd(days)
-      if not y or y<1000 or y>9999 then fail(p,'PUTN DATE9. requires a SAS date within the supported year range') end
-      return ('%02d%s%04d'):format(d,months[m],y)
+      local days=calendar_date(args[1].text)
+      local date=days and calendar_text(days,args[2].text)
+      if date then return date end
     elseif not format and name=='COUNTW' and #args<=2 then
       local count=0
       for _ in words(args[1].text,args[2] and args[2].text,p) do count=count+1 end
@@ -425,7 +558,7 @@ function M.expand(source,preserve_values,preserve_lists,retain,pyspark,sql_run)
       if format then values[#values+1]=format end
       return defer(name,values,p,finish,false,true)
     end
-    fail(p,'Supported %sysfunc forms are MDY(month,day,year), PUTN(value,DATE9.), and COUNTW(text[,delimiters])')
+    fail(p,'Unsupported %sysfunc call or format for '..name)
   end
   local function builtin(name,fields,p,allow_stub,finish,resolve)
     local values={}
@@ -455,12 +588,35 @@ function M.expand(source,preserve_values,preserve_lists,retain,pyspark,sql_run)
     end
     for i,field in ipairs(fields) do values[i]=resolve(field) end
     local expected=name=='SCAN' and (#values==2 or #values==3) or name~='SCAN' and #values==1
-      or allow_stub and name=='SYSFUNC' and #values==2
+      or (name=='SYSFUNC' or name=='SYSEVALF') and #values==2
     if not expected then fail(p,'Invalid argument count for %'..name:lower()) end
     for _,arg in ipairs(values) do
       if type(arg)=='table' then return defer(name,values,p,finish,false) end
     end
     if name=='LENGTH' then return tostring(#values[1]) end
+    if name=='UPCASE' then return values[1]:upper() end
+    if name=='LOWCASE' then return values[1]:lower() end
+    if name=='STR' then return values[1] end
+    if name=='SYSEVALF' then
+      local a,op,b=values[1]:match('^(.-)%s*([<>%^~]?=)%s*(.-)$')
+      if not op then a,op,b=values[1]:match('^(.-)%s*([<>])%s*(.-)$') end
+      local result=arithmetic(a or values[1],p,fail,true)
+      if op then
+        local rhs=arithmetic(b,p,fail,true)
+        local truth=({['=']=result==rhs,['^=']=result~=rhs,['~=']=result~=rhs,
+          ['<']=result<rhs,['>']=result>rhs,['<=']=result<=rhs,['>=']=result>=rhs})[op]
+        result=truth and 1 or 0
+      end
+      if values[2] then
+        local mode=values[2]:upper()
+        if mode=='BOOLEAN' then return result==0 and '0' or '1'
+        elseif mode=='CEIL' then result=math.ceil(result)
+        elseif mode=='FLOOR' then result=math.floor(result)
+        elseif mode=='INTEGER' then result=math.modf(result)
+        else fail(p,'Unsupported %sysevalf conversion') end
+      end
+      return ('%.15g'):format(result)
+    end
     if name=='EVAL' then return tostring(arithmetic(values[1],p,fail)) end
     if name=='SYSFUNC' then return sysfunc(values[1],p,values[2],allow_stub,finish) end
     local index=arithmetic(values[2],p,fail)
@@ -501,7 +657,17 @@ function M.expand(source,preserve_values,preserve_lists,retain,pyspark,sql_run)
       if type(value)=='table' then
         if not value.parts then
           if not write then fail(origin+a-1,'A runtime macro variable cannot be used in a compile-time macro expression') end
-          emit('__sas_runtime_macro_'..value.id,origin+a-1,origin+b-1,false,'reference',value.id)
+          if value.range then
+            local index=value.id-value.range.binding+1
+            if index>(value.range.required or 0) then
+              value.range.required=index
+              value.range.required_name=value.name
+            end
+          end
+          local text='__sas_runtime_macro_'..value.id
+          emit(text,origin+a-1,origin+b-1,false,'reference',value.id)
+          map[#map].macro_value={runtime=value.id,text=text}
+          map.runtime=true
         elseif probe then fail(origin+a-1,'Unresolved configuration value')
         elseif write then emit_deferred(value,origin+a-1,origin+b-1)
         else
@@ -521,15 +687,31 @@ function M.expand(source,preserve_values,preserve_lists,retain,pyspark,sql_run)
       local b=a+1
       local value,ref,scan
       if s:sub(a,a)=='&' then
-        if s:sub(a+1,a+1)=='&' then fail(origin+a-1,'Indirect macro variable references are unsupported') end
         local key,after=s:match('^&('..identifier..')()',a)
+        if s:sub(a+1,a+1)=='&' then
+          local prefix,index,stop=s:match('^&&('..identifier..')&('..identifier..')()',a)
+          local suffix=index and env[index:upper()]
+          if type(suffix)~='string' or not suffix:match('^[%w_]+$') then
+            fail(origin+a-1,'Expected &&prefix&index with a compile-time name suffix')
+          end
+          local item=retain and binding(env,index:upper())
+          if item then item.structural=true end
+          key,after=prefix..suffix,stop
+        end
         if key then
           value=env[key:upper()]
-          if value==nil then fail(origin+a-1,'Undefined macro variable &'..key) end
-          if preserve_values and write then ref=binding(env,key:upper()) end
-          if retain and not write and not probe and type(value)=='string' then
-            local item=binding(env,key:upper())
-            if item then item.structural=true end
+          if value==nil and key:upper()=='SYSDATE9' then
+            value=calendar_text(current_day(origin+a-1,origin+after-1),'DATE9.')
+            if map.today and write and preserve_values and sql_run then
+              ref=automatic_day('SYSDATE9',value)
+            end
+          else
+            if value==nil then fail(origin+a-1,'Undefined macro variable &'..key) end
+            if preserve_values and write then ref=binding(env,key:upper()) end
+            if (retain or map.day_bindings) and not write and not probe and type(value)=='string' then
+              local item=binding(env,key:upper())
+              if item then item.structural=true end
+            end
           end
           b=s:sub(after,after)=='.' and after+1 or after
         end
@@ -545,8 +727,15 @@ function M.expand(source,preserve_values,preserve_lists,retain,pyspark,sql_run)
           if not has_args then fail(call_pos,'Expected parentheses after %'..word) end
           local fields
           fields,b=arguments(s,opening,origin)
+          if word:upper()=='STR' then
+            fields={{text=s:sub(opening+1,b-2),p=origin+opening}}
+          end
           local function resolve(field) return substitute(field.text,env,field.p,false,depth+1,probe) end
-          if builtin_call then value=builtin(word:upper(),fields,call_pos,allow_stub,origin+b-1,resolve)
+          if builtin_call then
+            value=builtin(word:upper(),fields,call_pos,allow_stub,origin+b-1,resolve)
+            if map.today and write and preserve_values and sql_run and plain_day(s:sub(a,b-1)) then
+              ref=automatic_day('TODAY',value)
+            end
           else
             local values={}
             for i,field in ipairs(fields) do values[i]=resolve(field) end
@@ -742,11 +931,69 @@ function M.expand(source,preserve_values,preserve_lists,retain,pyspark,sql_run)
           emit(value,p,node.after,false)
           emit(source:sub(node.after,node.delimiter),node.after,node.delimiter+1,true)
         end
-      elseif k=='LIBNAME' then library(node,env)
+      elseif k=='LIBNAME' or k=='OPTIONS' then
+        if k=='LIBNAME' then library(node,env) end
+        -- Report only executed statements, once per source location. Do not
+        -- echo paths, credentials, macro text or option values.
+        if not node.reported then
+          node.reported=true
+          map.ignored=map.ignored or {}
+          local message=k=='LIBNAME' and
+            'PySpark ignores LIBNAME paths and engines. Check Spark catalog mappings.' or
+            'PySpark ignores this OPTIONS statement, including any row limits or date settings. Use dataset options and --yearcutoff.'
+          map.ignored[#map.ignored+1]={code='SAS-'..k..'-IGNORED',severity='warning',
+            message=message,span=locate(p,node.after)}
+        end
+      elseif k=='SYMPUTX' then
+        local args=node.args
+        local target=args[1] and args[1].text
+        if target and target:sub(1,1)=='"' then target=substitute(target,env,args[1].p) end
+        local _,key
+        if type(target)=='string' then _,key=target:match([[^(['"])%s*([%a_][%w_]*)%s*%1$]]) end
+        local scope=args[3] and args[3].text:upper():match([[^['"]([GLF])['"]$]])
+        if not key or #args<2 or #args>3 or #args==3 and not scope then
+          fail(p,'CALL SYMPUTX requires a quoted macro name, a value and optional G, L or F scope')
+        end
+        key=key:upper()
+        local dest=scope=='L' and env or symbol_table(env,key)
+        if scope=='G' then while getmetatable(dest) do dest=getmetatable(dest).__index end end
+        -- Keep the call's first token as a distinct source-map entry so
+        -- the parser can attach the binding to this invocation only.
+        runtime_id=runtime_id+1
+        emit(source:sub(p,p+3),p,p+4,true,'symputx',runtime_id)
+        local start,at=p+4,p+4
+        while at<node.after do
+          local finish=opaque(source,at)
+          if finish and source:sub(at,at)~='"' then
+            substitute(source:sub(start,at-1),env,start,true)
+            emit(source:sub(at,finish-1),at,finish,true)
+            start=finish
+          end
+          at=finish or at+1
+        end
+        substitute(source:sub(start,node.after-1),env,start,true)
+        dest[key]={id=runtime_id}
       elseif k=='INTO' then
         runtime_id=runtime_id+1
         emit(source:sub(p,node.after-1),p,node.after,true,'into',runtime_id)
-        symbol_table(env,node.name)[node.name]={id=runtime_id}
+        if node.last then
+          local prefix,a=node.name:match('^(.-)(%d+)$')
+          local tail,b=node.last:match('^(.-)(%d+)$')
+          local first,last=integer(a),integer(b)
+          if not first or not last or prefix~=tail or first>last or last-first>=10000 or #a>32 or #b>32 then
+            fail(p,'Expected an ascending INTO :name1-:nameN range of at most 10000 names')
+          end
+          local width=a:match('^0%d') and #a or 1
+          map[#map].range=last-first+1
+          for i=first,last do
+            tick(p)
+            local key=prefix..('%0'..width..'d'):format(i)
+            symbol_table(env,key)[key]={id=runtime_id,name=key,range=map[#map]}
+            if i<last then runtime_id=runtime_id+1 end
+          end
+        else
+          symbol_table(env,node.name)[node.name]={id=runtime_id}
+        end
       elseif k=='LET' then
         local key,value,start=assignment(node.value,node.value_start)
         local scope=symbol_table(env,key)
@@ -758,7 +1005,13 @@ function M.expand(source,preserve_values,preserve_lists,retain,pyspark,sql_run)
         local structural=base and base.structural
         local previous={}
         for _,input in ipairs(inputs or {}) do previous[input]=input.structural or false end
+        local before=map.today_calls
         assign(scope,key,substitute(value,env,start))
+        -- Only an unformatted, standalone TODAY()/DATE() can become a
+        -- scalar day-count parameter without re-expanding the program.
+        if preserve_values and sql_run and map.today_calls~=before and plain_day(value) then
+          day_binding(bindings[scope][key])
+        end
         if base then
           base.structural=structural
           base.date_source=true
@@ -797,13 +1050,52 @@ function M.expand(source,preserve_values,preserve_lists,retain,pyspark,sql_run)
         if preserve_lists and active_loop and active_call and type(scope[key])=='string' then
           bindings[scope][key].scan=scan_origin(value,env,scope[key])
         end
-      elseif k=='LOCAL' then
-        if not getmetatable(env) then fail(p,'%local is allowed only inside a macro') end
-        if node.value=='' then fail(p,'Expected at least one macro variable name after %local') end
+      elseif k=='PUT' then
+        local message=substitute(node.value,env,node.value_start)
+        if type(message)~='string' or message:upper():match('^_%a+_$') then
+          fail(p,'%put accepts compile-time text only')
+        end
+        map.messages=map.messages or {}
+        map.messages[#map.messages+1]={code='MACRO-PUT',severity='info',span=locate(p,node.value_start+#node.value),
+          message=message:gsub('[%c]',' ')}
+      elseif k=='INCLUDE' then
+        local path=node.value:match([[^'(.-)'$]])
+        if not path then
+          local double=node.value:match([[^"(.-)"$]])
+          if double then path=substitute(double,env,node.value_start+1) end
+        end
+        if type(path)~='string' or path=='' or path:find('[%c]') then
+          fail(p,'Expected %include with one quoted local file')
+        end
+        if not opts or not opts.include_resolver then
+          fail(p,'%include requires an include_resolver or a CLI source file')
+        end
+        -- Parse only executed includes. Keep their bytes available to
+        -- definitions invoked later and report locations at the include site.
+        local a,b,parent=location(p,node.value_start+#node.value)
+        local content,key=opts.include_resolver(path,parent)
+        if not content then fail(p,'Cannot include '..path..': '..tostring(key or 'file unavailable')) end
+        key=key or path
+        if active_includes[key] then fail(p,'Recursive %include of '..path) end
+        if #includes>=1024 or n+#content+1-original_size>8*1024*1024 then
+          fail(p,'Included sources exceed 1024 expansions or 8 MiB')
+        end
+        local start=n+2
+        includes[#includes+1]={first=start,p=a,after=b,path=key}
+        source=source..'\n'..content
+        n=#source
+        active_includes[key]=true
+        execute(parse_range(start),env,depth+1)
+        active_includes[key]=nil
+      elseif k=='LOCAL' or k=='GLOBAL' then
+        local scope=env
+        if k=='LOCAL' and not getmetatable(scope) then fail(p,'%local is allowed only inside a macro') end
+        if k=='GLOBAL' then while getmetatable(scope) do scope=getmetatable(scope).__index end end
+        if node.value=='' then fail(p,'Expected at least one macro variable name after %'..k:lower()) end
         for variable in node.value:gmatch('%S+') do
-          if not variable:match('^'..identifier..'$') then fail(p,'Expected macro variable names after %local') end
+          if not variable:match('^'..identifier..'$') then fail(p,'Expected macro variable names after %'..k:lower()) end
           local key=variable:upper()
-          if rawget(env,key)==nil then env[key]='' end
+          if rawget(scope,key)==nil then scope[key]='' end
         end
       elseif k=='IF' then
         local result=condition(substitute(node.value,env,node.value_start),p)
@@ -811,6 +1103,7 @@ function M.expand(source,preserve_values,preserve_lists,retain,pyspark,sql_run)
       elseif k=='DO' then
         if node.closing~='' then fail(p,'Expected a bare %end') end
         local predicate_start,predicate=node.value:match('^%%[wW][hH][iI][lL][eE]%s*%(()(.*)%)$')
+        local until_start,until_test=node.value:match('^%%[uU][nN][tT][iI][lL]%s*%(()(.*)%)$')
         local parent=active_loop
         local function iteration()
           if preserve_lists then
@@ -824,6 +1117,12 @@ function M.expand(source,preserve_values,preserve_lists,retain,pyspark,sql_run)
           execute(node.body,env,depth+1)
         end
         if node.value=='' then execute(node.body,env,depth+1)
+        elseif until_test then
+          local origin=node.value_start+until_start-1
+          repeat
+            tick(p)
+            iteration()
+          until condition(substitute(until_test,env,origin),p)
         elseif predicate then
           local origin=node.value_start+predicate_start-1
           while condition(substitute(predicate,env,origin),p) do
@@ -1052,6 +1351,7 @@ function M.bind_values(ast,map,expanded)
     if not ref or ref.expanded_start>=last then return end
     if (node.kind=='number' or node.kind=='NumericLiteral') and ref.expanded_start==first and ref.expanded_end==last then
       node.macro_parts={ref.macro_value}
+      ref.bound_scalar=true
       ref.bound_stub=ref.macro_value.stub
     elseif (node.kind=='string' or node.kind=='StringLiteral') and expanded:sub(first,first)=='"' and expanded:sub(last-1,last-1)=='"' then
       local parts,pos,first_ref={},first+1,lo
@@ -1067,8 +1367,10 @@ function M.bind_values(ast,map,expanded)
       node.macro_parts=parts
       for i=first_ref,lo-1 do
         local item=refs[i].macro_value
-        if item.stub then
+        refs[i].bound_scalar=true
+        if item.stub or item.runtime then
           refs[i].bound_stub=item.stub
+          refs[i].bound_runtime=item.runtime
           -- Use the usual SAS function result width until a declaration
           -- supplies the actual destination length.
           node.stub_width=math.min(32767,(node.stub_width or #node.value)+200-#item.text)
@@ -1093,6 +1395,21 @@ function M.bind_values(ast,map,expanded)
     for _,child in pairs(node) do visit(child) end
   end
   visit(ast)
+  -- Keep one date across the whole program. If any use controls syntax
+  -- or a compile-time calculation, require an explicit batch date under
+  -- fail_on_incomplete instead of mixing frozen and run-time values.
+  if map.day_bindings and #map.day_bindings==map.today_calls then
+    local bound={}
+    for _,part in ipairs(refs) do
+      local item=part.macro_value
+      bound[item]=bound[item]~=false and part.bound_scalar==true
+    end
+    for _,item in ipairs(map.day_bindings) do
+      if not bound[item] or item.structural then return end
+    end
+    for _,item in ipairs(map.day_bindings) do item.run_day=item.date9 and 'date9' or 'days' end
+    map.today=nil
+  end
 end
 
 function M.stub_diagnostics(map,source,diagnostics)
@@ -1223,7 +1540,7 @@ end
 function M.bind_runtime_references(ast,map,source,diagnostics)
   local pending={}
   for _,part in ipairs(map) do
-    if part.runtime_kind then pending[part.expanded_start]=part end
+    if part.runtime_kind and not part.bound_runtime then pending[part.expanded_start]=part end
   end
   if not next(pending) then return end
   local seen={}
@@ -1233,9 +1550,14 @@ function M.bind_runtime_references(ast,map,source,diagnostics)
     local first=t.span and t.span.start_offset
     local part=pending[first]
     if part and (part.runtime_kind=='into' and t.kind=='IntoMacro' or
-        part.runtime_kind=='reference' and t.tag=='VariableRef' and
-        t.name.key=='__sas_runtime_macro_'..part.binding) then
+        part.runtime_kind=='symputx' and t.kind=='CallStatement' and t.routine.key=='symputx' or
+        part.runtime_kind=='reference' and (t.tag=='VariableRef' and
+        t.name.key=='__sas_runtime_macro_'..part.binding or t.kind=='ColumnReference' and
+        #t.parts==1 and t.parts[1].key=='__sas_runtime_macro_'..part.binding)) then
       t.runtime_binding=part.binding
+      t.runtime_count=part.range
+      t.runtime_required=part.required
+      t.runtime_required_name=part.required_name
       pending[first]=nil
     end
     for _,child in pairs(t) do visit(child) end
@@ -1244,7 +1566,7 @@ function M.bind_runtime_references(ast,map,source,diagnostics)
   for _,part in ipairs(map) do
     if pending[part.expanded_start] then
       diagnostics[#diagnostics+1]={code='MACRO-RUNTIME',severity='error',
-        message='Runtime macro variables are supported only as standalone numeric DATA-step expressions',
+        message='Runtime macro variables require scalar expressions, double-quoted text or an IN list',
         span=span.at(source,part.source_start,part.source_end)}
     end
   end

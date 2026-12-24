@@ -29,11 +29,17 @@ function M.new()
 end
 
 function M.register(state,expr,dialect)
-  local pieces,base,component,after={},nil,nil,nil
+  local pieces,base,component,after,captured={},nil,nil,nil,nil
   local numeric=expr.type.kind=='numeric'
   for _,part in ipairs(expr.macro_parts) do
     if type(part)=='string' then
       if part~='' then pieces[#pieces+1]=python.literal(part) end
+    elseif part.runtime then
+      captured=math.max(captured or 0,part.runtime)
+      state.deferred_parameters=true
+      state.runtime_text=true
+      base=base or 'sas_capture_'..part.runtime
+      pieces[#pieces+1]='macro_text['..part.runtime..']'
     elseif part.stub then
       after=math.max(after or 0,part.stub)
       base=base or 'sas_stub_'..part.stub
@@ -43,11 +49,12 @@ function M.register(state,expr,dialect)
       base=base or name
       local field=state.fields[name]
       if not field then
-        field={name=name,text=part.text}
+        field={name=name,text=part.text,run_day=part.run_day}
         state.fields[name]=field
         state.ordered[#state.ordered+1]=field
       end
       if numeric then field.numeric=true else field.as_text=true end
+      if expr.type.semantic_kind=='reference_id' then field.reference_id=true end
       if part.date_value then
         pieces[#pieces+1]=part.calendar and '('..name..' - date(1960, 1, 1)).days' or name
       elseif part.derived or part.calendar then
@@ -65,7 +72,8 @@ function M.register(state,expr,dialect)
         end)
         pieces[#pieces+1]=python.literal(template)..'.format('..name..')'
       else
-        pieces[#pieces+1]=(numeric and 'float(' or 'str(')..name..')'
+        pieces[#pieces+1]=(expr.type.semantic_kind=='reference_id' and 'int('
+          or numeric and 'float(' or 'str(')..name..')'
       end
     end
   end
@@ -81,8 +89,8 @@ function M.register(state,expr,dialect)
     if #pieces>1 or expr.macro_width then key=key..'_text' end
     local stem,i=key,1
     while state.parameters[key] do i=i+1;key=stem..'_'..i end
-    state.parameters[key]={python=value,component=component,after_stub=after,
-      sql=after and ':'..key or dialect.render_literal(expr.value,expr.type)}
+    state.parameters[key]={python=value,component=component,after_stub=after,after_capture=captured,
+      sql=(after or captured) and ':'..key or dialect.render_literal(expr.value,expr.type)}
     state.by_expression[value]=key
   end
   return key
@@ -131,7 +139,7 @@ function M.stub_calls(bundle)
     local lines=calls[binding.after_stub]
     lines[#lines+1]='sql_parameters['..python.literal(key)..'] = '..binding.python
   end
-  state.deferred_parameters=#pending>0
+  state.deferred_parameters=state.deferred_parameters or #pending>0
   return calls
 end
 
@@ -186,7 +194,9 @@ function M.describe(state)
     local typ,default='str',python.literal(text)
     if field.numeric then
       -- Keep noncanonical spellings when the same value also supplies SAS text.
-      if text:match('^%d+$') and (text=='0' or text:sub(1,1)~='0') then
+      if field.reference_id and not field.as_text and math.tointeger(text) then
+        typ,default='int',tostring(math.tointeger(text))
+      elseif text:match('^%d+$') and (text=='0' or text:sub(1,1)~='0') then
         typ,default='int',text
       elseif not field.as_text and tonumber(text) then
         typ,default='float',('%.17g'):format(tonumber(text))
@@ -196,7 +206,7 @@ function M.describe(state)
     if field.items then
       args[#args+1]={name=field.name,type='Sequence[str]',default=field.items,list=true}
     elseif state.fields[field.name] and not derived[field.name] then
-      args[#args+1]={name=field.name,type=typ,default=default}
+      args[#args+1]={name=field.name,type=typ,default=default,run_day=field.run_day,reference_id=field.reference_id}
     end
   end
   if state.lets then

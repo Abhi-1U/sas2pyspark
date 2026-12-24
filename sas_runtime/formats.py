@@ -236,9 +236,15 @@ def input(value, fmt, *, rules=None, datestyle="MDY", yearcutoff=1926):
     if rules is not None:
         return _custom(value, name, rules, True)
     family, width, decimals = _parse(name, True)
-    text = F.substring(column(value).cast("string"), 1, width)
     if family.startswith("$"):
-        return char_pad(text, width)
+        # Read the byte field before shifting leading blanks. $CHARw.
+        # preserves the original alignment and treats a period as data.
+        field = char_pad(value, width)
+        if family == "$":
+            text = F.trim(field)
+            return char_pad(F.when(text != ".", text), width)
+        return field
+    text = F.substring(column(value).cast("string"), 1, width)
     text = F.trim(text)
     if family in DATES or family == "ANYDTDTE":
         return _read_date(text, family, width, datestyle, yearcutoff)

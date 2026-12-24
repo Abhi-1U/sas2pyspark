@@ -165,7 +165,8 @@ function M.resolve(node,name,arguments,resolve,reject)
   for i,argument in ipairs(arguments) do
     local val=resolve(argument)
     local kind=expected(spec,i)
-    if kind=='n' and val.type.kind~='numeric' or kind=='c' and val.type.kind~='character' or
+    local predicate=i==1 and (name=='IFN' or name=='IFC') and val.type.kind=='boolean'
+    if kind=='n' and val.type.kind~='numeric' and not predicate or kind=='c' and val.type.kind~='character' or
         kind=='a' and val.type.kind~='numeric' and val.type.kind~='character' then
       reject(argument,'FUNC-TYPE',name..' argument '..i..' has incompatible SAS type')
     end

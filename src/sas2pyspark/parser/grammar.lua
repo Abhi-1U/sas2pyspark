@@ -345,7 +345,13 @@ local function parse_step_impl(source, pos, opts)
   end
   -- A standalone RUN after SQL QUIT is a no-op. Keep it outside the
   -- SQL subparser's source span and never consume a following step header.
-  if proc_name=='SQL' and terminator=='QUIT' and opts.spark_fidelity=='idiomatic' then
+  if node.analytical and terminator=='RUN' then
+    local next_word,next_pos=get_word(source,skip_trivia(source,finish,true))
+    if next_word=='QUIT' then
+      local semi=skip_trivia(source,next_pos,false)
+      if source:sub(semi,semi)==';' then finish=semi+1 end
+    end
+  elseif proc_name=='SQL' and terminator=='QUIT' and opts.spark_fidelity=='idiomatic' then
     local next_word,next_pos=get_word(source,skip_trivia(source,finish,true))
     if next_word=='RUN' then
       local semi=skip_trivia(source,next_pos,false)
@@ -390,10 +396,10 @@ function G.parse(source, opts)
   local macro=require('sas2pyspark.parser.macro')
   local preserve=opts and (opts.retain_macros or opts.spark_profile=='minio-hive' or opts.spark_profile=='minio-delta')
   local expanded,map,issues=macro.expand(source,preserve,preserve and opts.spark_fidelity=='idiomatic',
-    opts and opts.retain_macros,opts and opts.dialect=='pyspark',opts and opts.spark_fidelity=='idiomatic')
+    opts and opts.retain_macros,opts and opts.dialect=='pyspark',opts and opts.spark_fidelity=='idiomatic',opts)
   if not expanded then return nil,issues end
   local ast,diagnostics=parse_program(expanded,opts)
-  if preserve or map.stubs then macro.bind_values(ast,map,expanded) end
+  if preserve or map.stubs or map.runtime then macro.bind_values(ast,map,expanded) end
   if map.lets then ast.lets=macro.retained(ast,map,expanded,opts.spark_schema) end
   local runtime_diagnostics={}
   macro.bind_runtime_references(ast,map,source,runtime_diagnostics)
@@ -409,6 +415,12 @@ function G.parse(source, opts)
     macro.stub_diagnostics(map,source,diagnostics)
   end
   append(diagnostics,runtime_diagnostics)
+  if map.today then
+    diagnostics[#diagnostics+1]={severity='warning',code='MACRO-TODAY',span=map.today,
+      message='Macro expansion uses the compiler host date. Supply --batch-date YYYY-MM-DD and recompile for each batch.'}
+  end
+  append(diagnostics,map.ignored)
+  append(diagnostics,map.messages)
   return ast,diagnostics
 end
 

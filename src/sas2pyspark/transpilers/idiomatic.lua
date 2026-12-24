@@ -229,6 +229,14 @@ local function sequential_merge(node,ctx,lines,refs)
       local target=field.target
       local events=reads[target.name:lower()]
       local value=#events==1 and events[1] or py.call('F.coalesce',events)
+      if field.read_segment then
+        -- A new observation resets any earlier DATA step update, even
+        -- when the value just read is missing.
+        local segment=field.read_segment
+        local last='F.last(F.when('..value..'.isNotNull(), F.col("position")), ignorenulls=True).over(history)'
+        output[#output+1]=last..'.alias('..lit(segment.name)..')'
+        refs[segment.version_id]=column(segment.name)
+      end
       -- When no contributor read a new observation, retain its last write
       -- (including a write of missing) until the BY group changes.
       if repeated and #events<#scans then value='F.last('..value..', ignorenulls=True).over(history)' end

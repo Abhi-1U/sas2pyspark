@@ -513,12 +513,25 @@ local function emit_value(node, ctx)
     if not pred or not yes or not no then return nil,pd end
     return '(CASE WHEN '..pred..' THEN '..yes..' ELSE '..no..' END)',pd
   end
+  if kind == 'like' then
+    local value,ds=emit_node(node.value,ctx)
+    local pattern,pd=emit_node(node.pattern,ctx)
+    append(ds,pd)
+    if not value or not pattern then return nil,ds end
+    local sql,issues=primitive(ctx,'render_like',node,value,pattern,node)
+    append(ds,issues)
+    return sql,ds
+  end
   if kind == 'Between' then
     local v,vd=emit_node(node.value,ctx)
     local lo,ld=emit_node(node.low,ctx)
     local hi,hd=emit_node(node.high,ctx)
     append(vd,ld);append(vd,hd)
     if not v or not lo or not hi then return nil,vd end
+    if node.integer_range then
+      -- These endpoints are ascending, nonmissing numeric constants.
+      return 'COALESCE('..v..' BETWEEN '..lo..' AND '..hi..', FALSE)',vd
+    end
     local sem=node.semantics or {}
     local cmp={semantics=sem,comparison_semantics=node.comparison_semantics,comparison_mode=node.comparison_mode,
       operand_type=node.operand_type,character_mode=node.character_mode,origin=node.origin}

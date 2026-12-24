@@ -69,7 +69,7 @@ local lowered = {
 }
 local lowered_expr = {
   literal=true, missing=true, variable=true, binary=true, unary=true,
-  call=true, conditional=true, cast=true, between=true, in_list=true,
+  call=true, conditional=true, cast=true, between=true, in_list=true, like=true,
   is_missing=true,
 }
 
@@ -484,6 +484,9 @@ local function lowered_expression(expr, owner, require_spans, active)
     ok,msg=child(expr.test)
     if ok then ok,msg=child(expr.if_true) end
     if ok then ok,msg=child(expr.if_false) end
+  elseif k=="like" then
+    ok,msg=child(expr.value)
+    if ok then ok,msg=child(expr.pattern) end
   elseif k=="between" then
     ok,msg=child(expr.value)
     if ok then ok,msg=child(expr.low) end
@@ -664,22 +667,28 @@ function I.validate_lowered(root,opts)
       end
     elseif k=="CountedLoop" then
       local function loop(p,output_count)
-        if type(p)~="table" or type(p.index)~="table" or not array(p.fields) or #p.fields==0 or
+        if type(p)~="table" or not array(p.fields) or #p.fields==0 or
             not array(p.body) or type(output_count)~="number" then
-          return lowered_fail("IR-LOOP",n,"counted DO requires resolved bounds, index and state")
+          return lowered_fail("IR-LOOP",n,"iterative DO requires a body and resolved state")
         end
         if p.guard then
           local valid,issue=expr(p.guard,n);if not valid then return valid,issue end
         end
-        for _,bound in ipairs({"start","stop","increment"}) do
-          local valid,issue=expr(p[bound],n);if not valid then return valid,issue end
+        if p.condition and (p.test=="while" or p.test=="until") then
+          local valid,issue=expr(p.condition,n);if not valid then return valid,issue end
+        elseif type(p.index)=="table" then
+          for _,bound in ipairs({"start","stop","increment"}) do
+            local valid,issue=expr(p[bound],n);if not valid then return valid,issue end
+          end
+        else
+          return lowered_fail("IR-LOOP",n,"expected a DO condition or a counted DO index")
         end
         for _,op in ipairs(p.body) do
           local valid,issue=true,nil
           if op.loop then valid,issue=loop(op.loop,output_count)
           elseif op.target then valid,issue=expr(op.expression,n)
-          elseif type(op.site)~="number" or op.site<1 or op.site>output_count then
-            return lowered_fail("IR-LOOP",n,"invalid counted DO body operation")
+          elseif not op.skip and (type(op.site)~="number" or op.site<1 or op.site>output_count) then
+            return lowered_fail("IR-LOOP",n,"invalid iterative DO body operation")
           elseif op.guard then valid,issue=expr(op.guard,n) end
           if not valid then return valid,issue end
         end
@@ -716,16 +725,27 @@ function I.validate_lowered(root,opts)
          type(n.plan.order.keys)~="table" or #n.plan.order.keys==0 then
         return lowered_fail("IR-ORDER",n,"stateful node requires certified observation order")
       end
-      if n.plan.kind=="iteration_number" then
+      if n.plan.kind=="iteration_number" or n.plan.kind=="end_of_input" then
         local target=n.plan.target
         if type(target)~="table" or not target.version_id or not target.automatic or
            type(target.type)~="table" or target.type.kind~="numeric" then
-          return lowered_fail("IR-ORDER",n,"iteration counter requires a numeric automatic variable")
+          return lowered_fail("IR-ORDER",n,"SET state requires a numeric automatic variable")
+        end
+      elseif n.plan.kind=="retained_chain" then
+        if not array(n.plan.inputs) or not array(n.plan.assignments) or #n.plan.assignments==0 then
+          return lowered_fail("IR-RETAIN",n,"RETAIN sequence requires inputs and assignments")
+        end
+        for _,op in ipairs(n.plan.assignments) do
+          if not op.target or not op.target.version_id or not op.target.type then
+            return lowered_fail("IR-RETAIN",n,"RETAIN assignment has no resolved version/type")
+          end
+          ok,msg=expr(op.expression,n);if not ok then return ok,msg end
         end
       elseif n.plan.kind=="running_sum" or n.plan.kind=="queue" or n.plan.kind=="retain" or
-          n.plan.kind=="retain_sum" or n.plan.kind=="retain_fold" then
+          n.plan.kind=="retain_sum" or n.plan.kind=="retain_fold" or
+          n.plan.kind=="retain_min" or n.plan.kind=="retain_max" then
         ok,msg=expr(n.plan.expression,n);if not ok then return ok,msg end
-        if n.plan.kind=="retain" then
+        if n.plan.kind=="retain" or n.plan.kind=="queue" and n.plan.guard then
           ok,msg=expr(n.plan.guard,n);if not ok then return ok,msg end
         end
         if n.plan.initial and type(n.plan.initial)=="table" then

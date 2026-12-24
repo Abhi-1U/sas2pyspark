@@ -153,7 +153,7 @@ data out; set &missing..sales; run;]],{dialect='pyspark'})
 end)
 
 describe('PySpark OPTIONS handling',function()
-  it('skips session options without diagnostics or macro expansion',function()
+  it('warns for skipped session options without expanding their values',function()
     for _,mode in ipairs{'strict','idiomatic'} do
       local result=compiler.transpile([[
         OpTiOnS /* ; */ compress=yes obs=10 title="a;b" fmtsearch=(work &unknown.);
@@ -162,7 +162,8 @@ describe('PySpark OPTIONS handling',function()
         proc sql; create table totals as select count(*) as n from work.sales; quit;
       ]],{dialect='pyspark',spark_fidelity=mode,schema_provider=schema})
       assert.is_true(result.ok)
-      assert.same({},result.diagnostics)
+      assert.equals(2,#result.diagnostics)
+      for _,d in ipairs(result.diagnostics) do assert.equals('SAS-OPTIONS-IGNORED',d.code) end
       assert.equals(2,#result.ast.units)
       assert.is_nil(result.sql.python:find('unknown',1,true))
     end

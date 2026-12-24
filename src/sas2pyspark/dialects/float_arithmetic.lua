@@ -29,9 +29,11 @@ local operations={
   ['-']=function(a,b) return a-b end,
   ['*']=function(a,b) return a*b end,
   ['/']=function(a,b) return a/b end,
+  ['**']=function(a,b) return a^b end,
 }
 
 local function ordinary(op,left,right)
+  if op=='**' then return 'POWER('..left..', '..right..')' end
   if op=='/' then right='NULLIF('..right..', 0)' end
   return '('..left..' '..op..' '..right..')'
 end
@@ -69,7 +71,7 @@ local function pg_overflow(op)
 end
 
 function M.render(op,left,right,node,cast,dialect)
-  if not operations[op] then return end
+  if not operations[op] or op=='**' and dialect~='pyspark' then return end
   local a=numeric_functions.constant_numeric(node and node.left)
   local b=numeric_functions.constant_numeric(node and node.right)
   local raw=ordinary(op,left,right)

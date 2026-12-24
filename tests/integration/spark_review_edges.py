@@ -40,11 +40,9 @@ WORK,SPARSE,id,numeric,8,1
 ROWS = [(1., None, "        "), (2., -2., "ab,c    "), (3., 3., "éx      ")]
 # Current conversion limits. Check that these fail with actionable diagnostics.
 LIMITS = {
-    "bounds": ("y=(0<=x<=2);", "SEM-EXPRESSION"),
     "hugearray": ("array a[1000000];", "SEM-ARRAY"),
     "hugerange": ("array a[*] v1-v1000000;", "SEM-ARRAY"),
     "hugetemp": ("array a[1000000] _temporary_ (1000000*1);", "SEM-ARRAY"),
-    "power": ("y=-2**2; z=2**3**2;", "PAR-EXPR"),
 }
 # Check exact storage blanks for fixed-width assignments, including UTF-8 boundaries.
 WIDTH_CASES = {
@@ -69,6 +67,7 @@ WIDTH_CASES = {
 # Expected values in ID order. Ignore trailing SAS storage blanks in other cases.
 CASES = {
     **WIDTH_CASES,
+    "power": ("y=-2**2; z=2**3**2;", [(-4, 512)]*3),
     "missing": ("if x<0 then y=1; else y=0;", [(1,), (1,), (0,)]),
     "assignment": ("y=x; x=99; z=y+1;", [(None,None), (-2, -1), (3, 4)]),
     "division": ("y=x/(x-3);", [(None,), (.4,), (None,)]),
@@ -83,6 +82,11 @@ CASES = {
     "sqlsimple": ("proc sql; create table sqlsimple as select id, case x when 3 then 7 when -2 then 8 end as y from seed; quit;", [(None,), (8,), (7,)]),
     "regex": ("y=prxmatch('/x/',s); z=prxmatch('/x/','😀x');", [(0, 5), (0, 5), (3, 5)]),
     "bytepair": ("y=rank(byte(65)); z=rank(byte(233));", [(65, 233)]*3),
+    # The direct probes below also call this job's helpers with other arguments.
+    "probes": ("""pattern='/x/';
+        y=tzoneoff(0); z=tzones2u(0); local_time=tzoneu2s(0);
+        matchpos=prxmatch(pattern,'éx'); octet=rank(byte(233));""",
+        [(19800, -19800, 19800, 3, 233)]*3),
     "sqlsum": ("proc sql; create table sqlsum as select id, sum(x, 1) as y from seed; quit;", [(1,), (-1,), (4,)]),
     "sqlcase": ("proc sql; create table sqlcase as select id, case when x<0 then 1 else 0 end as y from seed; quit;", [(1,), (1,), (0,)]),
 }
@@ -93,7 +97,12 @@ def programs(mode):
     # Idiomatic assignments convert predicates to SAS numbers. Missing x
     # compares below zero and equals an ordinary missing value.
     expected = "SEM-ASSIGN" if mode == "strict" else [(1, 1), (1, 0), (0, 0)]
-    return CASES | LIMITS | {"boolassign": ("y=(x<0); z=(x=.);", expected)}
+    bounds = ("if 0<=x<=2 then y=1; else y=0; if -2<=x<=3 then z=1; else z=0;"
+              if mode == "strict" else "y=(0<=x<=2); z=(-2<=x<=3);")
+    return CASES | LIMITS | {
+        "bounds": (bounds, [(0, 0), (0, 1), (0, 1)]),
+        "boolassign": ("y=(x<0); z=(x=.);", expected),
+    }
 
 
 def generate(root, standalone=False):
@@ -128,8 +137,8 @@ def generate(root, standalone=False):
 
 def execute(root, warehouse):
     from pyspark.sql import SparkSession
-    # The direct probes should use the same runtime as the generated jobs.
-    sas = runpy.run_path(str(root / "regex_idiomatic.py"))["SAS"]
+    # Standalone jobs expose only the helpers used by their SAS source.
+    sas = runpy.run_path(str(root / "probes_idiomatic.py"))["SAS"]
     spark = (SparkSession.builder.master("local[2]").appName("SAS review")
              .config("spark.sql.catalogImplementation", "in-memory")
              .config("spark.sql.warehouse.dir", warehouse.as_uri())
@@ -155,6 +164,8 @@ def execute(root, warehouse):
                 try:
                     runpy.run_path(str(job))["run"](spark)
                     fields = ["y", "z"][:len(expected[0])]
+                    if name == "probes":
+                        fields.extend(["local_time", "matchpos", "octet"])
                     rows = spark.table(name).orderBy("id").select(*fields).collect()
                     actual = [tuple(row) for row in rows]
                     if name not in WIDTH_CASES:
@@ -188,7 +199,8 @@ if __name__ == "__main__":
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--generate", type=Path)
     group.add_argument("--jobs", type=Path)
-    parser.add_argument("--standalone", action="store_true", help="Embed the runtime during generation")
+    parser.add_argument("--standalone", action="store_true",
+                        help="Inline only the helpers each job uses and their dependencies")
     args = parser.parse_args()
     if args.standalone and not args.generate:
         parser.error("--standalone is a generation option")

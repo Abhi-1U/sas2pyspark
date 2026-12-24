@@ -311,12 +311,12 @@ proc sql; select y from b; quit;
     assert.equals('SEM-SQL-INTO',invalid.diagnostics[1].code)
   end)
 
-  it('diagnoses uses of runtime macros outside supported numeric expressions',function()
+  it('diagnoses structural runtime references and invalid SELECT INTO expressions',function()
     local capture='proc sql noprint; select 10 into :v; quit;\n'
     for _,case in ipairs{
       {capture..'%let copied=&v;', 'MACRO-SUBSET'},
-      {capture..'data a; x="&v"; run;', 'MACRO-RUNTIME'},
-      {'proc sql noprint; select "text" into :v; quit;', 'SEM-SQL-INTO'},
+      {capture..'data a&v.; x=2; run;', 'MACRO-RUNTIME'},
+      {'proc sql noprint; select "text", 1 into :v; quit;', 'SEM-SQL-INTO'},
       {'proc sql noprint; select 10 into :v where 0; quit;', 'SEM-SQL-INTO'},
     } do
       local r=compile(case[1])
@@ -349,7 +349,7 @@ run;
     end
   end)
 
-  it('rejects conditional queue calls and preserves diagnostics across both targets',function()
+  it('rejects conditional queue calls without an observation sequence across both targets',function()
     local source='data t; set source; if x > 0 then prev=lag(x); run;'
     local schemas={source={{name='x',type='numeric'}}}
     for _,target in ipairs{'pyspark','spark'} do
@@ -591,10 +591,10 @@ run;
   it('reports array configurations that cannot preserve SAS state or bounds',function()
     local schema={src={{name='value',type='numeric'}}}
     for _,case in ipairs{
-      {'array values[2] _temporary_; values[1]=10;', 'SEM-ARRAY-RETAIN'},
-      {'array values[2] (1 2);', 'SEM-ARRAY-RETAIN'},
+      {'array values[2] _temporary_; values[1]=values[1]+10;', 'SEM-ARRAY-RETAIN'},
+      {'array values[2] (1 2); values[1]=2;', 'SEM-ARRAY-RETAIN'},
       {'array values[1] value; value=values[0];', 'SEM-ARRAY-INDEX'},
-      {'array values[2,2];', 'SEM-ARRAY'},
+      {'array values[2,2]; x=values[1];', 'SEM-ARRAY'},
     } do
       local r=compile('data x; set src;\n '..case[1]..'\nrun;',{schema_provider=schema})
       assert.is_false(r.ok)

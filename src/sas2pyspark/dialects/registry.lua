@@ -23,6 +23,7 @@
 --- Bind the dialect instance methods to the SQL emitters' function interface.
 local base = require('sas2pyspark.dialects.base')
 local arithmetic = require('sas2pyspark.dialects.float_arithmetic')
+local character = require('sas2pyspark.dialects.spark_character')
 local row_functions = require('sas2pyspark.dialects.spark_row_functions')
 local M = {}
 
@@ -117,6 +118,9 @@ function M.resolve(name,context)
         return literal
       end
       if typ.kind=='numeric' and type(value)=='number' and math.abs(value)<math.huge then
+        if d.name=='pyspark' and typ.semantic_kind=='reference_id' then
+          return cast(tostring(math.tointeger(value)),typ)
+        end
         if d.render_numeric_literal then return d:render_numeric_literal(value) end
         return cast(string.format('%.17g',value),typ)
       end
@@ -154,9 +158,18 @@ function M.resolve(name,context)
       adapter.create_table_as=adapter.replace_table_as
     end
     adapter.render_sas_comparison=function(a,b,op,node) return d:render_sas_comparison(a,b,op,node) end
-    adapter.render_character_comparison=function(a,b,op)
+    adapter.render_character_comparison=function(a,b,op,node)
+      if node and node.character_mode=='prefix' then return character.prefix_compare(a,b,op) end
       return d:render_sas_comparison("RTRIM(COALESCE("..a..", ''))",
         "RTRIM(COALESCE("..b..", ''))",op)
+    end
+    adapter.render_like=function(value,pattern,node)
+      if node.escape_backslashes then
+        pattern="REPLACE(RTRIM(COALESCE("..pattern..", '')), CHR(92), CONCAT(CHR(92), CHR(92)))"
+      end
+      local escape=node.escape and ' ESCAPE '..d:string_literal(node.escape) or ''
+      local op=node.negated and ' NOT LIKE ' or ' LIKE '
+      return "(RTRIM(COALESCE("..value..", ''))"..op..pattern..escape..')'
     end
     adapter.finite_summary=row_functions.finite_summary
     adapter.render_partitioned_summary=function(fn,arg,partition,distinct)
@@ -201,6 +214,14 @@ function M.resolve(name,context)
     adapter.functions.SAS_RUNTIME_NUMBER=function(_,node)
       return ':__sas_macro_'..tostring(math.tointeger(node.args[1].value))
     end
+    adapter.functions.SAS_RUNTIME_IN=function(args,node)
+      local value=args[1]
+      if (node.args[1].type or node.args[1].value_type).kind=='character' then
+        value="RTRIM(COALESCE("..value..", ''))"
+      end
+      local id=tostring(math.tointeger(node.args[2].value))
+      return 'EXISTS(:__sas_macro_'..id..', __sas_item -> __sas_item <=> '..value..')'
+    end
     for name,render in pairs(require('sas2pyspark.dialects.spark_temporal').functions) do
       adapter.functions[name]=render
     end
@@ -223,6 +244,9 @@ function M.resolve(name,context)
     end
     for name,render in pairs(require('sas2pyspark.dialects.spark_formats').functions) do
       adapter.functions[name]=render
+    end
+    adapter.functions.SAS_SELECT_UNMATCHED=function()
+      return "CAST(RAISE_ERROR('SAS SELECT has no matching WHEN and no OTHERWISE') AS DOUBLE)"
     end
     adapter.functions.SAS_ARRAY_INDEX=function(args,node)
       local bounds=node.resolved_signature

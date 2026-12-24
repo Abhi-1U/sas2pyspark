@@ -48,8 +48,8 @@ from .native_text import (propcase, propcase as kpropcase, translate, translate 
 from .calendar import macro_date
 from .native_calendar import yyq, datejul, juldate, juldate7, week, datdif, yrdif, nwkdom, holiday
 from .dataframe import (
-    align_column_schema, array_index, assert_unique, do_final, do_fold, do_rows,
-    do_sequence, finite, with_running_state,
+    align_column_schema, array_index, assert_unique, do_conditional, do_final, do_fold, do_rows,
+    do_sequence, finite, summary_percentile, summary_variance, with_running_state,
 )
 from .session import macro_items, macro_tables
 
@@ -98,6 +98,25 @@ def _numbers(values):
 def text_eq(left, right):
     """Compare SAS character values ignoring trailing blanks."""
     return F.rtrim(_text(left)) == F.rtrim(_text(right))
+
+
+def prefix_compare(left, right, op):
+    """SAS colon modifier compares through the shorter operand's byte length."""
+    a, b = F.encode(_text(left), "UTF-8"), F.encode(_text(right), "UTF-8")
+    size = F.least(F.length(a), F.length(b))
+    x, y = a.substr(F.lit(1), size), b.substr(F.lit(1), size)
+    if op in ("=", "^="):
+        equal = (size > 0) & (x == y)
+        return equal if op == "=" else ~equal
+    if op == "<":
+        return x < y
+    if op == "<=":
+        return x <= y
+    if op == ">":
+        return x > y
+    if op == ">=":
+        return x >= y
+    raise ValueError(f"Unknown SAS prefix comparison {op}")
 
 
 def missing(value, *, character=None):

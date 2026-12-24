@@ -128,12 +128,17 @@ define("Unsupported", {"kind", "raw"}, {}, {"reason", "diagnostic_code"})
 define("EmptyStatement", {}, {}, {"semicolon_span"})
 
 -- DATA step statements; syntax distinctions are deliberate.
-define("Assignment", {"target", "value"}, {target = "one", subscript = "one", value = "one"}, {"equals_span"})
+define("Assignment", {"target", "value"}, {target = "one", subscript = "one", extra_indices = "many", value = "one"}, {"equals_span"})
 define("SumStatement", {"target", "value"}, {target = "one", value = "one"}, {"plus_span"})
 define("IfStatement", {"condition", "then_body"}, {condition = "one", then_body = "one", else_body = "one"}, {"if_span", "then_span", "else_span"})
 define("SubsettingIf", {"condition"}, {condition = "one"}, {"if_span"})
 define("DoBlock", {"statements"}, {statements = "many", iterator = "one", from = "one", to = "one", by = "one", condition = "one"}, {"mode", "while_until", "do_span", "end_span"})
 define("CountedDo", {"index", "start", "stop", "statements"}, {start = "one", stop = "one", increment = "one", statements = "many"})
+define("ConditionalDo", {"test", "condition", "statements"}, {condition = "one", statements = "many"})
+define("Continue")
+define("Leave")
+define("SelectGroup", {"clauses"}, {selector="one",clauses="many",otherwise="one"})
+define("WhenClause", {"conditions", "action"}, {conditions="many",action="one"})
 define("WhereStatement", {"condition"}, {condition = "one"}, {"where_span"})
 define("SetStatement", {"sources"}, {sources = "many"}, {"options", "set_span"})
 define("MergeStatement", {"sources"}, {sources = "many"}, {"options", "merge_span"})
@@ -180,6 +185,12 @@ define("FunctionCall", {"name", "arguments"}, {arguments = "many"}, {"name_span"
 define("CallArgument", {"value"}, {value = "one"}, {"name"})
 define("ParenthesizedExpr", {"expression"}, {expression = "one"})
 define("ArrayRef", {"array", "indices"}, {array = "one", indices = "many"})
+define("OfList", {"name", "selector"})
+define("HashDeclaration", {"object","dataset"})
+define("HashDefinition", {"object","method","fields"})
+define("HashCall", {"object","method","keys"})
+define("HashStatement", {"call"}, {call="one"})
+define("DescriptorSet", {"dataset"}, {dataset="one"})
 define("CaseExpr", {"branches"}, {base = "one", branches = "many", else_value = "one"})
 define("CaseBranch", {"when", "value"}, {when = "one", value = "one"})
 define("BetweenExpr", {"value", "lower", "upper"}, {value = "one", lower = "one", upper = "one"}, {"negated"})
@@ -208,7 +219,9 @@ define("CallExpression", {}, {args="many"})
 define("IsNullExpression", {}, {value="one"})
 define("BetweenExpression", {}, {value="one",low="one",high="one"})
 define("InExpression", {}, {value="one",values="many",subquery="one"})
-define("LikeExpression", {}, {value="one",pattern="one"})
+define("InRange", {"low","high"}, {low="one",high="one"})
+define("LikeExpression", {}, {value="one",pattern="one",escape="one"})
+define("ContainsExpression", {}, {value="one",pattern="one"})
 define("ProcStatement", {}, {items="many",requests="many",options="many"})
 define("ParsedProcOption", {}, {value_tokens="many",dataset="one"})
 define("RawDataStatement", {}, {region="one"})
@@ -304,6 +317,9 @@ function N.assert_node_shape(root)
     end
     if node.tag == "FirstLastRef" and node.which ~= "FIRST" and node.which ~= "LAST" then
       return false, path .. ": which must be FIRST or LAST"
+    end
+    if node.tag == "ConditionalDo" and node.test ~= "while" and node.test ~= "until" then
+      return false, path .. ": test must be while or until"
     end
     active[node] = true
     for _, field in ipairs(N.child_fields(node.tag)) do

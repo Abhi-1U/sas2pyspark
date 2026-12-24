@@ -36,57 +36,38 @@ M.max_members = 4096
 M.max_new_members = 512
 M.max_character_bytes = 256 * 1024
 
-function M.declaration(st, reject, variables, remaining)
-  local entries=st.entries
-  local function invalid(message) reject(st,'SEM-ARRAY',message) end
-  local function check_size(count)
-    if count>(remaining or M.max_members) then
-      invalid('ARRAY declarations exceed the DATA step limit of '..M.max_members..' elements')
-    end
-  end
-  local name=entries[1] and entries[1].kind=='Identifier' and entries[1].value
-  local dims=entries[2] and entries[2].tokens
-  if not name or not dims or #st.options>0 then
-    invalid('Expected ARRAY name followed by one dimension')
-  end
-  local lower,upper,inferred=1,nil,#dims==1 and dims[1]=='*'
-  if not inferred then
-    local at=1
-    local function bound()
-      local sign=1
-      if dims[at]=='-' or dims[at]=='+' then
-        sign=dims[at]=='-' and -1 or 1
-        at=at+1
+-- Resolve OF lists at the call site, after SET and earlier assignments
+-- have established the ordered PDV. Never mutate the parser's arguments.
+function M.expand_of(arguments,scope,reject)
+  local expanded
+  for i,arg in ipairs(arguments) do
+    if arg.tag=='OfList' then
+      expanded=expanded or {table.unpack(arguments,1,i-1)}
+      local members
+      if arg.selector=='array' then
+        local array=scope and scope[arg.name.key]
+        if not array then reject(arg,'SEM-ARRAY','Undeclared array '..arg.name.raw) end
+        members=array.members
+      elseif scope then
+        members=scope['\0members'](arg.selector,arg.name.key)
       end
-      local value=integer(dims[at])
-      at=at+1
-      return value and sign*value
-    end
-    upper=bound()
-    if dims[at]==':' then
-      lower,at=upper,at+1
-      upper=bound()
-    end
-    if not lower or not upper or upper<lower or upper-lower>=2147483647 or at<=#dims then
-      invalid('Expected a positive array size or one constant lower:upper range')
+      if not members or #members==0 then reject(arg,'SEM-ARRAY','No members for OF '..arg.name.raw) end
+      if #members+#expanded>32767 then reject(arg,'SEM-ARRAY','OF list exceeds 32767 arguments') end
+      for _,name in ipairs(members) do
+        expanded[#expanded+1]={tag='VariableRef',name=name,span=arg.span}
+      end
+    elseif expanded then
+      expanded[#expanded+1]=arg
     end
   end
-  if upper then check_size(upper-lower+1) end
-  local at=3
-  local character=entries[at] and entries[at].value=='$'
-  if character then at=at+1 end
-  local length=entries[at] and entries[at].token_type=='number' and integer(entries[at].value) or nil
-  if length then
-    if character and (length<1 or length>32767) or not character and length~=8 then
-      invalid('Expected a valid character length or numeric length 8')
-    end
-    at=at+1
-  end
-  local temporary=entries[at] and entries[at].kind=='Identifier' and entries[at].value.key=='_temporary_'
-  if temporary then at=at+1 end
+  return expanded or arguments
+end
+
+-- ARRAY declarations and DATA-step KEEP/DROP share list syntax.
+function M.members(entries,at,variables,invalid,check_size)
   local members={}
   local lists={_all_='all',_numeric_='numeric',_character_='character'}
-  while entries[at] and entries[at].kind=='Identifier' and not temporary do
+  while entries[at] and entries[at].kind=='Identifier' do
     local first=entries[at].value
     at=at+1
     if entries[at] and entries[at].value=='-' then
@@ -108,9 +89,12 @@ function M.declaration(st, reject, variables, remaining)
       at=at+2
     else
       local list=not first.quoted and lists[first.key]
+      if entries[at] and entries[at].kind=='Colon' then
+        list,at='prefix',at+1
+      end
       if list then
-        local expanded=variables(list)
-        if #expanded==0 then invalid('Array variable list is empty: '..first.raw) end
+        local expanded=variables(list,first.key)
+        if #expanded==0 then invalid('Variable list is empty: '..first.raw) end
         check_size(#members+#expanded)
         for _,member in ipairs(expanded) do members[#members+1]=member end
       else
@@ -119,15 +103,80 @@ function M.declaration(st, reject, variables, remaining)
       end
     end
   end
+  return members,at
+end
+
+function M.declaration(st, reject, variables, remaining)
+  local entries=st.entries
+  local function invalid(message) reject(st,'SEM-ARRAY',message) end
+  local function check_size(count)
+    if count>(remaining or M.max_members) then
+      invalid('ARRAY declarations exceed the DATA step limit of '..M.max_members..' elements')
+    end
+  end
+  local name=entries[1] and entries[1].kind=='Identifier' and entries[1].value
+  local dims=entries[2] and entries[2].tokens
+  if not name or not dims or #st.options>0 then
+    invalid('Expected ARRAY name followed by dimensions')
+  end
+  local size,inferred=nil,#dims==1 and dims[1]=='*'
+  local dimensions={}
+  if not inferred then
+    local at=1
+    local function bound()
+      local sign=1
+      if dims[at]=='-' or dims[at]=='+' then
+        sign=dims[at]=='-' and -1 or 1
+        at=at+1
+      end
+      local value=integer(dims[at])
+      at=at+1
+      return value and sign*value
+    end
+    size=1
+    while true do
+      local lo,hi=1,bound()
+      if dims[at]==':' then
+        lo,at=hi,at+1
+        hi=bound()
+      end
+      if not lo or not hi or hi<lo or at<=#dims and dims[at]~=',' then
+        invalid('Expected positive array sizes or constant lower:upper ranges')
+      end
+      if #dimensions>=32 then invalid('Too many array dimensions (maximum 32)') end
+      local extent=hi-lo+1
+      size=size*extent
+      check_size(size)
+      dimensions[#dimensions+1]={lower=lo,upper=hi,size=extent,name=name}
+      if at>#dims then break end
+      at=at+1
+    end
+  end
+  local at=3
+  local character=entries[at] and entries[at].value=='$'
+  if character then at=at+1 end
+  local length=entries[at] and entries[at].token_type=='number' and integer(entries[at].value) or nil
+  if length then
+    if character and (length<1 or length>32767) or not character and length~=8 then
+      invalid('Expected a valid character length or numeric length 8')
+    end
+    at=at+1
+  end
+  local temporary=entries[at] and entries[at].kind=='Identifier' and entries[at].value.key=='_temporary_'
+  if temporary then at=at+1 end
+  local members={}
+  if not temporary then
+    members,at=M.members(entries,at,variables,invalid,check_size)
+  end
   local initializers=entries[at] and entries[at].kind=='Group' and entries[at].tokens or nil
   if initializers then at=at+1 end
   if entries[at] then invalid('Expected variable names followed by optional initial values') end
-  upper=inferred and #members or upper
-  if not upper or upper<lower or #members>0 and #members~=upper-lower+1 then
+  size=inferred and #members or size
+  if not size or size<1 or #members>0 and #members~=size then
     invalid('Array dimension must match its number of elements')
   end
   if not temporary and #members==0 then
-    for i=1,upper-lower+1 do members[i]=nodes.identifier(name.raw..i) end
+    for i=1,size do members[i]=nodes.identifier(name.raw..i) end
   end
   local values={}
   if initializers then
@@ -157,12 +206,13 @@ function M.declaration(st, reject, variables, remaining)
           lit.value=type(lit.value)=='number' and -lit.value or '-'..lit.value
         end
         lit.tag,lit.span='Literal',st.span
-        if #values+count>upper-lower+1 then invalid('Too many ARRAY initial values') end
+        if #values+count>size then invalid('Too many ARRAY initial values') end
         for _=1,count do values[#values+1]=lit end
       end
     end
   end
-  return {name=name,members=members,lower=lower,upper=upper,length=length,
+  if inferred then dimensions[1]={lower=1,upper=size,size=size,name=name} end
+  return {name=name,members=members,size=size,dimensions=dimensions,length=length,
     character=character,temporary=temporary,values=values}
 end
 

@@ -38,6 +38,62 @@ local function compile(source,mode,native)
 end
 
 describe('Spark ordered DATA step optimization guards',function()
+  it('preserves the loop boundary test and does not expose an artificial index',function()
+    for _,mode in ipairs{'strict','idiomatic'} do
+      local code,columns=compile([[
+        data goal;
+          set src;
+          years=0;
+          do while(years < x and years < 5);
+            years=years+1;
+          end;
+          do until(y <= 0);
+            y=y-1;
+            if y=1 then continue;
+            x=x+1;
+          end;
+        run;
+      ]],mode,false)
+      assert.equals(4,#columns)
+      if mode=='idiomatic' then
+        assert.matches('SAS.do_conditional(',code,1,true)
+        assert.matches('until=False',code,1,true)
+        assert.matches('until=True',code,1,true)
+      else
+        assert.matches('SAS DO loop exceeded',code,1,true)
+      end
+    end
+  end)
+
+  it('reports CONTINUE outside an iterative DO, including inside a plain group',function()
+    for _,body in ipairs{'continue;', 'if 1 then do; continue; end;'} do
+      local r=compiler.transpile('data t; x=1; '..body..' run;',{dialect='pyspark'})
+      assert.is_false(r.ok)
+      assert.equals('SEM-CONTINUE',r.diagnostics[1].code)
+    end
+  end)
+
+  it('partitions conditional queues by execution and carries conditional sums and extrema',function()
+    local code=compile([[
+      data totals;
+        set src;
+        by x notsorted;
+        retain balance peak;
+        if first.x then do; balance=0; peak=.; n=0; end;
+        if y < 0 then prev=lag(y);
+        if not missing(y) then do;
+          balance+y;
+          n+1;
+          peak=max(peak,y);
+        end;
+      run;
+    ]],'idiomatic',true)
+    assert.matches('F.lag(',code,1,true)
+    assert.matches('Window.partitionBy(',code,1,true)
+    assert.matches('extreme="max"',code,1,true)
+    assert.matches('missing_as_zero=True',code,1,true)
+  end)
+
   it('retains contiguous runs for BY NOTSORTED but still reduces sorted runs',function()
     local function summary(name,by)
       return compile('data runs(keep='..name..' total);set src;by '..by..'; if first.'..name..

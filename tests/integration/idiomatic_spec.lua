@@ -643,6 +643,12 @@ STORE,Orders,id,numeric,8,1
   end)
 
   it('requires matching paths and metadata for aliases',function()
+    local function collision(result)
+      for _,d in ipairs(result.diagnostics) do
+        if d.severity=='error' and d.code=='SEM-SCHEMA-COLLISION' then return d end
+      end
+      error('Expected a schema collision diagnostic')
+    end
     for _,declarations in ipairs{
       '', 'libname s "/a"; libname store "/A";',
       'libname s "/a"; libname store "/a"; libname s clear;',
@@ -660,14 +666,13 @@ STORE,Orders,id,numeric,8,1
       local r=compile(declarations..' data x; set s.orders; run;',{
         schema_provider={['s.orders']=columns,['store.orders']=columns}})
       assert.is_false(r.ok,declarations)
-      assert.equals('SEM-SCHEMA-COLLISION',r.diagnostics[1].code)
+      collision(r)
     end
     local r=compile('libname s "/a"; libname store "/a"; data x; set s.orders; run;',{
       schema_provider={['s.orders']={{name='id',type='character',length=10}},
         ['store.orders']={{name='id',type='character',length=12}}}})
     assert.is_false(r.ok)
-    assert.equals('SEM-SCHEMA-COLLISION',r.diagnostics[1].code)
-    assert.matches('conflicting metadata',r.diagnostics[1].message)
+    assert.matches('conflicting metadata',collision(r).message)
   end)
 
   it('rejects overwrites and conflicting metadata after mapping',function()
@@ -2248,6 +2253,68 @@ describe('PROC EXPORT',function()
     } do
       assert.is_false(compile('proc export data=orders '..spec..'; run;').ok,spec)
     end
+  end)
+end)
+
+describe('Lazy WORK replacement and ordered match MERGE',function()
+  local function build(source,options)
+    options=options or {}
+    options.dialect='pyspark'
+    options.spark_fidelity='idiomatic'
+    options.spark_profile='minio-delta'
+    options.spark_lazy_work=options.spark_lazy_work~=false
+    local customers={{name='id',type='numeric'},{name='region',type='character',length=12}}
+    options.schema_provider={customers=customers,changes=customers,['mart.customers']=customers,
+      transactions={{name='id',type='numeric'},{name='seq',type='numeric'},{name='amount',type='numeric'}}}
+    return compiler.transpile(source,options)
+  end
+  local merge=[[data master; set customers; run;
+    data master; merge work.master(in=a) changes(in=b); by id; if a; updated=b; run;]]
+  local query=[[data txn; set transactions; run;
+    proc sql; create table txn as select *,sum(amount) as total from work.txn group by id; quit;]]
+  local function reject(source,options)
+    local result=build(source,options)
+    assert.is_false(result.ok)
+    assert.equals('SEM-OVERWRITE',result.diagnostics[1].code)
+  end
+  it('resolves MERGE and SQL sources against the previous DataFrame and replaces their manifests',function()
+    local result=build(merge..query,{spark_schema='analytics'})
+    assert.is_true(result.ok)
+    local code=result.sql.python
+    assert.is_true(result.sql.requires_python)
+    assert.matches('input_1 = df_master.select(',code,1,true)
+    assert.matches('df_txn = %(%s+df_txn%s+%.select',code)
+    assert.is_nil(code:find('io.write(',1,true))
+    assert.equals(2,#result.sql.output_manifest.tables)
+    assert.equals('updated',result.semantic.output_schema['work.master'][3].name)
+    assert.equals('total',result.semantic.output_schema['work.txn'][4].name)
+  end)
+  it('keeps permanent, dynamic, non-lazy and multi-target replacements guarded',function()
+    reject(merge,{spark_lazy_work=false})
+    reject(query,{spark_lazy_work=false})
+    reject('data mart.customers; merge mart.customers changes; by id; run;')
+    reject('data customers other; merge customers changes; by id; run;')
+    reject('proc sql; create table mart.customers as select * from mart.customers; quit;')
+    reject('%let m=customers; data work.&m.; merge work.&m. changes; by id; run;',{retain_macros=true})
+    reject('%let m=customers; proc sql;create table work.&m. as select * from work.&m.;quit;',{retain_macros=true})
+  end)
+  it('carries a singleton-side update across repeated matches and resets at the next BY group',function()
+    local source=[[
+      proc sort data=transactions out=txn nodupkey; by id seq; run;
+      data detail summary; set txn; output detail; if amount>0 then output summary; run;
+      data combined; merge customers(in=a) detail(in=b); by id; if a and b;
+        if amount<0 then region='NEG'; run;
+    ]]
+    local result=build(source)
+    assert.is_true(result.ok)
+    local code=result.sql.python
+    assert.matches('F.row_number().over(sequence)',code,1,true)
+    assert.matches('F.last(F.when(',code,1,true)
+    assert.matches('Window.partitionBy%(F.col%("`id_%d+`"%)%).orderBy%(F.col%("`__sas_merge_position`"%)',code)
+    assert.is_nil(code:find('SAS.assert_unique(',1,true))
+    local duplicate=build((source:gsub('output detail','output detail; output detail')))
+    assert.is_true(duplicate.ok)
+    assert.matches('SAS.assert_unique(',duplicate.sql.python,1,true)
   end)
 end)
 

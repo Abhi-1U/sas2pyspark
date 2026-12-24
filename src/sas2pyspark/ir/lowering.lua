@@ -222,12 +222,12 @@ local function verified(ctx,item,reason)
 end
 local expr_kinds={literal=true,missing=true,variable=true,binary=true,
   unary=true,call=true,conditional=true,cast=true,between=true,in_list=true,
-  is_missing=true}
+  is_missing=true,like=true}
 -- Copy validated semantic metadata, not the parser's raw source/AST fields.
 -- Non-structural keys intentionally pass through to accommodate new semantic
 -- comparison and function annotations without changing this module each time.
 local expr_children={left=true,right=true,operand=true,args=true,test=true,
-  if_true=true,if_false=true,low=true,high=true,values=true}
+  if_true=true,if_false=true,low=true,high=true,values=true,pattern=true}
 local parser_only={kind=true,span=true,origin=true,raw=true,raw_text=true,
   source_text=true,tokens=true,ast=true,ast_node=true,syntax=true,
   source_node=true,source=true,sql=true,sql_text=true}
@@ -259,6 +259,8 @@ lower_expr=function(expr,ctx)
   elseif expr.kind=='conditional' then
     e.test=lower_expr(expr.test,ctx);e.if_true=lower_expr(expr.if_true,ctx)
     e.if_false=lower_expr(expr.if_false,ctx)
+  elseif expr.kind=='like' then
+    e.value=lower_expr(expr.value,ctx);e.pattern=lower_expr(expr.pattern,ctx)
   elseif expr.kind=='between' then
     e.value=lower_expr(expr.value,ctx);e.low=lower_expr(expr.low,ctx)
     e.high=lower_expr(expr.high,ctx)
@@ -314,7 +316,7 @@ local function scan_inputs(step,ctx)
   end
   local function scan(input,idx)
     local s=node(ctx,'Scan',input,{dataset=assert(input.name),columns=copy(input.columns),
-      full_width=input.full_width,order=copy(input.order),sequence_index=idx,
+      full_width=input.full_width,order=copy(input.order),sequence_index=idx,lookups=copy(input.lookups),
       slice=copy(input.slice),count_name=input.count_name,count_sources=copy(step.count_sources)})
     if input.where and s.slice then
       s.slice.condition=lower_expr(input.where,ctx)
@@ -337,12 +339,25 @@ local function scan_inputs(step,ctx)
   local aligned={}
   for idx,input in ipairs(inputs) do
     local s=scan(input,idx)
+    if input.position then
+      s=node(ctx,'WindowState',input,{input=s,plan={kind='iteration_number',
+        target=copy(input.position.target),order=copy(input.position.order)}})
+    end
     local names={};for _,c in ipairs(ordered_values(input.columns)) do
       names[c.key or string.lower(c.name)]=c end
     local projections={}
     for _,c in ipairs(schema) do
       local source=names[c.key or string.lower(c.name)]
-      if source then
+      if c.set_flag or c.set_input then
+        local value=c.set_input and idx or (c.set_flag==idx and 1 or 0)
+        projections[#projections+1]={name=c.name,type=copy(c.type),version_id=c.version_id,
+          expression={kind='literal',type=copy(c.type),value=value,origin=origin(input)}}
+      elseif c.set_position then
+        local target=input.position.target
+        projections[#projections+1]={name=c.name,type=copy(c.type),version_id=c.version_id,
+          expression={kind='variable',type=copy(c.type),name=target.name,version_id=target.version_id,
+            origin=origin(input)}}
+      elseif source then
         assert(source.version_id~=nil,'input column requires resolved version_id')
         local conversion=input.conversions and input.conversions[source.version_id]
         projections[#projections+1]={name=c.name,type=copy(c.type),
@@ -410,15 +425,23 @@ local function lookup_targets(step,names)
 end
 local function lower_loop(st,ctx)
   local plan={guard=st.guard and lower_expr(st.guard,ctx),
-    start=lower_expr(st.start,ctx),stop=lower_expr(st.stop,ctx),
-    increment=lower_expr(st.increment,ctx),index=copy(st.index),
     fields=copy(st.fields),body={}}
+  if st.condition then
+    plan.test,plan.condition=st.test,lower_expr(st.condition,ctx)
+  else
+    plan.start,plan.stop=lower_expr(st.start,ctx),lower_expr(st.stop,ctx)
+    plan.increment,plan.index=lower_expr(st.increment,ctx),copy(st.index)
+  end
   for _,op in ipairs(st.body) do
     local lowered
     if op.kind=='assign' then
       lowered={target=copy(op.target),expression=lower_expr(op.expr,ctx),temporary=op.temporary}
     elseif op.kind=='counted_loop' then
       lowered={loop=lower_loop(op,ctx)}
+    elseif op.kind=='continue' or op.kind=='leave' or op.kind=='unmatched_select' then
+      lowered={skip=true,leave=op.kind=='leave',unmatched=op.kind=='unmatched_select',
+        guard=op.guard and lower_expr(op.guard,ctx)}
+      if lowered.leave then plan.can_leave=true end
     else
       lowered={site=op.site,guard=op.guard and lower_expr(op.guard,ctx)}
     end
@@ -448,6 +471,12 @@ lower_statements=function(statements,state,ctx,step)
       end
       state.input=node(ctx,st.mode=='queue' and 'QueueState' or 'WindowState',st,
         {input=state.input,plan=plan})
+    elseif kind=='retained_chain' then
+      local plan={kind=kind,order=copy(st.order),inputs=copy(st.inputs),assignments={}}
+      for i,op in ipairs(st.assignments) do
+        plan.assignments[i]={target=copy(op.target),expression=lower_expr(op.expr,ctx),seed=op.seed}
+      end
+      state.input=node(ctx,'WindowState',st,{input=state.input,plan=plan})
     elseif kind=='ordered_sum' then
       local plan={kind='running_sum',order=copy(st.order),target=copy(st.target),
         initial=st.initial,expression=lower_expr(st.expr,ctx)}
@@ -535,6 +564,11 @@ function M.lower_data_step(step,ctx)
     graph=node(ctx,'WindowState',iteration,{input=graph,plan={kind='iteration_number',
       order=copy(iteration.order),target=copy(iteration.target)}})
   end
+  if step.end_of_input then
+    local flag=step.end_of_input
+    graph=node(ctx,'WindowState',flag,{input=graph,plan={kind='end_of_input',
+      order=copy(flag.order),target=copy(flag.target)}})
+  end
   if step.by_plan and #step.by_plan.flags>0 then
     local by=step.by_plan
     graph=node(ctx,'GroupFlag',by,{input=graph,plan={kind='by_prefix',order=copy(by.order),
@@ -559,6 +593,7 @@ function M.lower_data_step(step,ctx)
   if not explicit then emit(ctx,state.input,step,nil,step.output_targets) end
   local roots={};for i=start_roots+1,#ctx.roots do roots[#roots+1]=ctx.roots[i] end
   return I.lowered_node(ctx,'IRSubgraph',step,{source_kind='data_step',
+    hash_lookup=step.hash_lookup,
     reference_id=step.reference_id and true, sequential_merge=step.merge and step.merge.sequential and true,warnings=copy(step.warnings),count_sources=copy(step.count_sources),
     roots=roots,internal_columns=copy(ctx.active_internals),output_schemas=copy(step.output_schemas)}),ctx.diagnostics
 end
@@ -581,11 +616,11 @@ function M.lower_proc(proc,ctx)
       columns=copy(proc.input.columns),order=copy(proc.input.order)})
   end
   local oper=node(ctx,ir_kind,proc,{input=input,plan=copy(proc.plan),
-    procedure=subtype,macro_capture=proc.macro_capture,macro_capture_name=proc.macro_capture_name,noprint=proc.noprint})
+    procedure=subtype,macro_capture=proc.macro_capture,macro_capture_name=proc.macro_capture_name,macro=proc.macro,noprint=proc.noprint})
   local roots={}
   if proc.output_target then
     roots[1]=node(ctx,'Emit',proc,{input=oper,
-      target={name=proc.output_target},emission_point='procedure'})
+      target={name=proc.output_target,properties=copy(proc.output_properties)},emission_point='procedure'})
     if subtype=='sort' and proc.plan.dupout then
       roots[2]=node(ctx,'Emit',proc,{input=oper,
         target=copy(proc.plan.dupout.target),emission_point='procedure'})

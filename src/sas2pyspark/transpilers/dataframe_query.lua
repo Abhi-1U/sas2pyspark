@@ -354,7 +354,7 @@ function M.emit(query,ctx,table_schema,options)
             alias[2]='metadata={"sas_format": '..py.literal(output.sas.format)..'}'
           end
         end
-        local typed=native and (node.function_id=='INPUT' or node.function_id=='PUT' or
+        local typed=node.kind=='cast' or native and (node.function_id=='INPUT' or node.function_id=='PUT' or
           node.kind=='case' and output.spark_type=='STRING')
         if not typed then value=value..'.cast('..py.literal(output.spark_type:lower())..')' end
         fields[#fields+1]=value..'.alias('..table.concat(alias,', ')..')'

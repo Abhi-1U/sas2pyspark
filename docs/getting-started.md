@@ -84,10 +84,22 @@ Start with strict mode. Generate the idiomatic variant for comparison. The gener
 
 If your Spark cluster already has PySpark and you cannot install or update
 `sas_runtime`, add [`--standalone`](../README.md#standalone-pyspark-jobs) to
-the compilation command below. Generate both scripts from the full checkout.
-You can skip the runtime installation and the Docker runtime check for those
-scripts. Standalone jobs warn when they skip XLSX exports or replace
-functions requiring `mpmath` with numeric NULL. Neither affects this example.
+the compilation command below. Run it from the full checkout with `python3`
+(3.9 or later) on the compiler host. The converter uses the Python standard
+library to copy the functions each job needs and their dependencies into
+that job's `.py` file.
+
+The cluster still needs PySpark and any connector JARs required by
+your profile. The job creates no temporary runtime package or ZIP and
+does not call `addPyFile`. Standalone jobs warn when they skip XLSX exports
+or replace functions requiring `mpmath` with numeric NULL. Neither affects
+this example.
+
+For an automated build, use `--fail-on-incomplete` with PySpark Python
+output and check the compiler exit code before submitting. This catches
+ignored session settings, unresolved macro calls and known data or output
+omissions. A failed conversion preserves any previous output file.
+See [the deployment check](../README.md#check-a-job-before-publishing).
 
 ```bash
 for mode in strict idiomatic; do
@@ -107,7 +119,9 @@ The [runner](../examples/getting_started/run_job.py) creates a temporary view na
 
 ### Option A — local PySpark
 
-Use a compatible Java installation such as Java 17 and Python 3.10. Run the following in a fresh virtual environment.
+Use a compatible Java installation such as Java 17 and Python 3.10.
+For `--standalone` scripts, use your existing PySpark environment and
+skip the following setup block.
 
 ```bash
 java -version
@@ -115,6 +129,11 @@ python3 -m venv "$work/venv"
 source "$work/venv/bin/activate"
 python -m pip install .
 python -c 'import pyspark, mpmath, sas_runtime; print(pyspark.__version__)'
+```
+
+Run both jobs in the selected environment.
+
+```bash
 python "$demo/run_job.py" "$work/strict.py"
 python "$demo/run_job.py" "$work/idiomatic.py"
 ```
@@ -128,13 +147,18 @@ docker compose -f docker/lakehouse/compose.yaml build
 docker compose -f docker/lakehouse/compose.yaml up -d --wait --wait-timeout 180
 ```
 
-Verify the installed runtime and locate the Spark container. If the check
+For `--standalone` scripts, skip the runtime check below. For jobs using
+the installed package, verify the runtime first. If the check
 reports differences, finish active Spark jobs and save temporary files, then
 [rebuild and recreate the Spark service](../README.md#local-docker-lakehouse).
-The following demo uses the installed Python package.
 
 ```bash
 bash docker/lakehouse/check-runtime.sh
+```
+
+Locate the Spark container and run both jobs.
+
+```bash
 container=$(docker compose -f docker/lakehouse/compose.yaml ps -q spark)
 remote=$(docker exec "$container" mktemp -d /tmp/sas-demo.XXXXXX)
 docker cp "$demo/run_job.py" "$container:$remote/"
@@ -197,6 +221,9 @@ for query in queries:
 | SEM-INPUT-SCHEMA | Match the library, dataset and ordered input descriptors to the SAS source. |
 | CLI file output requires LuaFileSystem | Use `-o -` without extra output files or install LuaFileSystem for the interpreter running the CLI. |
 | Missing or outdated sas_runtime | Regenerate the Python job with `--standalone` or deploy the matching runtime on the driver and workers. |
+| PY-INCOMPLETE | Review the listed codes. With `--fail-on-incomplete`, the compiler blocks the job before replacing the output. |
+| SAS-OPTIONS-IGNORED | Specify row bounds on SET inputs and use `--yearcutoff` for two-digit years. |
+| SAS-LIBNAME-IGNORED | Check the mapping from library names to Spark catalog tables. |
 | SEM-STANDALONE-MPMATH | Review the affected expression. To calculate its value, compile without `--standalone` and supply the runtime and mpmath to the driver and workers. |
 | SEM-STANDALONE-OPENPYXL | The XLSX export was skipped. Use CSV or compile without `--standalone` and supply the runtime with openpyxl on the driver. |
 | S3A authentication failure | Check the credential provider configured by your deployment. Rebuild older images and regenerate previously embedded session code. |

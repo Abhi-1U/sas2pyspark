@@ -189,7 +189,7 @@ end
 local expr_children={
   binary={'left','right'}, unary={'operand'}, cast={'operand'},
   is_missing={'operand'}, conditional={'test','if_true','if_false'},
-  between={'value','low','high'}, in_list={'value'}, call={},
+  between={'value','low','high'}, like={'value','pattern'}, in_list={'value'}, call={},
 }
 local expr_leaves={variable=true,literal=true,missing=true}
 local function expression_safe(e, seen)

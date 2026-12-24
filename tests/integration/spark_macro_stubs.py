@@ -41,7 +41,7 @@ PROGRAM = """
 %let code=blue;
 %macro review(region);
   %audit(start,region=&region);
-  %let scale=%custom_rate(&region,%sysfunc(today()));
+  %let scale=%custom_rate(&region,%sysfunc(custom_today()));
   %let tier=%lookup(&scale.);
   data adjusted; set src;
     length label $16;
@@ -89,7 +89,7 @@ def verify(spark):
             assert session is spark and scale == "2.5"
             return "Tier 'A'"
 
-        scope.update(stub_macro_audit=audit, stub_sysfunc_today=lambda session: 24200,
+        scope.update(stub_macro_audit=audit, stub_sysfunc_custom_today=lambda session: 24200,
                      stub_macro_pick=lambda session: 2,
                      stub_macro_custom_rate=rate, stub_macro_lookup=lookup)
         result = scope["run"](spark, **kwargs)

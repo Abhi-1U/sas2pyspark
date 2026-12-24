@@ -87,6 +87,37 @@ data nested;
         end;
     end;
 run;
+data goal;
+    set src;
+    array rate{3} _temporary_ (0.01 0.02 0.03);
+    balance = seq * 100; years = 0;
+    do while (balance < 300 and years < 5);
+        balance = round(balance * 1.2, 0.01);
+        years = years + 1;
+    end;
+    remaining = seq - 2; payments = 0;
+    do until (remaining <= 0);
+        remaining = remaining - 1;
+        payments = payments + 1;
+    end;
+    bonus = 0;
+    do i = 1 to 3;
+        if i = 2 then continue;
+        bonus = round(bonus + seq * 100 * rate{i}, 0.01);
+    end;
+run;
+data skipped;
+    set src;
+    do i = 1 to 2;
+        j = 0;
+        do until (j >= 3);
+            j = j + 1;
+            if j = 1 then continue;
+            if j = 3 then continue;
+            output;
+        end;
+    end;
+run;
 """
 
 
@@ -120,7 +151,11 @@ def verify(spark):
         check("mixed", "seq i monthdays", [
             (1, 0, 29), (1, 1, 31), (1, 2, 30), (2, 0, 28), (4, None, None)])
         check("nested", "seq i j total", [(1, 3, 3, 3), (2, 3, 3, 3), (3, 3, 3, 3), (4, 3, 99, 0)])
-        print(mode, "counted DO passed", flush=True)
+        check("goal", "seq balance years remaining payments bonus i", [
+            (1, 248.83, 5, -2, 1, 4, 4), (2, 345.6, 3, -1, 1, 8, 4),
+            (3, 300, 0, 0, 1, 12, 4), (4, 400, 0, 0, 2, 16, 4)])
+        check("skipped", "seq i j", [(seq, i, 2) for seq in range(1, 5) for i in (1, 2)])
+        print(mode, "counted and conditional DO passed", flush=True)
 
 
 if __name__ == "__main__":

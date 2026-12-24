@@ -178,7 +178,7 @@ local function option_value(ctx, key, a, b)
     return {kind='ControlVariable',name=id,raw=text}
   end
   if key=='where' then
-    local expression,_,issues=require('sas2pyspark.parser.expressions').parse(s,left,{stop_pos=b,yearcutoff=ctx.opts.yearcutoff})
+    local expression,_,issues=require('sas2pyspark.parser.expressions').parse(s,left,{stop_pos=b,yearcutoff=ctx.opts.yearcutoff,where=true})
     for _,issue in ipairs(issues) do ctx.diagnostics[#ctx.diagnostics+1]=issue end
     return {kind='WhereOptionValue',expression=expression,raw=text}
   end
@@ -374,7 +374,7 @@ local function delegated_statement(ctx,p)
   if callback then
     local options=ctx.opts
     local first=token(s,p)
-    if first and first.value~='if' and first.value~='do' and not ctx.opts.statement_parser then
+    if first and first.value~='if' and first.value~='do' and first.value~='select' and not ctx.opts.statement_parser then
       -- Simple statements need no lookahead past the terminating semicolon.
       options=setmetatable({statement_end=endpos},{__index=ctx.opts})
     end

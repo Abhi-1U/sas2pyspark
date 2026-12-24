@@ -257,6 +257,11 @@ function M.required(project)
         or n.kind=='CountedLoop' or n.kind=='LoopRows' then
       mark(n.plan)
       mark(n.columns)
+      if n.plan and n.plan.kind=='retained_chain' then
+        for _,op in ipairs(n.plan.assignments) do
+          if op.seed then live[op.seed]=true end
+        end
+      end
     elseif n.kind=='Scan' or n.kind=='OneRow' or n.kind=='Values' then return live
     else return nil end
     n=n.input

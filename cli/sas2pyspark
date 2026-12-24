@@ -33,7 +33,7 @@ Usage: sas2pyspark --input program.sas --schema schema.csv --target pyspark --ou
   -i, --input PATH       SAS source file
   -s, --schema PATH      CSV with metadata for external input datasets
       --observation-order PATH CSV with Spark sequence, sort, and uniqueness declarations
-      --transpose-domains PATH CSV with Spark transpose ID values and output column names
+      --transpose-domains PATH CSV mapping Spark TRANSPOSE IDs or SCORE labels to output names
       --datalines-dir PATH     Write CSV inputs here (default <output>.datalines)
       --datalines-uri URI      Spark-visible directory for the generated CSV files
       --verify-schema PATH         CSV with expected descriptors for all outputs
@@ -45,11 +45,16 @@ Usage: sas2pyspark --input program.sas --schema schema.csv --target pyspark --ou
       --locale NAME              NLMNY preset (en_US, en_GB, de_DE or fr_FR)
       --datestyle STYLE          Ambiguous ANYDTDTE dates (MDY, DMY or YMD)
       --yearcutoff YEAR          First year for two-digit dates (calendar default 1920, ANYDTDTE 1926)
+      --batch-date YYYY-MM-DD    Pin macro TODAY, DATE and SYSDATE9 for reproducible builds
       --spark-schema NAME        Use one permanent PySpark schema and map TEMP to WORK
       --spark-profile PROFILE    minio-delta, minio-hive (default), or generic (embedded)
-      --standalone               Embed the Python runtime for the driver and Spark workers
+      --standalone               Copy only required functions and helpers into the PySpark job
+                                 Requires python3 (3.9+) on the compiler host
                                  Calls requiring mpmath warn and return numeric NULL
                                  XLSX exports requiring openpyxl warn and are skipped
+      --fail-on-incomplete       Block PySpark output with skipped work, ignored settings or stubs
+      --allow-incomplete LIST    Keep warnings but allow mpmath, openpyxl or both (comma-separated)
+                                 Requires --standalone and --fail-on-incomplete
       --spark-table-provider NAME parquet (default) or iceberg
       --spark-loop-strategy MODE  fold (default) or auto (expand independent loops)
       --spark-fidelity MODE      strict (default) or idiomatic PySpark
@@ -78,8 +83,10 @@ local flags = {
   ['-t']='target', ['--target']='target', ['--dialect']='target',
   ['-o']='output', ['--output']='output',
   ['--output-format']='output_format',
+  ['--allow-incomplete']='allow_incomplete',
   ['--compiler-root']='compiler_root', ['--spark-table-provider']='spark_table_provider',
   ['--locale']='locale', ['--datestyle']='datestyle', ['--yearcutoff']='yearcutoff',
+  ['--batch-date']='batch_date',
   ['--spark-schema']='spark_schema', ['--spark-profile']='spark_profile', ['--spark-loop-strategy']='spark_loop_strategy',
   ['--spark-fidelity']='spark_fidelity',
   ['--spark-rounding']='spark_rounding',
@@ -116,6 +123,8 @@ local function parse_args()
       options[key] = value
     elseif arg[i] == '--standalone' then
       options.standalone=true
+    elseif arg[i] == '--fail-on-incomplete' then
+      options.fail_on_incomplete=true
     elseif arg[i] == '--spark-lazy-work' then
       options.spark_lazy_work=true
     elseif arg[i] == '--spark-native-inputs' then
@@ -139,7 +148,7 @@ local function parse_args()
       'datalines_dir', 'datalines_uri',
       'spark_fidelity', 'spark_rounding', 'spark_arithmetic', 'spark_write_order', 'spark_row_number',
       'spark_schema', 'spark_profile', 'spark_table_provider', 'spark_loop_strategy', 'spark_code_style', 'spark_stage_run_id', 'spark_output_policy',
-      'spark_native_inputs','spark_lazy_work','retain_macros','standalone','collapse'}) do
+      'spark_native_inputs','spark_lazy_work','retain_macros','standalone','fail_on_incomplete','allow_incomplete','collapse'}) do
       if options[key]~=nil then fail('--actual-schema cannot be combined with compilation options') end
     end
     return options
@@ -162,6 +171,23 @@ local function parse_args()
   end
   local python_job=options.target=='pyspark' and (not options.output_format or options.output_format=='python')
   if options.standalone and not python_job then fail('--standalone requires PySpark Python output') end
+  if options.fail_on_incomplete and not python_job then fail('--fail-on-incomplete requires PySpark Python output') end
+  if options.allow_incomplete then
+    if not options.standalone or not options.fail_on_incomplete then
+      fail('--allow-incomplete requires --standalone and --fail-on-incomplete')
+    end
+    local names,seen={},{}
+    for item in (options.allow_incomplete..','):gmatch('([^,]*),') do
+      local name=item:match('^%s*(.-)%s*$'):lower()
+      if name~='mpmath' and name~='openpyxl' then
+        fail('--allow-incomplete accepts only mpmath, openpyxl or mpmath,openpyxl')
+      end
+      if seen[name] then fail('Duplicate --allow-incomplete entry '..name) end
+      seen[name]=true
+      names[#names+1]=name
+    end
+    options.allow_incomplete=names
+  end
   if options.spark_schema and options.target~='pyspark' then fail('--spark-schema requires PySpark') end
   if options.spark_lazy_work then
     if not python_job then fail('--spark-lazy-work requires PySpark Python output') end
@@ -283,7 +309,7 @@ end
 local function check_destination(lfs, path, options)
   local destination = lfs.attributes(path)
   for _, input in pairs({options.input, options.schema, options.verify_schema,
-      options.observation_order, options.transpose_domains}) do
+      options.observation_order, options.transpose_domains,table.unpack(options.included_files or {})}) do
     local original = posix and destination and lfs.attributes(input)
     if path == input or (original and original.dev == destination.dev and original.ino == destination.ino) then
       fail('Output path must differ from the SAS input and the schema')
@@ -393,6 +419,43 @@ local function render_sql(statements)
   return #sql>0 and table.concat(sql,'\n\n')..'\n' or ''
 end
 
+-- Resolve quoted includes relative to the containing SAS file. Never open
+-- special files, links, or paths outside the original source directory.
+local function includes(options)
+  local input=options.input
+  if input=='-' then return end
+  local root=input:match('^(.*/)') or './'
+  options.included_files={}
+  return function(name,parent)
+    if name:sub(1,1)=='/' or name:find('\\',1,true) then return nil,'expected a relative path' end
+    local ok,lfs=pcall(require,'lfs')
+    if not ok then return nil,'quoted includes require LuaFileSystem on the compiler host' end
+    local parts={}
+    local path=(parent and parent:match('^(.*/)') or '')..name
+    for part in path:gmatch('[^/]+') do
+      if part=='..' then
+        if #parts==0 then return nil,'path leaves the input directory' end
+        parts[#parts]=nil
+      elseif part~='.' then
+        parts[#parts+1]=part
+        if lfs.symlinkattributes(root..table.concat(parts,'/'),'mode')=='link' then
+          return nil,'symbolic links are not supported'
+        end
+      end
+    end
+    local relative=table.concat(parts,'/')
+    local file=root..relative
+    if lfs.attributes(file,'mode')~='file' then return nil,'expected an existing regular file' end
+    if lfs.attributes(file,'size')>8*1024*1024 then return nil,'file exceeds 8 MiB' end
+    local handle,issue=io.open(file,'rb')
+    if not handle then return nil,issue end
+    local text,msg=handle:read('a')
+    handle:close()
+    options.included_files[#options.included_files+1]=file
+    return text,text and relative or msg
+  end
+end
+
 local function run(options)
   local compiler = load_compiler(options.compiler_root)
   local parse_schema = require('sas2pyspark.schema_csv').parse
@@ -417,6 +480,7 @@ local function run(options)
   end
   local result = compiler.transpile(source, {
     dialect = options.target,
+    include_resolver = includes(options),
     schema_provider = schema,
     observation_order = options.observation_order and metadata.order(read_file(options.observation_order),options.observation_order),
     transpose_domains = options.transpose_domains and metadata.transpose(read_file(options.transpose_domains),options.transpose_domains),
@@ -427,10 +491,13 @@ local function run(options)
     spark_arithmetic = options.spark_arithmetic,
     spark_row_number = options.spark_row_number,
     spark_write_order = options.spark_write_order,
+    batch_date = options.batch_date,
     locale = options.locale, datestyle = options.datestyle, yearcutoff = options.yearcutoff and assert(tonumber(options.yearcutoff), "Invalid YEARCUTOFF"),
     spark_schema = options.spark_schema,
     spark_profile = options.spark_profile,
     standalone = options.standalone,
+    fail_on_incomplete = options.fail_on_incomplete,
+    allow_incomplete = options.allow_incomplete,
     spark_native_inputs = options.spark_native_inputs,
     spark_lazy_work = options.spark_lazy_work,
     retain_macros = options.retain_macros,
@@ -457,7 +524,7 @@ local function run(options)
     output = require('sas2pyspark.output_manifest').encode(result.sql.output_manifest)
   else
     if result.sql.macro_stubs then fail('Unimplemented macros require PySpark Python output') end
-    if result.sql.requires_python then fail('In-place WORK steps, table mutations, PROC EXPORT and SELECT INTO require PySpark Python output') end
+    if result.sql.requires_python then fail('In-place WORK steps, table mutations, PROC EXPORT, CALL SYMPUTX and SELECT INTO require PySpark Python output') end
     if result.sql.runtime_functions then fail('SAS runtime functions require PySpark Python output') end
     output = render_sql(result.sql.statements)
   end

@@ -55,7 +55,9 @@
 ---@field dialect? string @Registry key; default is explicitly 'postgres'.
 ---@field spark_schema? string @Map permanent libraries to this schema and temporary libraries to WORK.
 ---@field spark_profile? 'minio-delta'|'minio-hive'|'generic' @PySpark deployment profile.
----@field standalone? boolean @Embed the Python runtime in the generated PySpark job.
+---@field standalone? boolean @Copy the PySpark job's required functions and their dependencies into the script.
+---@field fail_on_incomplete? boolean @Reject lossy substitutions, ignored session settings and unimplemented calls.
+---@field allow_incomplete? ('mpmath'|'openpyxl')[] @Standalone package warnings allowed with fail_on_incomplete.
 ---@field spark_table_provider? 'parquet'|'iceberg' @Data source for Spark CTAS.
 ---@field spark_loop_strategy? 'fold'|'auto' @Enable independent loop expansion with auto.
 ---@field spark_fidelity? 'strict'|'idiomatic'
@@ -66,6 +68,8 @@
 ---@field spark_lazy_work? boolean @Keep one-level and WORK datasets in the job as DataFrames.
 ---@field spark_native_inputs? boolean @Enforce declared input columns and trust physical types.
 ---@field retain_macros? boolean @Include executed %LET values in Python output.
+---@field batch_date? string @Pin the calendar date for macro expansion (YYYY-MM-DD).
+---@field include_resolver? fun(path:string, parent:string|nil): string|nil, string|nil @Return included source and canonical ID, or nil and a diagnostic.
 ---@field spark_code_style? 'raw'|'clean' @Select compact Spark emission and readable layout.
 ---@field spark_datalines_uri? string @Runtime directory for emitted DATALINES CSV artifacts.
 ---@field spark_stage_run_id? string @Unique run ID for shared Spark MERGE staging.
@@ -122,11 +126,14 @@ local SEVERITIES = { info = true, warning = true, error = true, fatal = true }
 local OPTION_KEYS = {
   dialect=true, strict=true, missing_policy=true, schema_provider=true, expected_schema=true,
   observation_order=true, transpose_domains=true, check_merge_uniqueness=true, support_level_max=true, preserve_source_names=true,
-  best_effort=true, stop_after=true, on_phase=true, clock=true, modules=true,
-  locale=true, datestyle=true, yearcutoff=true, spark_profile=true, spark_table_provider=true, spark_loop_strategy=true, spark_code_style=true,
+  best_effort=true, stop_after=true, on_phase=true, clock=true, modules=true, include_resolver=true,
+  locale=true, datestyle=true, yearcutoff=true, batch_date=true, spark_profile=true, spark_table_provider=true, spark_loop_strategy=true, spark_code_style=true,
   spark_schema=true, spark_fidelity=true, spark_rounding=true, spark_arithmetic=true, spark_write_order=true, spark_row_number=true,
   spark_native_inputs=true, spark_lazy_work=true, retain_macros=true, spark_datalines_uri=true, standalone=true,
-  spark_stage_run_id=true, spark_output_policy=true,
+  spark_stage_run_id=true, spark_output_policy=true, fail_on_incomplete=true, allow_incomplete=true,
+}
+local standalone_exceptions={
+  mpmath='SEM-STANDALONE-MPMATH', openpyxl='SEM-STANDALONE-OPENPYXL',
 }
 local DEFAULTS = {
   dialect='postgres', strict=true, missing_policy='preserve',
@@ -153,9 +160,29 @@ local function normalize(base, overrides)
   assert(not options.locale or require('sas2pyspark.dialects.format_registry').locales[options.locale],'unsupported NLMNY locale')
   assert(not options.datestyle or ({MDY=true,DMY=true,YMD=true})[options.datestyle],'invalid datestyle')
   assert(not options.yearcutoff or math.type(options.yearcutoff)=='integer' and options.yearcutoff>=1000 and options.yearcutoff<=9900,'invalid yearcutoff')
+  assert(options.batch_date==nil or require('sas2pyspark.lexer.literals').iso_date_to_days(options.batch_date),
+    'invalid batch_date (expected a valid YYYY-MM-DD)')
   assert(type(options.dialect) == 'string' and options.dialect ~= '', 'dialect must be a nonempty string')
+  assert(not options.include_resolver or type(options.include_resolver)=='function','include_resolver must be a function')
   assert(options.standalone==nil or type(options.standalone)=='boolean','standalone must be boolean')
   assert(not options.standalone or options.dialect=='pyspark','standalone requires PySpark')
+  assert(options.fail_on_incomplete==nil or type(options.fail_on_incomplete)=='boolean'
+    and (not options.fail_on_incomplete or options.dialect=='pyspark'),'fail_on_incomplete requires PySpark')
+  if options.allow_incomplete~=nil then
+    assert(options.standalone and options.fail_on_incomplete,
+      'allow_incomplete requires standalone and fail_on_incomplete')
+    local names=options.allow_incomplete
+    assert(type(names)=='table' and #names>0,'allow_incomplete must be a nonempty list')
+    local seen,count={},0
+    for i,name in pairs(names) do
+      assert(math.type(i)=='integer' and i>=1 and i<=#names,'allow_incomplete must be a list')
+      assert(standalone_exceptions[name],'allow_incomplete accepts only mpmath and openpyxl')
+      assert(not seen[name],'duplicate allow_incomplete entry: '..name)
+      seen[name]=true
+      count=count+1
+    end
+    assert(count==#names,'allow_incomplete must be a list')
+  end
   if options.spark_schema~=nil then
     local schema=options.spark_schema
     assert(options.dialect=='pyspark','spark_schema requires PySpark')
@@ -335,11 +362,50 @@ local function run_phase(name, value, options, bag)
   return output
 end
 
+-- The deployment check is deliberately narrower than warnings-as-errors.
+-- Keep performance advisories and proven-at-execution checks nonblocking.
+local incomplete_codes={
+  ['MACRO-TODAY']=true,
+  ['SAS-OPTIONS-IGNORED']=true, ['SAS-LIBNAME-IGNORED']=true, ['MACRO-STUB']=true,
+  ['SEM-110']=true, ['SAS-APPEND-FORCE']=true, ['SEM-SET-TRUNCATION']=true,
+}
+for _,code in pairs(standalone_exceptions) do incomplete_codes[code]=true end
+
+local function check_completeness(bundle, opts, bag)
+  if opts.dialect~='pyspark' then return end
+  -- Exceptions affect publication only. Keep every warning in the metadata
+  -- and job header, including ones explicitly accepted by the caller.
+  local allowed,seen,codes,blocking={},{},{},{}
+  for _,name in ipairs(opts.allow_incomplete or {}) do allowed[standalone_exceptions[name]]=true end
+  for _,d in ipairs(sorted(bag)) do
+    if incomplete_codes[d.code] and not seen[d.code] then
+      seen[d.code]=true
+      codes[#codes+1]=d.code
+      if opts.fail_on_incomplete and not allowed[d.code] then blocking[#blocking+1]=d.code end
+    end
+  end
+  if #codes==0 then return end
+  if #blocking>0 then
+    report(bag,{code='PY-INCOMPLETE',severity='error',
+      message='PySpark output blocked by --fail-on-incomplete. Review '..table.concat(blocking,', ')})
+    return codes,blocking
+  elseif bundle then
+    bundle.incomplete_codes=codes
+    if bundle.python then
+      local summary=table.concat(codes,', ')
+      local header='# WARNING PY-INCOMPLETE: review before deployment ('..summary..')\n'
+      local first=bundle.python:match('^#![^\n]*\n') or ''
+      bundle.python=first..header..bundle.python:sub(#first+1)
+    end
+  end
+  return codes
+end
+
 local function finalize_sql(bundle, opts, bag)
   if not bundle then return nil end
   if has_errors(bag) and not opts.best_effort then return nil end
   assert(type(bundle)=='table' and type(bundle.statements)=='table', 'emitter must return SQL bundle')
-  bundle.authoritative = not has_errors(bag) and not bundle.macro_stubs
+  bundle.authoritative = not has_errors(bag) and not bundle.macro_stubs and not bundle.incomplete_codes
   bundle.dialect = opts.dialect
   return bundle
 end
@@ -384,6 +450,8 @@ function Compiler:transpile(source, overrides)
     if value == nil then break end
     if phase == options.stop_after then break end
   end
+  result.metadata.incomplete_codes,result.metadata.blocking_codes=check_completeness(result.sql,options,bag)
+  if result.metadata.blocking_codes then result.sql=nil end
   result.sql = finalize_sql(result.sql, options, bag)
   result.diagnostics = sorted(bag)
   result.ok = not has_errors(bag) and result[fields[options.stop_after]] ~= nil

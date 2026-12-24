@@ -58,6 +58,10 @@ proc sql;
     from src group by id;
  create table nested_stats as
     select * from (select id, nmiss(x) as n from src group by id) as d;
+ create table above as select t.* from src t where t.x >
+    (select avg(i.x) from src i where i.id=t.id and i.x<5);
+ create table absent as select * from src t where
+    (select count(*) from ref i where t.id=i.id)=0;
 quit;
 proc freq data=src; tables s / out=counts; run;
 proc freq data=src; tables id*s / out=matrix outpct; run;
@@ -109,6 +113,12 @@ def verify(spark, root):
         assert {r.id: (r.n, r.nc) for r in stats.collect()} == {
             1: (2, 0), 2: (0, 0), 3: (0, 1), None: (1, 1)}
         assert dict(frames["nested_stats"].dtypes)["n"] == "double"
+
+        # Groups with no matching rows have a missing mean and zero count.
+        assert frames["above"].columns == src.columns
+        assert sorted(row.id for row in frames["above"].collect()) == [1, 3]
+        assert frames["absent"].columns == src.columns
+        assert [row.id for row in frames["absent"].orderBy("id").collect()] == [None, 1, 1, 1, 3]
 
         assert frequencies(frames["counts"]) == expected
         inclusive = frequencies(frames["inclusive"])

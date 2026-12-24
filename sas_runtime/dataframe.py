@@ -118,6 +118,48 @@ def finite(value):
     return F.when(F.abs(value) <= sys.float_info.max, value)
 
 
+def _summary_pairs(value, mass):
+    """One entry per contributing row, including when FREQ is very large."""
+    item = F.struct(value.cast("double").alias("x"), mass.cast("double").alias("w"))
+    return F.collect_list(F.when(value.isNotNull() & (mass > 0), item))
+
+
+def summary_percentile(value, mass, percent):
+    """SAS QNTLDEF=5 or its weighted empirical distribution analogue."""
+    items = F.sort_array(_summary_pairs(value, mass))
+    # Sum in the same order as the scan. A boundary exactly at the target
+    # takes the midpoint of the adjacent observations, even with FREQ.
+    target = F.aggregate(items, F.lit(0.0), lambda total, row: total + row.w) * (percent / 100.0)
+    empty = F.lit(None).cast("double")
+    seed = F.struct(target.alias("target"), F.lit(0.0).alias("total"),
+                    empty.alias("previous"), empty.alias("answer"))
+
+    def advance(state, row):
+        midpoint = state.previous / 2.0 + row.x / 2.0
+        found = F.when(state.total == state.target, midpoint).otherwise(row.x)
+        answer = F.when(state.total + row.w > state.target, found)
+        return F.struct(state.target.alias("target"), (state.total + row.w).alias("total"),
+                        row.x.alias("previous"), F.coalesce(state.answer, answer).alias("answer"))
+
+    return F.aggregate(items, seed, advance, lambda state: state.answer)
+
+
+def summary_variance(value, mass, divisor):
+    """Weighted central second moment, avoiding subtraction of large raw moments."""
+    seed = F.struct(F.lit(0.0).alias("w"), F.lit(0.0).alias("mean"), F.lit(0.0).alias("m2"))
+
+    def advance(state, row):
+        total = state.w + row.w
+        fraction = row.w / total
+        diff = row.x - state.mean
+        mean = state.mean + fraction * diff
+        m2 = state.m2 + (state.w * fraction) * diff * diff
+        return F.struct(total.alias("w"), mean.alias("mean"), m2.alias("m2"))
+
+    result = F.aggregate(_summary_pairs(value, mass), seed, advance)
+    return F.when((divisor > 0) & (result.w > 0), finite(F.try_divide(result.m2, divisor)))
+
+
 def array_index(value, lower, upper):
     """Translate a SAS subscript into a checked, one-based Spark index."""
     value = number(value)
@@ -172,19 +214,64 @@ def do_final(start, stop, increment, initial, advance, index):
     return F.aggregate(items, pack({**initial, index: start}), iterate)
 
 
-def do_fold(start, stop, increment, initial, advance, index):
+def do_fold(start, stop, increment, initial, advance, index, *, can_leave=False):
     """Fold a typed PDV with nested loops and optional OUTPUT snapshots."""
     items, step = _loop_items(start, stop, increment)
 
     def iterate(state, item):
         current = item.cast("double")
-        updated = advance(state.withField(index, current), current)
+        values = state["state"] if can_leave else state
+        updated = advance(values.withField(index, current), current)
         next_index = F.when(F.abs(item + step) <= 2**53, (item + step).cast("double")).otherwise(
             F.raise_error(F.lit("SAS DO index exceeds exact integer range")).cast("double")
         )
+        if can_leave:
+            # LEAVE retains the current index. Bypass the remaining body
+            # evaluations, including any checked subscript or nested loop.
+            def increment(result):
+                next_state = result["state"].withField(index, next_index)
+                return F.when(result["exited"], result).otherwise(result.withField("state", next_state))
+
+            return F.when(state["exited"], state).otherwise(F.transform(F.array(updated), increment)[0])
         return updated.withField(index, next_index)
 
-    return F.aggregate(items, initial.withField(index, number(start)), iterate)
+    seed = initial.withField(index, number(start))
+    if can_leave:
+        seed = F.struct(seed.alias("state"), F.lit(False).alias("exited"))
+        return F.aggregate(items, seed, iterate, lambda result: result["state"])
+    return F.aggregate(items, seed, iterate)
+
+
+def do_conditional(initial, advance, condition, *, until=False, can_leave=False):
+    """Run WHILE (pre-test) or UNTIL (post-test) on each row's own state."""
+    def checked(state):
+        test = F.coalesce(condition(state), F.lit(False))
+        return F.struct(state.alias("state"), (~test if until else test).alias("active"))
+
+    def returned(result):
+        # LEAVE bypasses the next WHILE/UNTIL test too.
+        stopped = F.struct(result["state"].alias("state"), F.lit(False).alias("active"))
+        return F.when(result["exited"], stopped).otherwise(checked(result["state"]))
+
+    def finish(acc):
+        return F.when(acc["active"], F.raise_error(F.lit(
+            "SAS DO loop exceeded 1000000 iterations"))).otherwise(acc["state"])
+
+    # Spark has no early exit from aggregate. Skip completed blocks as a unit
+    # so a short loop never scans a million elements or allocates that array.
+    def block(seed, level):
+        def step(acc, _):
+            if level == 1:
+                updated = F.transform(F.array(advance(acc["state"])), returned if can_leave else checked)[0]
+            else:
+                updated = block(acc, level - 1)
+            return F.when(acc["active"], updated).otherwise(acc)
+
+        return F.aggregate(F.sequence(F.lit(1), F.lit(10)), seed, step,
+                           finish if level == 6 else None)
+
+    seed = F.struct(initial.alias("state"), F.lit(True).alias("active")) if until else checked(initial)
+    return block(seed, 6)
 
 
 def do_rows(start, stop, increment, initial, advance, index):
@@ -220,9 +307,10 @@ def do_rows(start, stop, increment, initial, advance, index):
 
 def with_running_state(frame, target, value, order, initial, *, reset=None,
                        reset_value=None, seed_name=None, segment_name=None,
-                       rounding=None, missing_as_zero=False):
+                       rounding=None, missing_as_zero=False, extreme=None,
+                       partition_by=()):
     """Build an ordered SAS accumulator with optional resets and rounding."""
-    window = Window.orderBy(*order)
+    window = Window.partitionBy(*partition_by).orderBy(*order)
     prefix = window.rowsBetween(Window.unboundedPreceding, Window.currentRow)
     initial = number(initial)
     value = number(value)
@@ -232,12 +320,29 @@ def with_running_state(frame, target, value, order, initial, *, reset=None,
             seed = F.coalesce(seed, F.lit(0.0))
         frame = frame.withColumn(seed_name, F.when(reset, F.struct(seed.alias("value"))))
         frame = frame.withColumn(segment_name, F.count(F.col(seed_name)).over(prefix))
-        groups = Window.partitionBy(F.col(segment_name))
+        groups = Window.partitionBy(*partition_by, F.col(segment_name))
         initial = F.coalesce(F.max(F.col(seed_name)).over(groups), F.struct(initial.alias("value")))["value"]
         prefix = groups.orderBy(*order).rowsBetween(Window.unboundedPreceding, Window.currentRow)
 
     if missing_as_zero:
-        result = initial + F.sum(F.coalesce(value, F.lit(0.0))).over(prefix)
+        # The SAS sum statement can resume after an overflow. Spark's SUM
+        # remains infinite for the rest of the window. Keep the normal
+        # prefix sum, buffering only increments *after* the first overflow
+        # in this reset segment. A plain retained addition stays missing.
+        increment = F.coalesce(value, F.lit(0.0))
+        total = finite(initial + F.sum(increment).over(prefix))
+        frame = frame.withColumn(target, F.struct(total.alias("total"), increment.alias("increment")))
+        state = F.col(target)
+        previous = prefix.rowsBetween(Window.unboundedPreceding, -1)
+        restart = F.max(state.total.isNull()).over(previous)
+        frame = frame.withColumn(target, F.struct(state.total, state.increment, restart.alias("restart")))
+        tail = F.collect_list(F.when(state.restart, state.increment)).over(prefix)
+        resumed = F.aggregate(tail, F.lit(0.0), lambda acc, item: finite(F.coalesce(acc, F.lit(0.0)) + item))
+        result = F.when(state.restart, resumed).otherwise(state.total)
+    elif extreme == "max":
+        result = F.greatest(initial, F.max(value).over(prefix))
+    elif extreme == "min":
+        result = F.least(initial, F.min(value).over(prefix))
     elif rounding is not None:
         from .functions import round as sas_round
 
@@ -246,7 +351,9 @@ def with_running_state(frame, target, value, order, initial, *, reset=None,
     else:
         result = F.when(F.count(value).over(prefix) == F.count(F.lit(1)).over(prefix),
                         initial + F.sum(value).over(prefix))
-    frame = frame.withColumn(target, result)
+    # A window SUM can overflow even when every input is finite. The next
+    # statement (including MISSING) must see an ordinary SAS missing value.
+    frame = frame.withColumn(target, result if missing_as_zero else finite(result))
     return frame.drop(seed_name, segment_name) if reset is not None else frame
 
 

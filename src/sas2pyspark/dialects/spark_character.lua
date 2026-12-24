@@ -43,6 +43,19 @@ function M.bytes(sql,width)
   return 'CAST('..sql..' AS BINARY)'
 end
 
+function M.prefix_compare(left,right,op)
+  local width='LEAST(LENGTH(p.a), LENGTH(p.b))'
+  local a,b='SUBSTRING(p.a, 1, '..width..')','SUBSTRING(p.b, 1, '..width..')'
+  local test=a..' '..op..' '..b
+  if op=='=' or op=='<>' then
+    test='('..width..' > 0 AND '..a..' = '..b..')'
+    if op=='<>' then test='NOT '..test end
+  end
+  -- Bind each operand once, including expressions with runtime lengths.
+  local pair="NAMED_STRUCT('a', COALESCE("..M.bytes(left)..", X''), 'b', COALESCE("..M.bytes(right)..", X''))"
+  return 'ELEMENT_AT(TRANSFORM(ARRAY('..pair..'), p -> '..test..'), 1)'
+end
+
 for name,size in pairs(M.digests) do
   signatures[name]={min=1,max=1,kinds={'character'},length=size}
   M.functions[name]=function(args,node)

@@ -204,7 +204,7 @@ local function planner(ctx, ir, ds)
       'character_mode','character_length','missing_arithmetic','function_kind',
       'predicate_type','missing_policy','null_represents_ordinary_missing',
       'to_type','literal_kind','value_type','type','pure','total','deterministic',
-      'negated','resolved_signature','resolved_type','coercion','coercions',
+      'negated','integer_range','resolved_signature','resolved_type','coercion','coercions',
     }
     for _,key in ipairs(semantic_keys) do
       if e[key]~=nil then out[key]=e[key] end
@@ -328,9 +328,13 @@ local function planner(ctx, ir, ds)
       out.kind='predicate'
       out.operand=self:normalize(e.operand,st,n)
       return out.operand and out or nil
+    elseif kind=='like' then
+      out.kind='like'
+      out.value=self:normalize(e.value,st,n)
+      out.pattern=self:normalize(e.pattern,st,n)
+      out.escape,out.escape_backslashes=e.escape,e.escape_backslashes
+      return out.value and out.pattern and out or nil
     elseif kind=='between' or kind=='Between' then
-      -- expressions(6).lua supports a semantic BETWEEN node directly.
-      -- It is responsible for SAS missing-sensitive comparisons.
       out.kind='between'
       out.value=self:normalize(e.value,st,n)
       out.low=self:normalize(e.low,st,n)
@@ -637,20 +641,26 @@ local function match_merge(p,n)
     (plan.right_only and ' WHERE '..l..'.'..present..' IS NULL' or ''),columns,nil,'merge_inputs')
 end
 
+local retained_chain
 local function ordered_state(p,n,base,plan,order)
   local d=p.dialect
   if d.name~='pyspark' then return p:err('DIA-STATE-001','Ordered DATA-step state requires Spark SQL',n) end
   base=p:materialize(base)
-  local terms={}
+  local terms,partition_keys={},{}
   for i,key in ipairs(order.keys) do
     local sql=p:ref(base,key.version_id,n)
     if not sql then return nil end
     if key.type and key.type.kind=='character' then
       sql="RPAD(COALESCE("..sql..", ''), "..key.type.length..", ' ')"
     end
-    terms[i]=sql..(key.descending and ' DESC' or '')
+    if order.partition_prefix and i<=order.partition_prefix then
+      partition_keys[i]=sql
+    else
+      terms[#terms+1]=sql..(key.descending and ' DESC' or '')
+    end
   end
   local ordered='ORDER BY '..table.concat(terms,', ')
+  if #partition_keys>0 then ordered='PARTITION BY '..table.concat(partition_keys,', ')..' '..ordered end
   if plan.kind=='by_prefix' then
     local normalized={}
     for i,col in ipairs(plan.prefix) do
@@ -679,11 +689,27 @@ local function ordered_state(p,n,base,plan,order)
   end
   local frame=' ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW'
   local target=plan.target
-  if plan.kind=='iteration_number' then
+  if plan.kind=='retained_chain' then
+    local sql=retained_chain(p,n,base)
+    if not sql then return end
+    local state=p:unique('retained_state')
+    local stage=p:carry(base,{{version_id=state,name=state,sql=sql}},nil,order)
+    local alias=p:ref(stage,state,n)
+    local columns={}
+    for i,op in ipairs(plan.assignments) do
+      local col=op.target
+      columns[i]={version_id=col.version_id,name=col.name,type=col.type,sql=alias..'.v'..i}
+    end
+    return p:carry(stage,columns,nil,order)
+  elseif plan.kind=='iteration_number' then
     local sql='CAST(COUNT(*) OVER ('..ordered..frame..') AS DOUBLE)'
     return p:carry(base,{{name=target.name,type=target.type,version_id=target.version_id,sql=sql}},nil,order)
+  elseif plan.kind=='end_of_input' then
+    local sql='CAST(CASE WHEN LEAD(1) OVER ('..ordered..') IS NULL THEN 1 ELSE 0 END AS DOUBLE)'
+    return p:carry(base,{{name=target.name,type=target.type,version_id=target.version_id,sql=sql}},nil,order)
   end
-  if plan.kind=='running_sum' or plan.kind=='retain_sum' or plan.kind=='retain_fold' then
+  if plan.kind=='running_sum' or plan.kind=='retain_sum' or plan.kind=='retain_fold' or
+      plan.kind=='retain_min' or plan.kind=='retain_max' then
     local running=plan.kind=='running_sum'
     local initial=running and d.render_literal(plan.initial,target.type) or p:expr(plan.initial,base,n)
     if not initial then return end
@@ -715,6 +741,25 @@ local function ordered_state(p,n,base,plan,order)
     if running then
       sql='SUM(COALESCE('..cast..', 0D))'..over
       if plan.initial~=0 or plan.reset then sql='('..initial..' + '..sql..')' end
+      -- As in with_running_state, resume a sum statement after overflow.
+      -- Only increments following the first failure enter the array.
+      local total,increment,restart=p:unique('sum_total'),p:unique('sum_increment'),p:unique('sum_restart')
+      base=p:carry(base,{
+        {version_id=total,name=total,type=target.type,sql=d.finite_summary('SUM',sql)},
+        {version_id=increment,name=increment,type=target.type,sql='COALESCE('..cast..', 0D)'},
+      },nil,order)
+      local total_ref=p:ref(base,total,n)
+      local previous=' OVER ('..partition..ordered..' ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)'
+      base=p:carry(base,{{version_id=restart,name=restart,type={kind='boolean'},
+        sql='MAX('..total_ref..' IS NULL)'..previous}},nil,order)
+      local later=p:ref(base,restart,n)
+      local tail='COLLECT_LIST(CASE WHEN '..later..' THEN '..p:ref(base,increment,n)..' END)'..over
+      sql='CASE WHEN '..later..' THEN AGGREGATE('..tail..', 0D, (s, v) -> '..
+        d.finite_summary('SUM','(COALESCE(s, 0D) + v)')..') ELSE '..total_ref..' END'
+    elseif plan.kind=='retain_min' or plan.kind=='retain_max' then
+      local maximum=plan.kind=='retain_max'
+      sql=(maximum and 'GREATEST(' or 'LEAST(')..initial..', '..
+        (maximum and 'MAX(' or 'MIN(')..cast..')'..over..')'
     elseif plan.kind=='retain_fold' then
       -- Keep missing rows inside the prefix and round after each update.
       local unit=d.render_literal(plan.round_unit,target.type)
@@ -729,6 +774,7 @@ local function ordered_state(p,n,base,plan,order)
       sql='CASE WHEN COUNT('..amount..')'..over..' = COUNT(*)'..over..
         ' THEN '..initial..' + SUM('..cast..')'..over..' END'
     end
+    if not running then sql=d.finite_summary('SUM',sql) end
     return p:carry(base,{{name=target.name,type=target.type,version_id=target.version_id,sql=sql}},nil,order)
   end
   if plan.kind=='queue' or plan.kind=='retain' then
@@ -738,7 +784,13 @@ local function ordered_state(p,n,base,plan,order)
     if plan.kind=='queue' then
       local default=target.type.kind=='character' and
         d.render_literal(string.rep(' ',target.type.length),target.type) or 'NULL'
-      sql='LAG('..value..', '..math.tointeger(plan.depth)..', '..default..') OVER ('..ordered..')'
+      local partition=''
+      if plan.guard then
+        local guard=p:predicate(plan.guard,base,n)
+        if not guard then return end
+        partition='PARTITION BY ('..guard..') '
+      end
+      sql='LAG('..value..', '..math.tointeger(plan.depth)..', '..default..') OVER ('..partition..ordered..')'
       if plan.difference then sql='('..value..' - '..sql..')' end
     else
       local guard=p:predicate(plan.guard,base,n)
@@ -815,8 +867,65 @@ local function repeatable_expression(e)
   return true
 end
 
+-- A single window computes the ordered history for all mutually dependent
+-- retained variables. The row struct keeps missing input values in sequence.
+-- Each lambda binds one SSA assignment, so later statements see the updated
+-- value and earlier reads still reference the preceding observation.
+retained_chain=function(p,n,base)
+  local d,plan=p.dialect,n.plan
+  local runtime=require('sas2pyspark.dialects.spark_runtime')
+  local function quoted(name) return quote(d,name) end
+  local function ref(key,qualifier) return {identifier={name=key},qualifier=qualifier} end
+  local acc,row=p:unique('previous'),p:unique('observation')
+  local scope={bindings={},references={}}
+  local terms,inputs,initial={}, {}, {}
+  local prefix,final={},{}
+  for i,key in ipairs(plan.order.keys) do
+    local value=p:ref(base,key.version_id,n)
+    if not value then return end
+    if key.type and key.type.kind=='character' then
+      value="RPAD(COALESCE("..value..", ''), "..key.type.length..", ' ')"
+    end
+    terms[i]=value..(key.descending and ' DESC NULLS LAST' or ' ASC NULLS FIRST')
+  end
+  for i,id in ipairs(plan.inputs) do
+    local value=p:ref(base,id,n)
+    if not value then return end
+    local key='c'..i
+    inputs[i]="'"..key.."', "..value
+    scope.references[version(id)]=ref(key,row)
+  end
+  if #inputs==0 then inputs[1]="'observation', 1" end
+  for i,op in ipairs(plan.assignments) do
+    local value='NULL'
+    if op.seed then
+      scope.references[version(op.seed)]=ref('v'..i,acc)
+      value=p:ref(base,op.seed,n)
+      if not value then return end
+    end
+    initial[i]="'v"..i.."', "..p:cast(value,op.target.type,n)
+  end
+  for i,op in ipairs(plan.assignments) do
+    if not walk_expression(op.expression,function(e)
+      return repeatable_expression(e) and (e.kind~='call' or not runtime.specs[e.function_id] or runtime.inline_call(e))
+    end) then
+      return p:err('SPARK-RETAIN-UDF','Move non-repeatable or Python UDF calls outside the RETAIN recurrence',op.expression)
+    end
+    local sql=p:expr(op.expression,scope,n)
+    if not sql then return end
+    local name=p:unique('retained_value')
+    scope.references[version(op.target.version_id)]=ref(name)
+    prefix[i]='ELEMENT_AT(TRANSFORM(ARRAY('..p:cast(sql,op.target.type,n)..'), '..quoted(name)..' -> '
+    final[i]="'v"..i.."', "..quoted(name)
+  end
+  local function struct(parts) return 'NAMED_STRUCT('..table.concat(parts,', ')..')' end
+  local window=' OVER (ORDER BY '..table.concat(terms,', ')..' ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)'
+  return 'AGGREGATE(COLLECT_LIST('..struct(inputs)..')'..window..', '..struct(initial)..', ('..
+    quoted(acc)..', '..quoted(row)..') -> '..table.concat(prefix)..struct(final)..string.rep('), 1)',#prefix)..')'
+end
+
 local function independent_loop(loop, outer)
-  if loop.guard then return false end
+  if loop.guard or loop.condition then return false end
   local function safe(expression, forbidden)
     return walk_expression(expression,function(e)
       return repeatable_expression(e) and not (e.version_id and forbidden[version(e.version_id)])
@@ -830,6 +939,7 @@ local function independent_loop(loop, outer)
     forbidden[version(field.initial.version_id)]=true
   end
   for i,op in ipairs(loop.body) do
+    if op.skip then return false end
     if op.loop then
       -- The expansion has no scalar exit state to pass to subsequent statements.
       if i~=#loop.body or not independent_loop(op.loop,forbidden) then return false end
@@ -1082,7 +1192,9 @@ local function counted_loop_expression(p,n,base)
     end)
   end
   local function check_loop(loop,nested)
-    if nested then
+    if loop.condition then
+      if not native(loop.condition) then return false end
+    elseif nested then
       for _,key in ipairs(bound_keys) do if not native(loop[key]) then return false end end
     end
     for _,op in ipairs(loop.body) do
@@ -1133,13 +1245,14 @@ local function counted_loop_expression(p,n,base)
   local function fold(loop,incoming,parent_scope)
     local bound_values={}
     local bound_alias=p:unique('do_bounds')
-    for i,key in ipairs(bound_keys) do
-      local sql=do_bound(p,loop[key],key,parent_scope,n)
-      if not sql then return nil end
-      bound_values[i]=sql
+    if not loop.condition then
+      for i,key in ipairs(bound_keys) do
+        local sql=do_bound(p,loop[key],key,parent_scope,n)
+        if not sql then return nil end
+        bound_values[i]=sql
+      end
     end
     local first,last,by=field(bound_alias,'start'),field(bound_alias,'stop'),field(bound_alias,'increment')
-    local seq=do_sequence({first,last,by})
     local acc,item=p:unique('do_state'),p:unique('do_item')
     local index_value=p:unique('do_index')
     local values,seed={},shallow(incoming)
@@ -1150,17 +1263,35 @@ local function counted_loop_expression(p,n,base)
         scope.references[f.initial.version_id]=ref(keys[slots[lower(f.final.name)]],acc)
       end
     end
-    local index_slot=slots[lower(loop.index.name)]
-    scope.references[loop.index.version_id]=ref(index_value)
-    values[index_slot]=quoted(index_value)
-    seed[index_slot]='CAST('..first..' AS DOUBLE)'
+    local index_slot
+    if loop.index then
+      index_slot=slots[lower(loop.index.name)]
+      scope.references[loop.index.version_id]=ref(index_value)
+      values[index_slot]=quoted(index_value)
+      seed[index_slot]='CAST('..first..' AS DOUBLE)'
+    end
+    local function finish_iteration(leave)
+      local result=shallow(values)
+      if index_slot and not leave then
+        local next_index=quoted(item)..' + '..by
+        result[index_slot]='CASE WHEN ABS('..next_index..') <= 9007199254740992L'..
+          ' THEN CAST('..next_index.." AS DOUBLE) ELSE CAST(RAISE_ERROR('SAS DO index exceeds exact integer range') AS DOUBLE) END"
+      end
+      local state=struct(keys,result)
+      if loop.can_leave then return struct({'state','exited'},{state,leave and 'TRUE' or 'FALSE'}) end
+      return state
+    end
     local function iteration(pos)
       local op=loop.body[pos]
-      if not op then
-        local next_index=quoted(item)..' + '..by
-        values[index_slot]='CASE WHEN ABS('..next_index..') <= 9007199254740992L'..
-          ' THEN CAST('..next_index.." AS DOUBLE) ELSE CAST(RAISE_ERROR('SAS DO index exceeds exact integer range') AS DOUBLE) END"
-        return struct(keys,values)
+      if not op then return finish_iteration() end
+      if op.skip then
+        local skipped=op.unmatched and "RAISE_ERROR('SAS SELECT has no matching WHEN and no OTHERWISE')"
+          or finish_iteration(op.leave)
+        if not op.guard then return skipped end
+        local guard=p:predicate(op.guard,scope,n)
+        local rest=iteration(pos+1)
+        if not guard or not rest then return nil end
+        return 'CASE WHEN '..guard..' THEN '..skipped..' ELSE '..rest..' END'
       end
       if op.site then
         local row=struct(snapshot_keys,values)
@@ -1212,11 +1343,59 @@ local function counted_loop_expression(p,n,base)
       local value=single and expressions[1] or struct(columns,expressions)
       return bind(value,alias,iteration(pos))
     end
-    local body=bind('CAST('..quoted(item)..' AS DOUBLE)',index_value,iteration(1))
+    local body=iteration(1)
     if not body then return nil end
-    local state='AGGREGATE('..seq..', '..struct(keys,seed)..', ('..quoted(acc)..', '..
-      quoted(item)..') -> '..body..')'
-    local result=bind(struct(bound_keys,bound_values),bound_alias,state)
+    local result
+    if loop.condition then
+      -- Mirror do_conditional. A completed row skips whole blocks, and the
+      -- final check prevents an unterminated loop from returning partial data.
+      local checked=p:unique('do_checked')
+      local test_scope={bindings=base.bindings,references=shallow(parent_scope.references or {})}
+      for _,f in ipairs(loop.fields) do
+        test_scope.references[f.final.version_id]=ref(keys[slots[lower(f.final.name)]],checked)
+      end
+      local predicate=p:predicate(loop.condition,test_scope,n)
+      if not predicate then return nil end
+      local until_test=loop.test=='until'
+      local active=(until_test and 'NOT ' or '')..'COALESCE(('..predicate..'), FALSE)'
+      local function pack(value,initial)
+        if loop.can_leave and not initial then
+          local returned=p:unique('do_returned')
+          local again='CASE WHEN '..field(returned,'exited')..' THEN FALSE ELSE '..active..' END'
+          return bind(value,returned,bind(field(returned,'state'),checked,
+            struct({'state','active'},{quoted(checked),again})))
+        end
+        return bind(value,checked,struct({'state','active'},{quoted(checked),initial and until_test and 'TRUE' or active}))
+      end
+      local function block(start,level)
+        local group=p:unique('do_group')
+        local advance
+        if level==1 then advance=bind(field(group,'state'),acc,pack(body))
+        else advance=block(quoted(group),level-1) end
+        local combine='('..quoted(group)..', '..quoted(p:unique('do_tick'))..') -> CASE WHEN '..
+          field(group,'active')..' THEN '..advance..' ELSE '..quoted(group)..' END'
+        local finish=level==6 and ', '..quoted(group)..' -> CASE WHEN '..field(group,'active')..
+          " THEN RAISE_ERROR('SAS DO loop exceeded 1000000 iterations') ELSE "..field(group,'state')..' END' or ''
+        return 'AGGREGATE(SEQUENCE(1, 10), '..start..', '..combine..finish..')'
+      end
+      result=block(pack(struct(keys,seed),true),6)
+    else
+      body=bind('CAST('..quoted(item)..' AS DOUBLE)',index_value,body)
+      local start,finish=struct(keys,seed),''
+      if loop.can_leave then
+        -- Keep the exit bit outside the PDV so an inner LEAVE cannot escape
+        -- its loop. Preserve the current index and every captured OUTPUT.
+        local group=p:unique('do_group')
+        start=struct({'state','exited'},{start,'FALSE'})
+        body='CASE WHEN '..field(group,'exited')..' THEN '..quoted(group)..' ELSE '..
+          bind(field(group,'state'),acc,body)..' END'
+        finish=', '..quoted(group)..' -> '..field(group,'state')
+        acc=group
+      end
+      local state='AGGREGATE('..do_sequence({first,last,by})..', '..start..', ('..quoted(acc)..', '..
+        quoted(item)..') -> '..body..finish..')'
+      result=bind(struct(bound_keys,bound_values),bound_alias,state)
+    end
     if loop.guard then
       local guard=p:predicate(loop.guard,parent_scope,n)
       if not guard then return nil end
@@ -1306,6 +1485,9 @@ render=function(p,n,expected)
       p:err('SQL-SCAN-001','Scan requires resolved dataset and schema',n)
     else
       local relation=table_name(d,source)
+      if n.lookups then
+        relation=require('sas2pyspark.transpilers.hash_lookup').relation(d,relation,n.lookups,table_name)
+      end
       if n.slice or n.count_name then
         local fields='*'
         if n.count_name then
@@ -1690,8 +1872,9 @@ render=function(p,n,expected)
         assert(id and base.bindings[version(id)],
           'internal invariant: '..n.kind..' order key lacks available SSA version '..tostring(id))
       end
-      if spec.kind=='running_sum' or spec.kind=='by_prefix' or spec.kind=='queue' or spec.kind=='iteration_number' or
-          spec.kind=='retain' or spec.kind=='retain_sum' or spec.kind=='retain_fold' then
+      if spec.kind=='running_sum' or spec.kind=='by_prefix' or spec.kind=='queue' or spec.kind=='iteration_number' or spec.kind=='end_of_input' or
+          spec.kind=='retained_chain' or spec.kind=='retain' or spec.kind=='retain_sum' or spec.kind=='retain_fold' or
+          spec.kind=='retain_min' or spec.kind=='retain_max' then
         st=ordered_state(p,n,base,spec,order)
       elseif (n.kind=='QueueState' or n.kind=='LagQueue') and
         not (spec.queue_sql_safe or spec.sql_equivalent) then
@@ -2175,11 +2358,15 @@ function M.dataframe(graph, ctx, tables)
       end
       return expr
     end
-    local order={}
+    local order,partition={},{}
     for i,column in ipairs(plan.order.keys) do
       local expr=key(column)
       if not expr then return end
-      order[i]=expr..(column.descending and '.desc_nulls_last()' or '.asc_nulls_first()')
+      if i<=(plan.order.partition_prefix or 0) then
+        partition[i]=expr
+      else
+        order[#order+1]=expr..(column.descending and '.desc_nulls_last()' or '.asc_nulls_first()')
+      end
     end
     local function assign(target,expr)
       local alias=p:alias(target.version_id,target.name)
@@ -2209,12 +2396,33 @@ function M.dataframe(graph, ctx, tables)
         assign(flag.target,'F.when('..flags[i]..', 1.0).otherwise(0.0)')
       end
       return state
+    elseif plan.kind=='retained_chain' then
+      local sql=retained_chain(p,n,state)
+      if not sql then return end
+      local alias=p:unique('retained_state')
+      with_column(alias,sql)
+      for i,op in ipairs(plan.assignments) do
+        bind_column(state,op.target,nil,true,col(alias)..'["v'..i..'"]')
+      end
+      flush(state)
+      return state
     elseif plan.kind=='queue' then
       local expr=value(plan.expression)
       if not expr then return end
       local default=plan.target.type.kind=='character' and py_literal(string.rep(' ',plan.target.type.length)) or 'None'
-      local prior='F.lag('..expr..', '..math.tointeger(plan.depth)..', '..default..').over(Window.orderBy('..ordering..'))'
+      -- Only observations executing this call advance its SAS queue. Partition
+      -- by the branch condition so a missing argument still occupies a slot.
+      local window='Window'
+      if plan.guard then
+        local guard=column_builder.predicate(plan.guard,ctx,resolve)
+        if not guard then return end
+        window=window..'.partitionBy('..guard..')'
+      end
+      local prior='F.lag('..expr..', '..math.tointeger(plan.depth)..', '..default..').over('..window..'.orderBy('..ordering..'))'
       assign(plan.target,plan.difference and '('..expr..' - '..prior..')' or prior)
+      return state
+    elseif plan.kind=='end_of_input' then
+      assign(plan.target,'F.lead(F.lit(1)).over(Window.orderBy('..ordering..')).isNull().cast("double")')
       return state
     elseif plan.kind=='iteration_number' then
       assign(plan.target,'F.count(F.lit(1)).over(Window.orderBy('..ordering..
@@ -2224,17 +2432,20 @@ function M.dataframe(graph, ctx, tables)
       local guard=column_builder.predicate(plan.guard,ctx,resolve)
       local initial,updated=value(plan.initial),value(plan.expression)
       if not guard or not initial or not updated then return end
+      local window=#partition>0 and 'Window.partitionBy('..table.concat(partition,', ')..')' or 'Window'
       -- Ignore absent updates while preserving an update to a missing value.
       local latest='F.last(F.when('..guard..', F.struct(('..updated..').alias("value"))), ignorenulls=True)'..
-        '.over(Window.orderBy('..ordering..').rowsBetween(Window.unboundedPreceding, Window.currentRow))'
+        '.over('..window..'.orderBy('..ordering..').rowsBetween(Window.unboundedPreceding, Window.currentRow))'
       assign(plan.target,'F.coalesce('..latest..', F.struct(('..initial..').alias("value")))["value"]')
       return state
-    elseif plan.kind=='running_sum' or plan.kind=='retain_sum' or plan.kind=='retain_fold' then
+    elseif plan.kind=='running_sum' or plan.kind=='retain_sum' or plan.kind=='retain_fold' or
+        plan.kind=='retain_min' or plan.kind=='retain_max' then
       local initial=plan.kind=='running_sum' and 'F.lit('..tostring(plan.initial)..')' or value(plan.initial)
       local amount=value(plan.expression)
       if not initial or not amount then return end
       local alias=p:alias(plan.target.version_id,plan.target.name)
       local args={current,py_literal(alias),amount,'['..ordering..']',initial}
+      if #partition>0 then args[#args+1]='partition_by=['..table.concat(partition,', ')..']' end
       if plan.reset then
         local guard=column_builder.predicate(plan.reset.guard,ctx,resolve)
         local seed=value(plan.reset.value)
@@ -2245,6 +2456,7 @@ function M.dataframe(graph, ctx, tables)
         args[#args+1]='segment_name='..py_literal(p:unique('reset_segment'))
       end
       if plan.kind=='running_sum' then args[#args+1]='missing_as_zero=True' end
+      if plan.kind=='retain_min' or plan.kind=='retain_max' then args[#args+1]='extreme='..py_literal(plan.kind:sub(8)) end
       if plan.kind=='retain_fold' then
         local unit=value(plan.round_unit_expr)
         if not unit then return end
@@ -2257,7 +2469,7 @@ function M.dataframe(graph, ctx, tables)
   end
   local function counted_rows(loop,rows,state)
     local plan=loop.plan
-    if not column_builder or plan.guard or #plan.body==0 then return end
+    if not column_builder or plan.guard or plan.condition or #plan.body==0 then return end
     if rows then
       local output=plan.body[#plan.body]
       if plan.output_count~=1 or output.site~=rows.site or output.guard then return end
@@ -2362,23 +2574,40 @@ function M.dataframe(graph, ctx, tables)
 
     local function fold(body_plan,seed,parent,definitions,name)
       local args={}
-      for i,key in ipairs(bound_keys) do
-        args[i]=column_builder.emit(body_plan[key],ctx,parent)
-        if not args[i] then return end
+      local key
+      if not body_plan.condition then
+        for i,bound in ipairs(bound_keys) do
+          args[i]=column_builder.emit(body_plan[bound],ctx,parent)
+          if not args[i] then return end
+        end
+        key=slots[lower(body_plan.index.name)]
+        if not key then return end
       end
-      local key=slots[lower(body_plan.index.name)]
-      if not key then return end
       local old,item=name..'_state',name..'_item'
-      local body,refs={'updated = '..old},{}
+      local body,refs,skips={'updated = '..old},{},{}
+      local function returned(leave)
+        if not body_plan.can_leave then return 'updated' end
+        return 'F.struct(updated.alias("state"), F.lit('..(leave and 'True' or 'False')..').alias("exited"))'
+      end
+      local unconditional_leave
       local function resolve(node) return refs[version(node.version_id)] or parent(node) end
       for _,entry in ipairs(body_plan.fields) do
         local slot=slots[lower(entry.final.name)]
         if not slot then return end
         if not entry.index then refs[version(entry.initial.version_id)]=field(old,slot) end
       end
-      refs[version(body_plan.index.version_id)]=item
+      if key then refs[version(body_plan.index.version_id)]=item end
       for i,op in ipairs(body_plan.body) do
-        if op.site then
+        if op.skip then
+          if not op.guard then unconditional_leave=op.leave;break end
+          local guard=column_builder.predicate(op.guard,ctx,resolve)
+          if not guard then return end
+          local skipped=name..(op.leave and '_leave_' or op.unmatched and '_unmatched_' or '_continue_')..i
+          local value=op.unmatched and 'F.raise_error(F.lit("SAS SELECT has no matching WHEN and no OTHERWISE"))'
+            or returned(op.leave)
+          body[#body+1]=skipped..' = F.when('..guard..', '..value..')'
+          skips[#skips+1]=skipped
+        elseif op.site then
           -- Bind the state once. Reusing the full update expression for
           -- every field in OUTPUT can exhaust Spark's planner heap.
           local fields={'F.lit('..op.site..').alias("site")'}
@@ -2413,10 +2642,29 @@ function M.dataframe(graph, ctx, tables)
           end
         end
       end
+      if body_plan.can_leave then body[#body+1]='updated = '..returned(unconditional_leave) end
+      for i=#skips,1,-1 do body[#body+1]='updated = '..skips[i]..'.otherwise(updated)' end
       body[#body+1]='return updated'
-      definitions[#definitions+1]='def '..name..'('..old..', '..item..'):\n    '..table.concat(body,'\n'):gsub('\n','\n    ')
-      args[4],args[5],args[6]=seed,name,py_literal(key)
-      local result=call('SAS.do_fold',args)
+      definitions[#definitions+1]='def '..name..'('..old..(key and ', '..item or '')..'):\n    '..table.concat(body,'\n'):gsub('\n','\n    ')
+      local result
+      if body_plan.condition then
+        local boundary={}
+        for _,entry in ipairs(body_plan.fields) do
+          boundary[version(entry.final.version_id)]=field(old,slots[lower(entry.final.name)])
+        end
+        local predicate=column_builder.predicate(body_plan.condition,ctx,function(node)
+          return boundary[version(node.version_id)] or parent(node)
+        end)
+        if not predicate then return end
+        local check=name..'_condition'
+        definitions[#definitions+1]='def '..check..'('..old..'):\n    return '..predicate:gsub('\n','\n    ')
+        result=call('SAS.do_conditional',{seed,name,check,'until='..(body_plan.test=='until' and 'True' or 'False'),
+          body_plan.can_leave and 'can_leave=True' or nil})
+      else
+        args[4],args[5],args[6]=seed,name,py_literal(key)
+        if body_plan.can_leave then args[7]='can_leave=True' end
+        result=call('SAS.do_fold',args)
+      end
       if body_plan.guard then
         local test=column_builder.predicate(body_plan.guard,ctx,parent)
         if not test then return end
@@ -2483,7 +2731,10 @@ function M.dataframe(graph, ctx, tables)
         fields[#fields+1]=refs[c.version_id]..'.alias('..py_literal(name)..')'
         bindings[c.version_id]=name
       end
-      for _,field in ipairs(n.plan.fields) do project(field.target) end
+      for _,field in ipairs(n.plan.fields) do
+        project(field.target)
+        if field.read_segment then project(field.read_segment) end
+      end
       for i=1,2 do
         local flag=n.plan.markers and n.plan.markers[i]
         if flag then project(flag) end

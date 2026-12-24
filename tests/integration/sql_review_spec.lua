@@ -33,6 +33,50 @@ local function compile(source,native)
 end
 
 describe('Migration review SQL regressions',function()
+  it('joins correlated WHERE summaries on their keys without leaking helper columns',function()
+    local code,tables,sql=compile([[
+      proc sql;
+        create table above as select t.* from src t where t.x >
+          (select avg(i.x) from src i where i.id=t.id and i.x>0);
+        create table absent as select * from src t where
+          (select count(*) from ref i where t.id=i.id and t.s=i.s)=0;
+      quit;
+    ]],true)
+    assert.equals(3,#tables[1].columns)
+    assert.equals(3,#tables[2].columns)
+    assert.matches('df_src.alias("t")',code,1,true)
+    assert.matches('.groupBy(F.col("i.id"))',code,1,true)
+    assert.matches('F.avg(F.col("i.x"))',code,1,true)
+    assert.matches('F.col("t.id").eqNullSafe(',code,1,true)
+    assert.matches('SAS.text_eq(F.col("t.s")',code,1,true)
+    assert.matches('.isNull(), F.lit(0.0)',code,1,true)
+    assert.matches('LEFT JOIN',sql[1].sql,1,true)
+    assert.matches('GROUP BY `i`.`id`',sql[1].sql,1,true)
+    assert.matches('`t`.`id` <=>',sql[1].sql,1,true)
+    assert.is_nil(sql[2].sql:find('SELECT%s+%*'))
+  end)
+
+  it('respects local alias shadowing and rejects unsupported outer references',function()
+    local code=compile([[
+      proc sql; create table result as select id from src t where x >
+        (select avg(x) from ref t where t.id=t.id); quit;
+    ]],true)
+    assert.matches('.crossJoin(',code,1,true)
+    local key={{name='id',type='numeric'},{name='x',type='numeric'}}
+    for _,subquery in ipairs{
+      'select avg(t.x) from src i where i.id=t.id',
+      'select avg(i.x) from src i where i.id>t.id',
+      'select avg(i.x) from src i where i.id=t.id or i.x>0',
+      'select avg(i.x) from src i where i.id=t.id group by i.id',
+      'select i.x from src i where i.id=t.id',
+    } do
+      local source='proc sql; select t.id from src t where t.x > ('..subquery..'); quit;'
+      local result=compiler.transpile(source,{dialect='pyspark',spark_lazy_work=true,schema_provider={src=key}})
+      assert.is_false(result.ok,subquery)
+      assert.is_nil(result.sql)
+    end
+  end)
+
   it('resolves the widest character descriptor across UNION arms without changing its source',function()
     for _,native in ipairs{true,false} do
       local code,tables=compile([[
@@ -74,6 +118,82 @@ describe('Migration review SQL regressions',function()
       assert.equals('DOUBLE',tables[1].columns[i+1].spark_type)
       assert.matches('.cast("double").alias("'..name..'")',code,1,true)
     end
+  end)
+
+  it('projects numeric SQL flags that can be compared or summarized in following steps',function()
+    local code,tables=compile([[
+      proc sql;
+        create table flags as select id,x>0 as pos from src;
+        create table totals as select sum(pos) as n from flags;
+        create table direct as select sum(x>0) as n from src;
+      quit;
+      data positive; set flags; if pos=1; run;
+    ]],true)
+    assert.equals('DOUBLE',tables[1].columns[2].spark_type)
+    assert.matches('.cast("double").alias("pos")',code,1,true)
+    assert.matches('F.sum(F.col("pos"))',code,1,true)
+    assert.matches('F%.sum%(%(F%.coalesce.-%.cast%("double"%)%)',code)
+  end)
+
+  it('applies scalar expressions to normalized character keys after grouping',function()
+    local code=compile([[
+      proc sql;create table totals as
+        select upcase(s) as s, sum(x) as n from src group by s;
+      quit;
+    ]],true)
+    assert.matches('%.groupBy%(F%.rtrim.-%.agg%(.-%.select%(.-SAS%.upcase',code)
+  end)
+
+  it('reuses a single random draw in WHERE, nested CALCULATED references and SELECT *',function()
+    local code,tables,sql=compile([[
+      proc sql;create table sample as
+        select *,rand('uniform') as u,calculated u+1 as v from src where calculated v<1.5;
+      quit;
+    ]],true)
+    assert.equals(5,#tables[1].columns)
+    local _,calls=code:gsub('F%.rand%(','')
+    assert.equals(1,calls,code)
+    assert.matches('F%.rand%(%).-%.filter%(',code)
+    local _,draws=sql[1].sql:gsub('RAND%(','')
+    assert.equals(1,draws,sql[1].sql)
+  end)
+
+  it('keeps grouped CALCULATED dependency chains linear in emitted code size',function()
+    local fields={'id','sum(x) as b0'}
+    for i=1,12 do
+      local prev='calculated b'..(i-1)
+      fields[#fields+1]=prev..'+'..prev..' as b'..i
+    end
+    local code=compile('proc sql; create table result as select '..table.concat(fields,',')..
+      ' from src group by id having calculated b12>0;quit;',true)
+    local _,calls=code:gsub('F%.sum%(','')
+    assert.equals(1,calls)
+    assert.is_true(#code<10000)
+  end)
+
+  it('shares draws across hidden ORDER BY keys, membership joins and HAVING',function()
+    for _,query in ipairs{
+      "id,rand('uniform') as x,calculated x as copy from src order by s",
+      "distinct rand('uniform') as x,calculated x as copy from src order by id",
+      "id,rand('uniform') as u from src where calculated u in (select x from ref)",
+      "id,rand('uniform') as u,count(*) as n from src group by id having calculated u<0.5",
+      "id,rand('uniform') as u,calculated u as copy,sum(x) as n from src",
+    } do
+      local code=compile('proc sql;create table dst as select '..query..';quit;',true)
+      local _,calls=code:gsub('F%.rand%(','')
+      assert.equals(1,calls,code)
+    end
+  end)
+
+  it('keeps independent random producers distinct when ordering by an explicit alias',function()
+    local code=compile([[
+      proc sql;create table dst as
+        select rand('uniform') as u, rand('uniform') as v, calculated v as copy
+        from src order by v;quit;
+    ]],true)
+    local _,calls=code:gsub('F%.rand%(','')
+    assert.equals(2,calls,code)
+    assert.matches('.orderBy(F.col("v")',code,1,true)
   end)
 
   it('retains FREQ missing counts and excludes them only from default percentages',function()

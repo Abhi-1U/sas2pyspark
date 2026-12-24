@@ -178,7 +178,7 @@ end
 -- Locate expression boundary without interpreting its grammar. The expression module
 -- owns precedence, literals, function calls and the resulting expression AST.
 local subscript_end={['[']=']',['{']='}',['(']=')'}
-function Parser:expression(stops)
+function Parser:expression(stops,where)
   local first=self:peek(); local j=self.i; local depth=0
   while self.ts[j].typ~='eof' do
     local t=self.ts[j]
@@ -203,7 +203,7 @@ function Parser:expression(stops)
     self.errors[#self.errors+1]=diag('PAR-302','Expression parser unavailable',span(self.src,first.a,limit))
     self.i=j; return nil
   end
-  local context={stop_pos=limit,source=self.src,yearcutoff=self.ctx.yearcutoff}
+  local context={stop_pos=limit,source=self.src,yearcutoff=self.ctx.yearcutoff,where=where}
   for k,v in pairs(self.ctx) do context[k]=v end
   context.stop_pos=limit
   local ok, expr, nextpos, ds=pcall(parse,self.src,first.a,context)
@@ -223,18 +223,23 @@ function Parser:assignment(sum)
   local id=target
   target={tag='VariableRef',name=id,raw=id.raw,key=id.key,quoted=id.quoted,
     span=span(self.src,first.a,first.b)}
-  local subscript
+  local subscript,extra_indices
   local close=not sum and subscript_end[self:peek().v]
   if close then
     self:take()
-    subscript=self:expression({[close]=true})
+    local stops={[close]=true,[',']=true}
+    subscript=self:expression(stops)
+    while self:accept(',') do
+      extra_indices=extra_indices or {}
+      extra_indices[#extra_indices+1]=self:expression(stops)
+    end
     self:expect(close)
   end
   self:expect(sum and '+' or '=')
   local expr=self:expression({[';']=true})
   local b=self:semicolon()
   return node(self.src,sum and 'SumStatement' or 'Assignment',a,b,
-    {target=target,subscript=subscript,value=expr,expression=expr})
+    {target=target,subscript=subscript,extra_indices=extra_indices,value=expr,expression=expr})
 end
 function Parser:substring_assignment()
   local first=self:take()
@@ -257,7 +262,7 @@ function Parser:substring_assignment()
   return node(self.src,'Assignment',first.a,finish,{target=target,value=call,expression=call})
 end
 function Parser:where_stmt()
-  local a=self:take().a; local expr=self:expression({[';']=true})
+  local a=self:take().a; local expr=self:expression({[';']=true},true)
   return node(self.src,'WhereStatement',a,self:semicolon(),{expression=expr})
 end
 function Parser:by_stmt()
@@ -301,7 +306,10 @@ function Parser:attribute()
     local t=self:take()
     local format,after
     if kw=='FORMAT' or kw=='INFORMAT' then format,after=lpeg.match(format_spec,self.src,t.a) end
-    if format then
+    if kw=='ARRAY' and t.v=='(' and #entries==1 then
+      self.i=self.i-1
+      entries[#entries+1]={kind='Dimension',tokens=collect_group(self,'(',')')}
+    elseif format then
       while self:where()<after and self:peek().typ~='eof' do self:take() end
       entries[#entries+1]={kind='FormatSpec',value=format}
     elseif t.v=='(' then
@@ -327,7 +335,13 @@ end
 function Parser:do_block()
   local a=self:take().a
   local loop
-  if not self:is(';') then
+  -- WHILE and UNTIL are also legal counted-loop index names.
+  if (self:is('WHILE') or self:is('UNTIL')) and self:peek(1).v~='=' then
+    local test=self:take().v:lower()
+    local opened=self:expect('(')
+    loop={test=test,condition=self:expression({[')']=true,[';']=true})}
+    if opened or self:is(')') then self:expect(')') end
+  elseif not self:is(';') then
     local index=identifier(self:peek())
     if not index or self:peek(1).v~='=' then
       return self:unsupported(a,'Expected a counted DO index = start TO stop [BY increment]',{['END']=true})
@@ -350,7 +364,7 @@ function Parser:do_block()
   self:expect('END'); local b=self:semicolon()
   if loop then
     loop.statements=statements
-    return node(self.src,'CountedDo',a,b,loop)
+    return node(self.src,loop.test and 'ConditionalDo' or 'CountedDo',a,b,loop)
   end
   return node(self.src,'DoBlock',a,b,{statements=statements})
 end
@@ -366,6 +380,52 @@ function Parser:if_stmt()
   local no=nil
   if self:accept('ELSE') then no=self:statement() end
   return node(self.src,'IfStatement',a,(no or yes).span.end_offset,{condition=condition,then_branch=yes,else_branch=no})
+end
+-- SELECT groups can have either a single comparison expression or a list
+-- of independent WHEN predicates. A bare semicolon is a null action.
+function Parser:select_group()
+  local start=self:take().a
+  local selector,otherwise
+  local clauses={}
+  if self:accept('(') then
+    selector=self:expression({[')']=true,[';']=true})
+    self:expect(')')
+  end
+  self:semicolon()
+  local function comments()
+    while self:is('*') do self:statement() end
+  end
+  comments()
+  while self:is('WHEN') do
+    local first=self:take().a
+    local conditions={}
+    if not self:expect('(') then return self:unsupported(first,'Expected WHEN (expression)') end
+    repeat
+      conditions[#conditions+1]=self:expression({[',']=true,[')']=true,[';']=true})
+    until not self:accept(',')
+    self:expect(')')
+    comments()
+    local empty=self:accept(';')
+    local action=empty and node(self.src,'DoBlock',empty.a,empty.b,{statements={}}) or self:statement()
+    if not action then return self:unsupported(first,'Missing WHEN statement') end
+    clauses[#clauses+1]=node(self.src,'WhenClause',first,action.span.end_offset,
+      {conditions=conditions,action=action})
+    comments()
+  end
+  if #clauses==0 then return self:unsupported(start,'SELECT requires at least one WHEN clause') end
+  if self:accept('OTHERWISE') then
+    local first=self:where()
+    local statements={}
+    if not self:accept(';') then
+      statements=self:statement_list({END=true,RUN=true,QUIT=true})
+      if #statements==0 then return self:unsupported(start,'Missing OTHERWISE statement') end
+    end
+    otherwise=node(self.src,'DoBlock',first,self:peek(-1).b,{statements=statements})
+    comments()
+  end
+  self:expect('END')
+  return node(self.src,'SelectGroup',start,self:semicolon(),
+    {selector=selector,clauses=clauses,otherwise=otherwise})
 end
 function Parser:output_stmt()
   local a=self:take().a; local datasets={}
@@ -383,14 +443,14 @@ function Parser:call_stmt()
   local a=self:take().a; local fn=self:read_name()
   if not fn then return self:unsupported(a,'CALL requires routine name') end
   if fn.key~='sortc' and fn.key~='missing' and fn.key~='prxchange' and fn.key~='prxsubstr' and
-      fn.key~='prxnext' and fn.key~='prxposn' then
+      fn.key~='prxnext' and fn.key~='prxposn' and fn.key~='symputx' then
     return self:unsupported(a,'Unsupported CALL routine: '..fn.raw)
   end
   if not self:accept('(') then return self:unsupported(a,'CALL '..fn.raw..' requires arguments') end
   local args={}
   while not self:is(')') and self:peek().typ~='eof' do
     local refs,finish
-    if fn.key=='sortc' and self:is('OF') then
+    if (fn.key=='sortc' or fn.key=='missing') and self:is('OF') then
       refs,finish=require('sas2pyspark.parser.expressions').of_list(self.src,self:where(),#self.src+1,
         function(a,b) return span(self.src,a,b) end)
     end
@@ -401,6 +461,7 @@ function Parser:call_stmt()
       args[#args+1]=self:expression({[',']=true,[')']=true})
     end
     if not self:accept(',') then break end
+    if self:is(')') then return self:unsupported(a,'Expected a CALL argument after comma') end
   end
   self:expect(')')
   return node(self.src,'CallStatement',a,self:semicolon(),{routine=fn,arguments=args})
@@ -415,6 +476,46 @@ function Parser:statement_list(stops)
   end
   return list
 end
+function Parser:hash_declaration()
+  local start=self:take().a
+  self:take() -- HASH
+  local object=self:read_name()
+  if not object or not self:accept('(') then return self:unsupported(start,'Expected HASH name(DATASET: ...)') end
+  local args={}
+  repeat
+    local key=self:take().upper
+    if (key~='DATASET' and key~='DUPLICATE') or args[key] or not self:accept(':') or self:peek().typ~='string' then
+      return self:unsupported(start,'Expected quoted DATASET: and optional DUPLICATE: hash arguments')
+    end
+    args[key]=literals.scan(self.src,self:take().a).value
+  until not self:accept(',')
+  if not self:accept(')') or not args.DATASET then return self:unsupported(start,'Expected HASH(DATASET: ...)') end
+  return node(self.src,'HashDeclaration',start,self:semicolon(),{object=object,dataset=args.DATASET,duplicate=args.DUPLICATE})
+end
+
+local definitions={DEFINEKEY=true,DEFINEDATA=true,DEFINEDONE=true}
+function Parser:hash_definition(assigned)
+  local start=self:where()
+  local target
+  if assigned then target=self:read_name(); self:take() end
+  local object=self:read_name()
+  self:take() -- dot
+  local method=self:take().upper
+  local fields={}
+  if not self:accept('(') then return self:unsupported(start,'Expected ( after hash method') end
+  if not self:is(')') then
+    repeat
+      if self:peek().typ~='string' then return self:unsupported(start,'Expected quoted hash variable names') end
+      local value=literals.scan(self.src,self:take().a).value
+      if not value:match('^[%a_][%w_]*$') then return self:unsupported(start,'Expected an ordinary hash variable name') end
+      fields[#fields+1]=nodes.identifier(value)
+    until not self:accept(',')
+  end
+  if not self:accept(')') or (method=='DEFINEDONE')~=(#fields==0) then
+    return self:unsupported(start,'Invalid arguments to '..method)
+  end
+  return node(self.src,'HashDefinition',start,self:semicolon(),{object=object,method=method,fields=fields,target=target})
+end
 function Parser:statement()
   local t=self:peek(); local kw=t.upper
   if t.typ=='eof' then return nil end
@@ -424,8 +525,26 @@ function Parser:statement()
     while not self:is(';') and self:peek().typ~='eof' do self:take() end
     return node(self.src,'CommentStatement',a,self:semicolon(),{})
   end
+  if (kw=='DECLARE' or kw=='DCL') and self:peek(1).upper=='HASH' then return self:hash_declaration() end
+  if identifier(t) and self:peek(1).v=='.' then
+    if definitions[self:peek(2).upper] then return self:hash_definition(false) end
+    local call=self:expression({[';']=true})
+    if not call or call.tag~='HashCall' then return self:unsupported(t.a,'Expected a hash method') end
+    return node(self.src,'HashStatement',t.a,self:semicolon(),{call=call})
+  end
+  if identifier(t) and self:peek(1).v=='=' and identifier(self:peek(2)) and
+      self:peek(3).v=='.' and definitions[self:peek(4).upper] then return self:hash_definition(true) end
+  if kw=='SET' and identifier(self:peek(1)) then
+    self:take()
+    local ref,after,issues=require('sas2pyspark.parser.datastep').parse_dataset_ref(self.src,self:where())
+    for _,issue in ipairs(issues) do self.errors[#self.errors+1]=issue end
+    if not ref then return self:unsupported(t.a,'Expected descriptor SET dataset') end
+    while self:where()<after and self:peek().typ~='eof' do self:take() end
+    return node(self.src,'DescriptorSet',t.a,self:semicolon(),{dataset=ref})
+  end
   if kw=='IF' then return self:if_stmt() end
   if kw=='DO' then return self:do_block() end
+  if kw=='SELECT' and (self:peek(1).v=='(' or self:peek(1).v==';') then return self:select_group() end
   if kw=='WHERE' then return self:where_stmt() end
   if kw=='BY' then return self:by_stmt() end
   if kw=='PUT' and identifier(self:peek(1)) and self:peek(2).v=='$' then
@@ -470,6 +589,10 @@ function Parser:statement()
   if attribute_keywords[kw] and self:peek(1).v~='=' then return self:attribute() end
   if identifier(t) and (self:peek(1).v=='=' or self:peek(1).v=='+' or subscript_end[self:peek(1).v]) then
     return self:assignment(self:peek(1).v=='+')
+  end
+  if kw=='CONTINUE' or kw=='LEAVE' then
+    self:take()
+    return node(self.src,kw=='CONTINUE' and 'Continue' or 'Leave',t.a,self:semicolon())
   end
   if kw=='ELSE' then
     return self:unsupported(t.a,'Unmatched ELSE. Check for a missing END; after THEN DO;')

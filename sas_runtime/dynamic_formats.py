@@ -129,6 +129,10 @@ def _convert(value, fmt, reading, char, width=None, decimals=None, datestyle="MD
     family, w, d = formats._parse(name, reading)
     if char:
         text = value or ""
+        if reading and family == "$":
+            text = char_pad.__wrapped__(text, w).strip(" ")
+            if text == ".":
+                text = ""
         return char_pad.__wrapped__(text.upper() if family == "$UPCASE" else text, w)
     if reading:
         raw = (value or "")[:w].strip()

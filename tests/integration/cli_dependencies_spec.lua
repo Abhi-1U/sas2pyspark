@@ -51,11 +51,14 @@ local function run_without_lfs(cli, output, ...)
 end
 
 describe('Standalone CLI', function()
-  it('embeds the runtime on stdout without LuaFileSystem', function()
-    local status,out,err,attempted=run_without_lfs('cli/sas2pyspark','-','--standalone')
+  it('inlines selected helpers on stdout without LuaFileSystem', function()
+    local status,out,err,attempted=run_without_lfs('cli/sas2pyspark','-','--standalone','--spark-fidelity','idiomatic')
     assert.equals(0,status,err)
     assert.is_false(attempted)
-    assert.is_truthy(out:find('_load_sas_runtime',1,true))
+    assert.is_truthy(out:find('def coalesce(',1,true))
+    assert.is_truthy(out:find('def number(',1,true))
+    assert.is_nil(out:find('def fact(',1,true))
+    assert.is_nil(out:find('sas_runtime',1,true))
   end)
 
   it('rejects standalone for SQL and manifest output', function()

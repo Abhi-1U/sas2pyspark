@@ -49,7 +49,7 @@ All 170 Lua tests passed. The expanded 16-program matrix produced 96 syntactical
 | RANK(BYTE(233)) | 195 in both jobs and the direct UDF, ASCII 65 round-trips | sas_runtime/characters.py lines 339–346 constructs Unicode é and then reads its first UTF-8 byte. A standalone byte 233 is not valid UTF-8. Define a binary representation or reject unsupported codes explicitly. The test assumes byte round-trip behavior. |
 | TZONEOFF(0) in Spark session +05:30 | NULL, expected 19800 seconds. Explicit Asia/Kolkata returned 19800 | sas_runtime/calendar.py lines 335–370 uses ZoneInfo with IANA names. Fixed offsets exceed the documented IANA scope. Support Spark offset strings or report unsupported zones clearly. |
 
-Other conversion limits returned ordinary diagnostics in both modes. Boolean assignment and narrowing an eight-byte variable to two bytes produced SEM-ASSIGN. A chained inequality produced SEM-EXPRESSION. Exponentiation produced PAR-EXPR. The suite records these as known rejections. Update those tests to validate rows when support lands.
+At review time, boolean assignment and narrowing an eight-byte variable to two bytes produced SEM-ASSIGN. A chained inequality produced SEM-EXPRESSION and exponentiation produced PAR-EXPR. The current `spark_review_edges.py` suite checks returned values for chained bounds, exponentiation and character narrowing in both modes. It checks direct boolean assignment as a numeric result in idiomatic mode and expects SEM-ASSIGN in strict mode.
 
 ## Hard-coded samples
 
