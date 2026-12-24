@@ -360,6 +360,14 @@ local function export_file(ast,ctx,api)
   local names=body.PUTNAMES and body.PUTNAMES.value:upper() or 'YES'
   if names~='YES' and names~='NO' then reject(body.PUTNAMES,'SEM-EXPORT','Expected PUTNAMES=YES or NO') end
   if not h.DATA or not h.DATA.dataset then reject(ast,'SEM-EXPORT','Expected an explicit DATA= dataset') end
+  if ctx.options.standalone and dbms=='xlsx' then
+    -- Retain the step for diagnostics, without binding or reading its input.
+    local code='SEM-STANDALONE-OPENPYXL'
+    local message=('Skipped PROC EXPORT DBMS=XLSX at SAS line %s because it requires openpyxl.'):format(ast.span.start_line or '?')
+    ctx.report({code=code,severity='warning',span=ast.span,message=message})
+    return {kind='proc',proc_kind='procedure',span=ast.span,warnings={[code]={message}},
+      plan={kind='export',procedure_name='EXPORT',dbms=dbms,skipped=true}}
+  end
   local plan,warnings=api.export_input(h.DATA.dataset)
   plan.kind,plan.procedure_name,plan.dbms,plan.path='export','EXPORT',dbms,path
   plan.sheet,plan.delimiter,plan.header=sheet,delimiter,names=='YES'

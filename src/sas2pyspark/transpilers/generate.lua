@@ -152,7 +152,7 @@ local function input_relations(graph,dialect)
   return names
 end
 
-local function emit_python(steps,bundle,clean,profile)
+local function emit_python(steps,bundle,clean,profile,standalone)
   local rendered={}
   local lazy=bundle.macro_parameters and bundle.macro_parameters.lazy_work
   local bound_reads={}
@@ -311,7 +311,7 @@ local function emit_python(steps,bundle,clean,profile)
     functions=#needed>0 and needed or nil
   end
   return python.emit(rendered,clean,bundle.macro_capture,profile,bundle.macro_parameters,bundle.macro_helpers,
-    functions,bundle.runtime_patterns,bundle.temporary_views,bundle.native_columns,bundle.has_export,bundle.has_mutations)
+    functions,bundle.runtime_patterns,bundle.temporary_views,bundle.native_columns,bundle.has_export,bundle.has_mutations,standalone)
 end
 
 function M.emit(ir, ctx)
@@ -378,7 +378,7 @@ function M.emit(ir, ctx)
     local work_update=root and root.kind=='Emit' and root.target.properties and root.target.properties.work_update
     if root and root.macro_capture then bundle.requires_python,bundle.macro_capture=true,true end
     local export=root and root.kind=='Procedure' and root.plan.kind=='export' and root.plan
-    if export then bundle.requires_python,bundle.has_export=true,true end
+    if export and not export.skipped then bundle.requires_python,bundle.has_export=true,true end
     local mutation=root and root.kind=='Procedure' and root.plan.kind=='mutation' and root.plan
     if work_update or mutation then
       bundle.requires_python=true
@@ -631,6 +631,8 @@ function M.emit(ir, ctx)
           return nil,{{code='SEM-MUTATION',severity='error',span=graph.origin.span,
             message='Mutation requires supported PySpark column expressions and queries'}}
         end
+      elseif export and export.skipped then
+        native={'pass'} -- A Delta step builder needs a body after its warning comment.
       elseif export then
         native=procedures.export_dataframe(export,emission_context)
         if not native then
@@ -795,7 +797,16 @@ function M.emit(ir, ctx)
   if #used>0 then bundle.runtime_functions=used end
   local patterns=ctx.dialect.runtime_patterns
   if patterns and #patterns>0 then bundle.runtime_patterns=patterns end
-  if python_steps then bundle.python=emit_python(python_steps,bundle,clean,profile) end
+  if python_steps then
+    local standalone,issue
+    if ctx.options.standalone then
+      standalone,issue=require('sas2pyspark.transpilers.standalone').build(ir)
+      if not standalone then
+        return nil,{{code='PY-STANDALONE',severity='error',message=issue}}
+      end
+    end
+    bundle.python=emit_python(python_steps,bundle,clean,profile,standalone)
+  end
   return bundle,diagnostics
 end
 return M

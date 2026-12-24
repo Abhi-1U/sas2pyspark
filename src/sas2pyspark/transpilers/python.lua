@@ -376,7 +376,8 @@ local function date_expression(item,active,global)
   return value
 end
 
-function M.emit(steps,clean,runtime,profile,macros,helpers,functions,patterns,temporary_views,native_columns,has_export,has_mutations)
+function M.emit(steps,clean,runtime,profile,macros,helpers,functions,patterns,temporary_views,native_columns,has_export,has_mutations,standalone)
+  local package_name=standalone and standalone.name or 'sas_runtime'
   local lazy=macros and macros.lazy_work
   local deployment=profile=='minio-hive' or profile=='minio-delta'
   local delta=profile=='minio-delta'
@@ -464,10 +465,10 @@ function M.emit(steps,clean,runtime,profile,macros,helpers,functions,patterns,te
   if macros and macros.lets then block=table.concat(defaults,'\n')..'\n\n\n' end
   if (clean or macros and macros.lets) and #defaults>0 then block='# %% SAS macro defaults\n'..block end
   if lazy then
-    lines={[=[from pyspark.sql import Window, functions as F
-from sas_runtime import create_delta_session as create_session
-from sas_runtime import functions as SAS
-from sas_runtime.session import JobIO]=]..(block~='' and '\n\n'..block:gsub('\n+$','') or ''),
+    lines={([=[from pyspark.sql import Window, functions as F
+from %s import create_delta_session as create_session
+from %s import functions as SAS
+from %s.session import JobIO]=]):format(package_name,package_name,package_name)..(block~='' and '\n\n'..block:gsub('\n+$','') or ''),
       '', '', '    """Build lazy WORK DataFrames and return (work, query_results)."""',
       '    io = JobIO(spark, inputs, outputs, partitions'..
         (lazy.schema and ', schema='..M.literal(lazy.schema) or '')..')', '    queries = []'}
@@ -478,23 +479,23 @@ from sas_runtime.session import JobIO]=]..(block~='' and '\n\n'..block:gsub('\n+
 from typing import Dict, List, Optional
 
 from pyspark.sql import DataFrame, SparkSession%s, functions as F
-from sas_runtime import SasSession%s
-from sas_runtime import functions as SAS
+from %s import SasSession%s
+from %s import functions as SAS
 
 
-]=]):format(clean and ', Window' or '',clean and not native_columns and '' or ', create_delta_session as create_session')..block or
-      native_columns and [=[
+]=]):format(clean and ', Window' or '',package_name,clean and not native_columns and '' or ', create_delta_session as create_session',package_name)..block or
+      native_columns and ([=[
 import json
 import os
 from typing import Dict, List, Optional
 
 from pyspark.sql import DataFrame, SparkSession, functions as F
-from sas_runtime.hive import create_session, write_output
+from %s.hive import create_session, write_output
 
 
-]=]..block or require('sas2pyspark.transpilers.minio_hive')(block,clean)
+]=]):format(package_name)..block or require('sas2pyspark.transpilers.minio_hive')(block,clean)
     if delta and clean and not native_columns then
-      preamble=preamble..[=[# %% Spark and MinIO connection
+      preamble='import os\n'..preamble..[=[# %% Spark and MinIO connection
 def create_session() -> SparkSession:
     """Connect to Delta Lake using the settings for this job."""
     builder = (
@@ -541,6 +542,15 @@ def create_session() -> SparkSession:
     if parameter.needs_date then lines[1]='from datetime import date\n'..lines[1]; break end
   end
   if macros and macros.identifiers then lines[1]='import re\n'..lines[1] end
+  if standalone then
+    if #standalone.warnings>0 then
+      lines[#lines+1]='    import warnings'
+      for _,message in ipairs(standalone.warnings) do
+        lines[#lines+1]='    warnings.warn('..M.literal(message)..', RuntimeWarning)'
+      end
+    end
+    lines[#lines+1]='    _distribute_sas_runtime(spark)'
+  end
   for _,check in ipairs(checks) do lines[#lines+1]=check end
   if #parameters>0 or append or macros and macros.deferred_parameters then
     local bindings=macros.parameters
@@ -604,15 +614,15 @@ def create_session() -> SparkSession:
     lines[#lines+1]='        return "CAST(" + repr(number) + " AS DOUBLE)"'
     lines[#lines+1]=''
   end
-  if has_export then table.insert(lines,1,'from sas_runtime.export import export_file') end
-  if has_mutations then table.insert(lines,1,'from sas_runtime import mutations as tables') end
+  if has_export then table.insert(lines,1,'from '..package_name..'.export import export_file') end
+  if has_mutations then table.insert(lines,1,'from '..package_name..' import mutations as tables') end
   if optional and (lazy or not deployment) then table.insert(lines,1,'from typing import Optional') end
   if (native_columns or has_export or has_mutations or needs_calendar) and not delta then
     if native_columns then table.insert(lines,1,'from pyspark.sql import Window') end
-    if not functions then table.insert(lines,1,'from sas_runtime import functions as SAS') end
+    if not functions then table.insert(lines,1,'from '..package_name..' import functions as SAS') end
   end
   if functions then
-    if not delta then table.insert(lines,1,'from sas_runtime import functions as SAS') end
+    if not delta then table.insert(lines,1,'from '..package_name..' import functions as SAS') end
     local names={}
     for i,name in ipairs(functions) do names[i]=M.literal(name) end
     local args={'spark','['..table.concat(names,', ')..']'}
@@ -675,6 +685,7 @@ def create_session() -> SparkSession:
     lines[#lines+1]='    finally:'
     lines[#lines+1]='        session.stop()'
   end
+  if standalone then table.insert(lines,1,standalone.preamble) end
   return table.concat(lines,'\n')..'\n'
 end
 

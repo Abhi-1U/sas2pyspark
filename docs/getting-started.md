@@ -82,6 +82,13 @@ LuaFileSystem module with `luarocks --lua-version=5.4 --local install luafilesys
 
 Start with strict mode. Generate the idiomatic variant for comparison. The generic profile lets the caller supply the Spark session.
 
+If your Spark cluster already has PySpark and you cannot install or update
+`sas_runtime`, add [`--standalone`](../README.md#standalone-pyspark-jobs) to
+the compilation command below. Generate both scripts from the full checkout.
+You can skip the runtime installation and the Docker runtime check for those
+scripts. Standalone jobs warn when they skip XLSX exports or replace
+functions requiring `mpmath` with numeric NULL. Neither affects this example.
+
 ```bash
 for mode in strict idiomatic; do
   lua cli/sas2pyspark -i "$demo/orders.sas" -s "$demo/inputs.csv" \
@@ -189,7 +196,9 @@ for query in queries:
 | --- | --- |
 | SEM-INPUT-SCHEMA | Match the library, dataset and ordered input descriptors to the SAS source. |
 | CLI file output requires LuaFileSystem | Use `-o -` without extra output files or install LuaFileSystem for the interpreter running the CLI. |
-| Missing sas_runtime or mpmath | Check the Python environment on the driver and workers. Ensure their package revisions match. |
+| Missing or outdated sas_runtime | Regenerate the Python job with `--standalone` or deploy the matching runtime on the driver and workers. |
+| SEM-STANDALONE-MPMATH | Review the affected expression. To calculate its value, compile without `--standalone` and supply the runtime and mpmath to the driver and workers. |
+| SEM-STANDALONE-OPENPYXL | The XLSX export was skipped. Use CSV or compile without `--standalone` and supply the runtime with openpyxl on the driver. |
 | S3A authentication failure | Check the credential provider configured by your deployment. Rebuild older images and regenerate previously embedded session code. |
 | Spark cannot find an input | Check the active database, table name and session that created the view. |
 | Conversion diagnostic | Read the SAS line, column and code. Reduce to one failing step and check the supported subset in the [README](../README.md). |

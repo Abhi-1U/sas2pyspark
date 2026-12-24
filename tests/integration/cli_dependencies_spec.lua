@@ -21,13 +21,13 @@
 -- SOFTWARE.
 
 -- Busted uses lfs itself. Isolate the CLI's require and output streams.
-local function run_without_lfs(cli, output)
+local function run_without_lfs(cli, output, ...)
   local stdout, stderr = io.tmpfile(), io.tmpfile()
   local attempted = false
   local env = setmetatable({
     arg = {[0]=cli, '-i', 'examples/getting_started/orders.sas',
       '-s', 'examples/getting_started/inputs.csv', '-t', 'pyspark',
-      '--spark-profile', 'generic', '-o', output},
+      '--spark-profile', 'generic', '-o', output, ...},
     package = {config=package.config, path=package.path},
     io = {open=io.open, stdout=stdout, stderr=stderr},
     os = {exit=function(code) error(code, 0) end},
@@ -49,6 +49,24 @@ local function run_without_lfs(cli, output)
   end
   return status, contents(stdout), contents(stderr), attempted
 end
+
+describe('Standalone CLI', function()
+  it('embeds the runtime on stdout without LuaFileSystem', function()
+    local status,out,err,attempted=run_without_lfs('cli/sas2pyspark','-','--standalone')
+    assert.equals(0,status,err)
+    assert.is_false(attempted)
+    assert.is_truthy(out:find('_load_sas_runtime',1,true))
+  end)
+
+  it('rejects standalone for SQL and manifest output', function()
+    for _,format in ipairs{'sql','manifest'} do
+      local status,out,err=run_without_lfs('cli/sas2pyspark','-','--standalone','--output-format',format)
+      assert.equals(2,status)
+      assert.equals('',out)
+      assert.matches('--standalone requires PySpark Python output',err,1,true)
+    end
+  end)
+end)
 
 for _,cli in ipairs({'cli/sas2pyspark', 'cli/sas2sql'}) do
   describe(cli..' without LuaFileSystem', function()

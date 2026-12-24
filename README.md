@@ -31,7 +31,8 @@ the main output goes to standard output.
 
 Run `./cli/sas2pyspark --help` from the source tree to see the CLI options. The
 Python distribution is also named `sas2pyspark`. Generated jobs import the
-runtime through `sas_runtime`.
+runtime through `sas_runtime` by default. Use [`--standalone`](#standalone-pyspark-jobs)
+to deploy one Python file without installing the runtime on the cluster.
 
 To use the source tree directly, set the module path before starting Lua.
 
@@ -330,8 +331,8 @@ run;
 - XLSX defaults to "Sheet1". You can add a new sheet to an existing workbook.
   REPLACE permits replacing the named sheet while retaining the others.
   Use ordinary data workbooks. Advanced Excel features may not survive
-  rewriting with openpyxl. Reinstall the package or rebuild the Spark image
-  for the new openpyxl dependency.
+  rewriting with openpyxl. Standalone jobs skip XLSX exports and warn at
+  compilation and on the driver. CSV exports still run.
 - Local paths and file:/// URIs refer to the driver. Use one writer per
   destination. The driver streams Spark partitions and stages the file
   on disk. Updating an existing workbook loads it into memory. Excel allows
@@ -351,7 +352,9 @@ docker compose -f docker/lakehouse/compose.yaml up -d --wait --wait-timeout 180
 bash docker/lakehouse/smoke-test.sh
 ```
 
-After changing the Python runtime, refresh an idle Spark service and verify
+For [standalone jobs](#standalone-pyspark-jobs), recompile the script on the
+host after editing the runtime. For jobs using the installed package,
+refresh an idle Spark service and verify
 its installed files. Recreating the container discards its temporary files.
 The two checks below compare Python source hashes and open the Hive catalog
 and S3A warehouse without creating tables. Compose sets
@@ -444,6 +447,68 @@ docker compose -f docker/lakehouse/compose.yaml exec spark pyspark
 Use `docker compose -f docker/lakehouse/compose.yaml down` to stop the
 stack and retain its MinIO and PostgreSQL data.
 
+### Standalone PySpark jobs
+
+Use `--standalone` when the cluster already runs Spark and you want to test
+runtime changes without rebuilding the image. Compile on a machine with the
+full checkout, including `sas_runtime/`. For example, from the repository root
+generate a Delta job and submit it to a Spark installation with Delta configured.
+
+```sh
+lua cli/sas2pyspark -i examples/getting_started/orders.sas \
+  -s examples/getting_started/inputs.csv -t pyspark \
+  --spark-profile minio-delta --spark-fidelity idiomatic \
+  --standalone -o orders_job.py
+spark-submit orders_job.py
+```
+
+The example reads `orders` from Spark's current database and writes `scored`.
+Supply the input table and review the output name before submitting.
+For an existing session, import `run` from the generated file and call
+`run(spark)` as usual. The Lua API option is `standalone=true` with
+`dialect='pyspark'`. Both fidelity modes, all three profiles and lazy WORK
+support it. SQL and manifest output do not.
+
+* Deploy just the generated `.py` file. It contains the runtime sources from
+  compilation time. Regenerate the file to pick up changes. DATALINES stay
+  inline unless you explicitly request CSV files.
+* The driver builds a temporary ZIP and uses `SparkContext.addPyFile` to
+  distribute it to Python workers. A private package name derived from the
+  source keeps different runtime revisions separate. The driver needs
+  writable temporary storage and permission to use `addPyFile`. Spark,
+  PySpark and the relevant Delta and storage connector JARs come from the
+  deployment. Delta UPDATE and DELETE can use the JVM API directly when
+  the Python `delta` package is absent.
+* **Review any `SEM-STANDALONE-MPMATH` warnings before publishing results.**
+  Standalone jobs omit `mpmath`. Calls to `AIRY`, `BETA`, `DAIRY`, `DIGAMMA`,
+  `LBETA` and `TRIGAMMA` return a numeric NULL even if `mpmath` is installed.
+  The compiler identifies the call site and the driver warns at run time.
+  Use the installed runtime with `mpmath` when you need those values.
+* **`SEM-STANDALONE-OPENPYXL`** identifies a skipped `PROC EXPORT DBMS=XLSX`
+  by SAS line. The compiler and driver both warn. The step reads no data
+  and leaves any existing workbook untouched, even with `REPLACE`. CSV
+  exports and later steps continue. To produce a workbook, compile without
+  `--standalone` and provide the installed runtime with `openpyxl`.
+
+To test in an isolated PySpark environment, run
+`env -u PYTHONPATH python -I tests/integration/spark_standalone.py`.
+The [integration test](tests/integration/spark_standalone.py) checks the
+generated job and its embedded modules for imports of `sas_runtime`, checks
+isolation on the driver and workers, and verifies skipped Excel exports and
+CSV output. Use `--delta` to exercise Delta writes as well.
+
+For the generic Spark regression suite, generate the jobs from the checkout
+and run them from a temporary directory so local workers cannot import the
+checkout. Use a Python environment with PySpark available and no installed
+`sas_runtime`.
+
+```sh
+suite="$PWD/tests/integration/spark_review_edges.py"
+work=$(mktemp -d)
+python3 "$suite" --generate "$work/jobs" --standalone
+(cd "$work" && env -u PYTHONPATH python3 -I "$suite" --jobs "$work/jobs")
+```
+
 ### PySpark 3.5.1 with Delta Lake on MinIO
 
 Select the opt-in Delta profile to generate a job that imports the companion
@@ -457,7 +522,7 @@ lua cli/sas2pyspark --input program.sas --target pyspark \
 spark-submit --packages io.delta:delta-spark_2.12:3.2.0,org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.262 generated.py
 ```
 
-The standalone job accepts these driver environment variables.
+Both deployment modes accept these driver environment variables.
 
 | Setting | Use |
 | --- | --- |
@@ -638,8 +703,8 @@ missing fields must be recomputed on both sides before comparing.
 `--spark-fidelity strict` is the default. It preserves the existing code
 generator and profile defaults. Select `idiomatic` to generate native Spark
 Columns for supported DATA steps, PROC SQL and PROC SORT. Install the current
-runtime with `python3 -m pip install .` on the Spark environment. The idiomatic
-Hive and Delta jobs import their session and writer helpers from this package.
+runtime with `python3 -m pip install .` on the Spark environment or compile
+with [`--standalone`](#standalone-pyspark-jobs).
 
 In idiomatic mode, the transpiler accepts `QUIT;`, `RUN;` and `QUIT; RUN;`
 at the end of PROC SQL. It treats a standalone `RUN;` as the end of the
@@ -746,7 +811,8 @@ can still be runtime parameters.
 Use `--spark-lazy-work` (Lua option `spark_lazy_work=true`) to compose DATA
 steps and PROC SQL as DataFrames. This opts into idiomatic PySpark with the
 Delta writer. Install the current runtime from this checkout in your Spark
-environment. The input schema CSV still describes the logical SAS tables.
+environment or use `--standalone`. The input schema CSV still describes the
+logical SAS tables.
 
 ```sh
 python3 -m pip install .
@@ -2317,7 +2383,9 @@ run;
 The PySpark Python target registers the required `sas_runtime` functions
 at the start of each generated job. The same scalar calls work in DATA-step
 expressions and PROC SQL, including nested calls and predicates. The Python
-package must be available on the Spark driver and executors. Use
+package must be available on the Spark driver and executors. The
+[`--standalone` option](#standalone-pyspark-jobs) distributes it automatically
+and skips the six functions that use `mpmath`. Use
 `from sas_runtime import functions as S` to call the functions directly with
 PySpark Columns or Python literals. SQL-only export is unavailable for jobs
 that use these Python-backed functions.

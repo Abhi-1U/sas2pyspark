@@ -23,7 +23,6 @@
 """Publish a single CSV file or Excel worksheet from a Spark DataFrame."""
 
 import csv
-from datetime import datetime, timedelta
 import math
 import os
 from pathlib import Path
@@ -66,66 +65,22 @@ def _csv(frame, target, headers, delimiter, formats):
             writer.writerow(int(v) if isinstance(v, float) and v.is_integer() else v for v in values)
 
 
-def _excel_value(value, kind):
-    value = _value(value)
-    if value is None or not kind or not isinstance(value, (float, int)):
-        return value
-    epoch = datetime(1960, 1, 1)
-    if kind == "date":
-        return (epoch + timedelta(days=value)).date()
-    if kind == "datetime":
-        return epoch + timedelta(seconds=value)
-    if kind == "time":
-        return (epoch + timedelta(seconds=value)).time()
-    return value
-
-
-def _xlsx(frame, target, existing, headers, sheet, replace, temporal):
-    from openpyxl import Workbook, load_workbook
-    from openpyxl.cell import WriteOnlyCell
-
-    if len(frame.columns) > 16384:
-        raise ValueError("Excel worksheets support at most 16,384 columns")
-    # New workbooks stream rows. Editing an existing workbook needs its
-    # other sheets, formatting and formulas in memory.
-    book = load_workbook(existing) if existing else Workbook(write_only=True)
-    try:
-        old = next((s for s in book.sheetnames if s.casefold() == sheet.casefold()), None)
-        index = None
-        if old is not None:
-            if not replace:
-                raise FileExistsError(f"Worksheet {old!r} already exists. Specify REPLACE.")
-            index = book.sheetnames.index(old)
-            del book[old]
-        ws = book.create_sheet(sheet, index)
-
-        def cell(value):
-            if not isinstance(value, str):
-                return value
-            if len(value) > 32767:
-                raise ValueError("Excel cell exceeds 32,767 characters")
-            # Preserve literal text, including strings starting with '='.
-            result = WriteOnlyCell(ws, value=value)
-            result.data_type = "s"
-            return result
-
-        if headers:
-            ws.append([cell(name) for name in headers])
-        types = [temporal.get(name) for name in frame.columns]
-        for i, row in enumerate(frame.toLocalIterator(), start=2 if headers else 1):
-            if i > 1048576:
-                raise ValueError("Excel worksheet exceeds 1,048,576 rows including headers")
-            ws.append([cell(_excel_value(v, kind)) for v, kind in zip(row, types)])
-        book.save(target)
-    finally:
-        book.close()
-
-
 def export_file(frame, outfile, *, dbms, replace=False, header=True, labels=None,
                 delimiter=",", sheet="Sheet1", formats=None, temporal=None):
     """Stage on the driver, then publish one local file or S3A object."""
     if dbms not in ("csv", "xlsx"):
         raise ValueError("Expected dbms='csv' or 'xlsx'")
+    if dbms == "xlsx":
+        # The standalone bundle omits the Excel writer. Guard direct calls
+        # before inspecting the input or touching the destination.
+        try:
+            from ._xlsx import write_workbook
+        except ModuleNotFoundError as error:
+            if error.name != __package__ + "._xlsx":
+                raise
+            import warnings
+            warnings.warn("Skipped XLSX export because the Excel writer is unavailable.", RuntimeWarning)
+            return
     headers = [(labels or {}).get(name, name) for name in frame.columns] if header else []
     uri = urlsplit(outfile)
     remote = uri.scheme == "s3a"
@@ -160,7 +115,7 @@ def export_file(frame, outfile, *, dbms, replace=False, header=True, labels=None
             if remote and exists:
                 existing = Path(temp) / "existing.xlsx"
                 fs.copyToLocalFile(False, dest, path(existing.as_uri()), True)
-            _xlsx(frame, target, existing, headers, sheet, replace, temporal or {})
+            write_workbook(frame, target, existing, headers, sheet, replace, temporal or {})
         if remote:
             fs.copyFromLocalFile(False, replace or (exists and dbms == "xlsx"), path(target.as_uri()), dest)
         elif replace or (exists and dbms == "xlsx"):

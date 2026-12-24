@@ -55,6 +55,7 @@
 ---@field dialect? string @Registry key; default is explicitly 'postgres'.
 ---@field spark_schema? string @Map permanent libraries to this schema and temporary libraries to WORK.
 ---@field spark_profile? 'minio-delta'|'minio-hive'|'generic' @PySpark deployment profile.
+---@field standalone? boolean @Embed the Python runtime in the generated PySpark job.
 ---@field spark_table_provider? 'parquet'|'iceberg' @Data source for Spark CTAS.
 ---@field spark_loop_strategy? 'fold'|'auto' @Enable independent loop expansion with auto.
 ---@field spark_fidelity? 'strict'|'idiomatic'
@@ -124,7 +125,7 @@ local OPTION_KEYS = {
   best_effort=true, stop_after=true, on_phase=true, clock=true, modules=true,
   locale=true, datestyle=true, yearcutoff=true, spark_profile=true, spark_table_provider=true, spark_loop_strategy=true, spark_code_style=true,
   spark_schema=true, spark_fidelity=true, spark_rounding=true, spark_arithmetic=true, spark_write_order=true, spark_row_number=true,
-  spark_native_inputs=true, spark_lazy_work=true, retain_macros=true, spark_datalines_uri=true,
+  spark_native_inputs=true, spark_lazy_work=true, retain_macros=true, spark_datalines_uri=true, standalone=true,
   spark_stage_run_id=true, spark_output_policy=true,
 }
 local DEFAULTS = {
@@ -153,6 +154,8 @@ local function normalize(base, overrides)
   assert(not options.datestyle or ({MDY=true,DMY=true,YMD=true})[options.datestyle],'invalid datestyle')
   assert(not options.yearcutoff or math.type(options.yearcutoff)=='integer' and options.yearcutoff>=1000 and options.yearcutoff<=9900,'invalid yearcutoff')
   assert(type(options.dialect) == 'string' and options.dialect ~= '', 'dialect must be a nonempty string')
+  assert(options.standalone==nil or type(options.standalone)=='boolean','standalone must be boolean')
+  assert(not options.standalone or options.dialect=='pyspark','standalone requires PySpark')
   if options.spark_schema~=nil then
     local schema=options.spark_schema
     assert(options.dialect=='pyspark','spark_schema requires PySpark')

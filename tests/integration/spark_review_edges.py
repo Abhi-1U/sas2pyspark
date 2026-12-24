@@ -20,7 +20,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Run --generate DIR at the repository root, then --jobs DIR with PySpark 3.5.1."""
+"""Run --generate DIR [--standalone] at the repository root, then --jobs DIR with PySpark 3.5.1."""
 import argparse
 from pathlib import Path
 import runpy
@@ -40,7 +40,6 @@ WORK,SPARSE,id,numeric,8,1
 ROWS = [(1., None, "        "), (2., -2., "ab,c    "), (3., 3., "éx      ")]
 # Current conversion limits. Check that these fail with actionable diagnostics.
 LIMITS = {
-    "boolassign": ("y=(x<0); z=(x=.);", "SEM-ASSIGN"),
     "bounds": ("y=(0<=x<=2);", "SEM-EXPRESSION"),
     "hugearray": ("array a[1000000];", "SEM-ARRAY"),
     "hugerange": ("array a[*] v1-v1000000;", "SEM-ARRAY"),
@@ -90,22 +89,30 @@ CASES = {
 MODES = ("strict", "idiomatic")
 
 
-def generate(root):
+def programs(mode):
+    # Idiomatic assignments convert predicates to SAS numbers. Missing x
+    # compares below zero and equals an ordinary missing value.
+    expected = "SEM-ASSIGN" if mode == "strict" else [(1, 1), (1, 0), (0, 0)]
+    return CASES | LIMITS | {"boolassign": ("y=(x<0); z=(x=.);", expected)}
+
+
+def generate(root, standalone=False):
     root.mkdir(parents=True, exist_ok=True)
     schema = root / "seed.csv"
     schema.write_text(SCHEMA)
     errors = []
-    for name, (body, expected) in (CASES | LIMITS).items():
-        source = root / (name + ".sas")
-        source.write_text(body if body.startswith(("proc ", "data ")) else f"data {name}; set seed; {body} run;")
-        for mode in MODES:
+    flags = ["--standalone"] if standalone else []
+    for mode in MODES:
+        for name, (body, expected) in programs(mode).items():
+            source = root / (name + ".sas")
+            source.write_text(body if body.startswith(("proc ", "data ")) else f"data {name}; set seed; {body} run;")
             job = root / f"{name}_{mode}.py"
             job.unlink(missing_ok=True)
             result = subprocess.run(["lua", "cli/sas2pyspark", "-i", source, "-s", schema,
-                                     "-t", "pyspark", "--spark-profile", "generic",
+                                     "-t", "pyspark", "--spark-profile", "generic", *flags,
                                      "--spark-fidelity", mode, "--yearcutoff", "1950", "-o", job],
                                     capture_output=True, text=True, timeout=15)
-            if name in LIMITS:
+            if isinstance(expected, str):
                 if result.returncode != 1 or expected not in result.stderr or job.exists():
                     errors.append((job.name, "expected " + expected, result.stderr))
                 continue
@@ -121,7 +128,8 @@ def generate(root):
 
 def execute(root, warehouse):
     from pyspark.sql import SparkSession
-    from sas_runtime import functions as sas
+    # The direct probes should use the same runtime as the generated jobs.
+    sas = runpy.run_path(str(root / "regex_idiomatic.py"))["SAS"]
     spark = (SparkSession.builder.master("local[2]").appName("SAS review")
              .config("spark.sql.catalogImplementation", "in-memory")
              .config("spark.sql.warehouse.dir", warehouse.as_uri())
@@ -137,7 +145,9 @@ def execute(root, warehouse):
         for mode in MODES:
             spark.sql(f"CREATE DATABASE review_{mode}")
             spark.catalog.setCurrentDatabase(f"review_{mode}")
-            for name, (_, expected) in CASES.items():
+            for name, (_, expected) in programs(mode).items():
+                if isinstance(expected, str):
+                    continue
                 job = root / f"{name}_{mode}.py"
                 if not job.exists():
                     errors.append((job.name, "no generated file"))
@@ -178,9 +188,12 @@ if __name__ == "__main__":
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--generate", type=Path)
     group.add_argument("--jobs", type=Path)
+    parser.add_argument("--standalone", action="store_true", help="Embed the runtime during generation")
     args = parser.parse_args()
+    if args.standalone and not args.generate:
+        parser.error("--standalone is a generation option")
     with TemporaryDirectory() as tmp:
-        failures = generate(args.generate) if args.generate else execute(args.jobs, Path(tmp))
+        failures = generate(args.generate, args.standalone) if args.generate else execute(args.jobs, Path(tmp))
     for failure in failures:
         print("FAIL", failure)
     print(len(failures), "failures")

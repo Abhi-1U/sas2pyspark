@@ -67,17 +67,32 @@ def insert(spark, dataset, rows, txn_id):
     return spark.table(name)
 
 
+def _delta_table(spark, name):
+    """Resolve the table and indicate when its methods need JVM Columns."""
+    try:
+        from delta.tables import DeltaTable
+    except ModuleNotFoundError as error:
+        if error.name != "delta":
+            raise
+        # Some Spark installations provide only the Delta JARs.
+        return spark._jvm.io.delta.tables.DeltaTable.forName(spark._jsparkSession, name), True
+    return DeltaTable.forName(spark, name), False
+
+
 def update(spark, dataset, condition, assignments):
-    from delta.tables import DeltaTable
     name = _name(dataset)
-    DeltaTable.forName(spark, name).update(condition=condition, set=assignments)
+    table, jvm = _delta_table(spark, name)
+    if jvm:
+        condition = condition._jc
+        assignments = {key: value._jc for key, value in assignments.items()}
+    table.update(condition, assignments)
     return spark.table(name)
 
 
 def delete(spark, dataset, condition):
-    from delta.tables import DeltaTable
     name = _name(dataset)
-    DeltaTable.forName(spark, name).delete(condition)
+    table, jvm = _delta_table(spark, name)
+    table.delete(condition._jc if jvm else condition)
     return spark.table(name)
 
 

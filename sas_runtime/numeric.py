@@ -26,6 +26,7 @@ import math
 import struct
 import sys
 
+from ._mpmath import airy, beta, dairy, digamma, lbeta, trigamma
 from ._scalar import scalar
 
 
@@ -140,46 +141,6 @@ def gamma(value):
 @scalar()
 def lgamma(value):
     return math.lgamma(value)
-
-
-@scalar()
-def digamma(value):
-    import mpmath
-    return mpmath.digamma(value)
-
-
-@scalar()
-def trigamma(value):
-    import mpmath
-    return mpmath.polygamma(1, value)
-
-
-@scalar()
-def beta(left, right):
-    if min(left, right) <= 0:
-        return None
-    import mpmath
-    return mpmath.beta(left, right)
-
-
-@scalar()
-def lbeta(left, right):
-    if min(left, right) <= 0:
-        return None
-    import mpmath
-    return mpmath.log(mpmath.beta(left, right))
-
-
-@scalar()
-def airy(value):
-    import mpmath
-    return mpmath.airyai(value)
-
-
-@scalar()
-def dairy(value):
-    import mpmath
-    return mpmath.airyai(value, derivative=1)
 
 
 @scalar()

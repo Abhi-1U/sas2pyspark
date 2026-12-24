@@ -383,6 +383,7 @@ local function runtime_supported(ctx,name)
     dialect=='spark' and spark_runtime.native[name] and name~='SUBSTR')
 end
 
+local mpmath_functions={AIRY=true,BETA=true,DAIRY=true,DIGAMMA=true,LBETA=true,TRIGAMMA=true}
 local function runtime_scalar_function(node,name,arguments,resolve,ctx,in_sql)
   if name=='VNAME' or name=='VLABEL' or name=='VVALUE' then
     if #arguments~=1 then reject(node,'FUNC-ARITY',name..' requires one variable') end
@@ -411,6 +412,21 @@ local function runtime_scalar_function(node,name,arguments,resolve,ctx,in_sql)
   end
   local result=spark_runtime.resolve(node,name,arguments,resolve,reject)
   local args=result.args
+  if ctx.options.standalone and mpmath_functions[name] then
+    ctx.mpmath_warnings=ctx.mpmath_warnings or {}
+    if not ctx.mpmath_warnings[name] then
+      local message=name..' requires mpmath. Standalone jobs return numeric NULL for this function.'
+      ctx.report({code='SEM-STANDALONE-MPMATH',severity='warning',span=node.span,message=message})
+      ctx.mpmath_warnings[name]=message
+    end
+    local missing=sql_missing(numeric,node)
+    if in_sql then
+      -- Keep the SQL inputs visible to grouping and remerge analysis.
+      -- AIRY(SUM(x)) must still produce one row, even for an empty input.
+      for _,arg in ipairs(args) do missing=binary(node,'*',missing,arg,true) end
+    end
+    return missing
+  end
   local first=args[1]
   if name=='MOD' or name=='MODZ' then
     local function exact(arg)
@@ -4029,6 +4045,7 @@ function M.analyze(ast,context)
     ctx.external_inputs=ctx.options.spark_native_inputs and {} or nil
     ctx.step=node
     ctx.drop_warnings={}
+    ctx.mpmath_warnings=nil
     ctx.blocked_by=nil
     local ok,step,target,cols,outputs=pcall(build,node,ctx)
     ctx.queue_call=nil
@@ -4047,6 +4064,12 @@ function M.analyze(ast,context)
     if #ctx.drop_warnings>0 then
       step.warnings=step.warnings or {}
       step.warnings['SEM-PROJECTION']=table.concat(ctx.drop_warnings,'. ')
+    end
+    if ctx.mpmath_warnings then
+      local messages={}
+      for _,message in pairs(ctx.mpmath_warnings) do messages[#messages+1]=message end
+      step.warnings=step.warnings or {}
+      step.warnings['SEM-STANDALONE-MPMATH']=messages
     end
     local function remove(key)
       ctx.outputs[key],ctx.observation_orders[key],ctx.removed[key]=nil,nil,true
