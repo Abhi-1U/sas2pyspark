@@ -66,6 +66,8 @@ Usage: sas2pyspark --input program.sas --schema schema.csv --target pyspark --ou
       --spark-window-strategy MODE  auto, single or distributed for global counters and ranks
                                  auto considers input size and distinct values for PROC RANK
       --spark-lazy-work          Keep WORK local and write permanent datasets to Delta
+      --table-revision-generator Stage final Delta tables in one revision for separate approval
+                                 Implies --spark-lazy-work and requires the installed runtime
       --spark-persist-reused     Cache expensive frames reused by multiple lazy Delta writes
       --spark-work-format MODE   native (default, trim returned strings) or sas (retain padding)
       --spark-temporal-mode MODE sas (default) or native Spark DATE/TIMESTAMP expressions
@@ -139,6 +141,8 @@ local function parse_args()
       options.fail_on_incomplete=true
     elseif arg[i] == '--spark-lazy-work' then
       options.spark_lazy_work=true
+    elseif arg[i] == '--table-revision-generator' then
+      options.table_revision_generator=true
     elseif arg[i] == '--spark-persist-reused' then
       options.spark_persist_reused=true
     elseif arg[i] == '--spark-step-functions' then
@@ -165,7 +169,7 @@ local function parse_args()
       'spark_fidelity', 'spark_rounding', 'spark_arithmetic', 'spark_write_order', 'spark_row_number',
       'spark_schema', 'spark_profile', 'spark_table_provider', 'spark_loop_strategy', 'spark_code_style', 'spark_stage_run_id', 'spark_output_policy',
       'spark_native_inputs','spark_lazy_work','spark_work_format','spark_temporal_mode','spark_timestamp_mode','spark_step_functions',
-      'spark_window_strategy','spark_persist_reused',
+      'spark_window_strategy','spark_persist_reused','table_revision_generator',
       'retain_macros','standalone','fail_on_incomplete','allow_incomplete','collapse'}) do
       if options[key]~=nil then fail('--actual-schema cannot be combined with compilation options') end
     end
@@ -193,6 +197,18 @@ local function parse_args()
     end
   end
   local python_job=options.target=='pyspark' and (not options.output_format or python_format)
+  if options.table_revision_generator then
+    if not python_job or options.standalone then
+      fail('--table-revision-generator requires non-standalone PySpark Python or notebook output')
+    end
+    if options.spark_profile and options.spark_profile~='minio-delta' then
+      fail('--table-revision-generator requires the minio-delta profile')
+    end
+    if options.spark_fidelity=='strict' or options.spark_code_style=='raw' then
+      fail('--table-revision-generator requires idiomatic PySpark and clean output')
+    end
+    options.spark_lazy_work=true
+  end
   if options.standalone and not python_job then fail('--standalone requires PySpark Python output') end
   if options.fail_on_incomplete and not python_job then fail('--fail-on-incomplete requires PySpark Python output') end
   if options.allow_incomplete then
@@ -514,6 +530,12 @@ local function includes(options)
   end
 end
 
+local function pipeline_name(path)
+  local name=path:match('[^/\\]+$'):lower():gsub('%.sas$',''):gsub('[^a-z0-9_]+','_')
+  if not name:find('[a-z0-9]') then return nil end
+  return name:match('^%d') and 'job_'..name or name
+end
+
 local function run(options)
   local compiler = load_compiler(options.compiler_root)
   local parse_schema = require('sas2pyspark.schema_csv').parse
@@ -560,6 +582,8 @@ local function run(options)
     allow_incomplete = options.allow_incomplete,
     spark_native_inputs = options.spark_native_inputs,
     spark_lazy_work = options.spark_lazy_work,
+    table_revision_generator = options.table_revision_generator,
+    revision_pipeline = options.table_revision_generator and pipeline_name(options.input) or nil,
     spark_work_format = options.spark_work_format,
     spark_temporal_mode = options.spark_temporal_mode,
     spark_timestamp_mode = options.spark_timestamp_mode,

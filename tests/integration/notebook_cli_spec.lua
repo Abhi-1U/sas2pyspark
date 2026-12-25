@@ -43,6 +43,30 @@ local function cli(...)
 end
 
 describe('Interactive notebook CLI',function()
+  it('enables revision generation only for non-standalone PySpark Delta jobs',function()
+    for _,extra in ipairs{{'--standalone'},{'--output-format','sql'},{'--spark-profile','minio-hive'},
+      {'--spark-fidelity','strict'},{'--spark-code-style','raw'}} do
+      local status,out,err=cli('-i','demo.sas','-o','-','-t','pyspark','--table-revision-generator',
+        table.unpack(extra))
+      assert.equals(2,status)
+      assert.equals('',out)
+      assert.matches('--table-revision-generator requires',err,1,true)
+    end
+    local input=os.tmpname()
+    local source=assert(io.open(input,'wb'))
+    source:write('data metrics.events; value=1; run;')
+    source:close()
+    local path=input..'-Sales Summary.SAS'
+    assert(os.rename(input,path))
+    local status,out,err=cli('-i',path,'-o','-','-t','pyspark','--table-revision-generator')
+    os.remove(path)
+    assert.equals(0,status,err)
+    assert.matches('pipeline="[a-z_][a-z0-9_]*_sales_summary"',out)
+    assert.matches('io.stage(df_metrics_events, "metrics.events")',out,1,true)
+    assert.matches('parser.add_argument("--reporting-period", required=True',out,1,true)
+    assert.is_nil(out:find('--outputs',1,true))
+  end)
+
   it('requires the PySpark target and respects Python-only option validation',function()
     for _,target in ipairs{'spark','postgres'} do
       local status,out,err=cli('-i','demo.sas','-o','-','-t',target,'--output-format','ipynb')

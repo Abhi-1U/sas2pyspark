@@ -440,7 +440,7 @@ function M.output_call(profile,frame,name,macros,work_update,tables,defer_write,
       return assignment
     end
     if dynamic then state.dynamic=true end
-    return assignment..'\n'..M.call('io.write',date_arguments({var,args[2]},tables,key))
+    return assignment..'\n'..M.call(state.revision and 'io.stage' or 'io.write',date_arguments({var,args[2]},tables,key))
   end
   if profile=='minio-delta' then
     args[3]='mode="replace"'
@@ -565,8 +565,28 @@ local function work_results(lazy)
   return results
 end
 
+local function revision_job(lazy)
+  local expected={}
+  for _,output in ipairs(lazy.revision.outputs) do
+    local key=schema_key(table.concat(output.name_parts,'.'))
+    local fields={}
+    for _,column in ipairs(output.columns) do
+      fields[#fields+1]='('..M.literal(column.name)..', '..M.literal(column.spark_type:lower())..')'
+    end
+    local text=table.concat(fields,', ')
+    if #key+#text>65 then text='\n'..indent(table.concat(fields,',\n')..',',4)..'\n' end
+    expected[#expected+1]=M.literal(key)..': ['..text..'],'
+  end
+  local init=M.call('RevisionJob',{'spark','inputs=inputs','partitions=partitions',
+    'schema='..(lazy.schema and M.literal(lazy.schema) or 'None'),'pipeline=pipeline',
+    'reporting_period=reporting_period','environment=environment','run_type=run_type','reason=reason',
+    'expected={\n'..indent(table.concat(expected,'\n'),4)..'\n}'})
+  return indent('io = '..init,4)
+end
+
 function M.emit(steps,clean,runtime,profile,macros,helpers,functions,patterns,temporary_views,native_columns,has_export,has_mutations,standalone_warnings)
   local lazy=macros and macros.lazy_work
+  local revision=lazy and lazy.revision
   local deployment=profile=='minio-hive' or profile=='minio-delta'
   local delta=profile=='minio-delta'
   local lines={'from pyspark.sql import functions as F', '', '',
@@ -574,6 +594,10 @@ function M.emit(steps,clean,runtime,profile,macros,helpers,functions,patterns,te
     '    queries = []'}
   local parameters=macros and require('sas2pyspark.transpilers.macro_parameters').describe(macros) or {}
   local defaults,signature,checks,dependent={},{},{},{}
+  if revision then
+    signature={'pipeline='..(revision.pipeline and M.literal(revision.pipeline) or 'None'),
+      'reporting_period=None','environment="prod"','run_type="scheduled"','reason=None'}
+  end
   local needs_calendar,optional=false,false
   local active={}
   for _,parameter in ipairs(parameters) do active[parameter.name]=parameter end
@@ -674,13 +698,16 @@ function M.emit(steps,clean,runtime,profile,macros,helpers,functions,patterns,te
   if macros and macros.lets then block=table.concat(defaults,'\n')..'\n\n\n' end
   if (clean or macros and macros.lets) and #defaults>0 then block='# %% SAS macro defaults\n'..block end
   if lazy then
+    local io_import=revision and 'from sas_runtime.revisions import RevisionJob' or 'from sas_runtime.session import JobIO'
+    local doc=revision and '    """Submit a private revision and return (work, query_results, revision)."""'
+      or '    """Build lazy WORK DataFrames and return (work, query_results)."""'
+    local init=revision and revision_job(lazy) or '    io = JobIO(spark, inputs, outputs, partitions'..
+      (lazy.schema and ', schema='..M.literal(lazy.schema) or '')..')'
     lines={([=[from pyspark.sql import Window, functions as F
 from sas_runtime import create_delta_session as create_session
 from sas_runtime import functions as SAS
-from sas_runtime.session import JobIO]=])..(block~='' and '\n\n'..block:gsub('\n+$','') or ''),
-      '', '', '    """Build lazy WORK DataFrames and return (work, query_results)."""',
-      '    io = JobIO(spark, inputs, outputs, partitions'..
-        (lazy.schema and ', schema='..M.literal(lazy.schema) or '')..')', '    queries = []'}
+]=])..io_import..(block~='' and '\n\n'..block:gsub('\n+$','') or ''),
+      '', '', doc, init, '    queries = []'}
   elseif not deployment then
     lines[2]=block~='' and '\n'..block:gsub('\n+$','') or ''
   else
@@ -783,7 +810,7 @@ def create_session() -> SparkSession:
     end
   end
   if lazy then
-    local args='spark, inputs=None, outputs=None, partitions=None'
+    local args=revision and 'spark, inputs=None, partitions=None' or 'spark, inputs=None, outputs=None, partitions=None'
     if #signature>0 then args='\n    '..args..',\n    *,\n    '..table.concat(signature,',\n    ')..',\n' end
     lines[3]='def run('..args..'):'
   end
@@ -867,10 +894,11 @@ def create_session() -> SparkSession:
     for _,line in ipairs(step) do lines[#lines+1]=indent(line,depth) end
   end
   if lazy then
+    if revision then lines[#lines+1]='\n'..indent('revision = io.submit()',depth) end
     local results=work_results(lazy)
     local items=table.concat(results,', ')
     if #items>70 then items='\n'..indent(table.concat(results,',\n')..',',8)..'\n    ' end
-    lines[#lines+1]='    return {'..items..'}, queries'
+    lines[#lines+1]='    return {'..items..'}, queries'..(revision and ', revision' or '')
   else
     lines[#lines+1]='    return queries'
   end
@@ -888,7 +916,16 @@ def create_session() -> SparkSession:
       lines[#lines+1]='    parser = argparse.ArgumentParser(description="Run the generated SAS job"'..note..')'
       if lazy then
         lines[#lines+1]='    parser.add_argument("--inputs", type=json.loads, help="JSON mapping of SAS inputs to Delta tables")'
-        lines[#lines+1]='    parser.add_argument("--outputs", type=json.loads, help="JSON mapping of permanent outputs to Delta tables")'
+        if revision then
+          local pipeline=revision.pipeline and 'default=argparse.SUPPRESS' or 'required=True'
+          lines[#lines+1]='    parser.add_argument("--pipeline", '..pipeline..', help="Pipeline identifier")'
+          lines[#lines+1]='    parser.add_argument("--reporting-period", required=True, metavar="YYYYMM")'
+          lines[#lines+1]='    parser.add_argument("--environment", choices=["prod", "test"], default="prod")'
+          lines[#lines+1]='    parser.add_argument("--run-type", choices=["scheduled", "correction", "feature-test"], default="scheduled")'
+          lines[#lines+1]='    parser.add_argument("--reason", help="Reason for the new revision")'
+        else
+          lines[#lines+1]='    parser.add_argument("--outputs", type=json.loads, help="JSON mapping of permanent outputs to Delta tables")'
+        end
       end
       if append then
         lines[#lines+1]='    parser.add_argument("--append-run-id", required=True, help="Reuse the same ID on retry")'
@@ -905,7 +942,12 @@ def create_session() -> SparkSession:
     end
     lines[#lines+1]='    session = create_session()'
     lines[#lines+1]='    try:'
-    lines[#lines+1]='        run('..arguments..')'
+    if revision then
+      lines[#lines+1]='        _, _, revision = run('..arguments..')'
+      lines[#lines+1]='        print("Submitted revision", revision)'
+    else
+      lines[#lines+1]='        run('..arguments..')'
+    end
     lines[#lines+1]='    finally:'
     lines[#lines+1]='        session.stop()'
   end

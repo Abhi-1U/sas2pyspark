@@ -137,3 +137,53 @@ data result; set sorted; run;
     assert.is_nil(code:find('df_totals.persist()',1,true))
   end)
 end)
+
+describe('Delta table revision generation',function()
+  it('submits only final permanent schemas after staging all outputs within cache scope',function()
+    local source=[[
+      proc sql; create table totals as select sku,sum(price) as total from items group by sku; quit;
+      data mart.summary; set totals; run;
+      data mart.summary; set mart.summary; posted="01jan2026"d; format posted date9.; run;
+      data mart.detail; set totals; run;
+    ]]
+    local opts={spark_persist_reused=true}
+    local direct=generate(source,opts)
+    assert.is_nil(direct:find('RevisionJob',1,true))
+    assert.equals(2,select(2,direct:gsub('io%.write%(','')))
+    opts.table_revision_generator=true
+    opts.revision_pipeline='stock'
+    local code=generate(source,opts)
+    assert.matches('from sas_runtime.revisions import RevisionJob',code,1,true)
+    assert.matches('pipeline="stock"',code,1,true)
+    assert.matches('"mart.summary":[("sku","double"),("total","double"),("posted","date")',
+      code:gsub('%s+',''),1,true)
+    assert.is_nil(code:find('"work.totals":',1,true))
+    assert.is_nil(code:find('io.write(',1,true))
+    assert.equals(2,select(2,code:gsub('io%.stage%(','')))
+    local start=assert(code:find('io.stage(df_mart_summary, "mart.summary", "posted")',1,true))
+    local last=assert(code:find('io.stage(df_mart_detail, "mart.detail")',start,true))
+    assert.matches('\n        revision = io.submit()\n    return ',code,last,true)
+    assert.matches('}, queries, revision',code,1,true)
+  end)
+
+  it('rejects incomplete revisions, member collisions and untracked writes',function()
+    for _,source in ipairs{
+      'data scratch; x=1; run;',
+      'data temp.scratch; x=1; run; data mart.events; set temp.scratch; run;',
+      'data sales.events; x=1; run; data finance.EVENTS; x=2; run;',
+      'data mart.events; x=1; run; proc sql; drop table mart.events; quit;',
+      'data scratch; x=1; run; proc append base=mart.events data=scratch; run;',
+      'data mart.events; x=1; run; proc export data=mart.events outfile="events.csv" dbms=csv replace; run;',
+      '%let name=events; data mart.&name.; x=1; run;',
+      '%audit(); data mart.events; x=1; run;',
+    } do
+      local result=compiler.transpile(source,{dialect='pyspark',table_revision_generator=true,retain_macros=true})
+      assert.is_false(result.ok,source)
+      local denied=false
+      for _,issue in ipairs(result.diagnostics) do
+        if issue.code=='DELTA-REVISION' then denied=true end
+      end
+      assert.is_true(denied,source)
+    end
+  end)
+end)

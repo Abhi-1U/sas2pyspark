@@ -72,6 +72,8 @@
 ---@field spark_temporal_mode? 'native'|'sas' @Use Spark DATE/TIMESTAMP expressions or SAS numeric units (default).
 ---@field spark_timestamp_mode? 'ltz'|'ntz' @For native datetimes use session-local instants (default) or timezone-free clock fields.
 ---@field spark_step_functions? boolean @Extract eligible Delta transformations into functions instead of inline blocks.
+---@field table_revision_generator? boolean @Collect the final permanent outputs into a revision for independent approval.
+---@field revision_pipeline? string @Default pipeline identifier for generated jobs.
 ---@field spark_native_inputs? boolean @Enforce declared input columns and trust physical types.
 ---@field retain_macros? boolean @Include executed %LET values in Python output.
 ---@field batch_date? string @Pin the calendar date for macro expansion (YYYY-MM-DD).
@@ -137,6 +139,7 @@ local OPTION_KEYS = {
   spark_schema=true, spark_fidelity=true, spark_rounding=true, spark_arithmetic=true, spark_write_order=true, spark_row_number=true,
   spark_native_inputs=true, spark_lazy_work=true, retain_macros=true, spark_datalines_uri=true, standalone=true,
   spark_window_strategy=true, spark_persist_reused=true, spark_notebook=true,
+  table_revision_generator=true, revision_pipeline=true,
   spark_work_format=true, spark_step_functions=true, spark_temporal_mode=true, spark_timestamp_mode=true,
   spark_stage_run_id=true, spark_output_policy=true, fail_on_incomplete=true, allow_incomplete=true,
 }
@@ -209,6 +212,15 @@ local function normalize(base, overrides)
       assert(options.spark_fidelity=='idiomatic','spark_temporal_mode native requires idiomatic PySpark')
     end
   end
+  if options.table_revision_generator then
+    assert(options.table_revision_generator==true and options.dialect=='pyspark' and not options.standalone
+      and (not options.spark_profile or options.spark_profile=='minio-delta') and not options.spark_output_policy,
+      'table_revision_generator requires non-standalone PySpark with the minio-delta profile')
+    options.spark_lazy_work=true
+  end
+  assert(options.revision_pipeline==nil or options.table_revision_generator and
+    type(options.revision_pipeline)=='string' and options.revision_pipeline:match('^[a-z_][a-z0-9_]*$'),
+    'revision_pipeline requires table_revision_generator and a lowercase pipeline identifier')
   assert(options.spark_work_format==nil or options.spark_lazy_work and
     (options.spark_work_format=='native' or options.spark_work_format=='sas'),
     'spark_work_format requires spark_lazy_work and native or sas')

@@ -73,6 +73,40 @@ def generate(*flags, source=PROGRAM, output="ipynb"):
 
 
 class TestNotebookSteps(unittest.TestCase):
+    def test_revision_submission_is_explicit_and_separate_from_approval(self):
+        source = PROGRAM + """data reports.changes; set summary; run;
+data reports.changes; set reports.changes; adjusted=weight*2; run;
+data reports.outlook; set summary; next=weight+1; run;"""
+        direct = generate(source=source)
+        self.assertIn("Review table writes", direct[0]["source"])
+        self.assertEqual(sum("io.write(" in c["source"] for c in direct), 2)
+        self.assertFalse(any("revision" in c["source"] for c in direct))
+        for extra in ([], ["--spark-persist-reused"]):
+            with self.subTest(extra=extra):
+                cells = generate("--table-revision-generator", *extra, source=source)
+                self.assertIn("separate approval", cells[0]["source"])
+                self.assertIn("reports.changes", cells[0]["source"])
+                self.assertNotIn("Rerunning write cells", cells[0]["source"])
+                params, = [c["source"] for c in cells if c["metadata"].get("tags") == ["parameters"]]
+                self.assertIn("reporting_period = None", params)
+                self.assertIn("feature-test", params)
+                self.assertNotIn("outputs =", params)
+                code = [c["source"] for c in cells if c["cell_type"] == "code"]
+                self.assertFalse(any("io.write(" in text or "approve_revision" in text for text in code))
+                queued = [text for text in code if "io.stage(" in text]
+                self.assertEqual(len(queued), 2)
+                self.assertIn('io.stage(df_reports_changes, "reports.changes")', queued[0])
+                self.assertIn('io.stage(df_reports_outlook, "reports.outlook")', queued[1])
+                submit, = [c for c in cells if c["metadata"].get("sas_role") == "submit"]
+                self.assertNotIn("sas_step_id", submit["metadata"])
+                self.assertEqual(submit["source"], code[-2])
+                self.assertIn("revision = io.submit()", code[-2])
+                self.assertEqual("with _release_on_failure()" in code[-2], bool(extra))
+                self.assertEqual("_sas_cache.close()" in code[-1], bool(extra))
+                result = next(n for n in ast.parse(code[-1]).body if isinstance(n, ast.Assign))
+                self.assertIsInstance(result.value, ast.Dict)
+                self.assertIn("revision", code[-1])
+
     def test_inline_steps_keep_the_same_lineage_and_versions(self):
         for extra in ([], ["--standalone"]):
             with self.subTest(extra=extra):

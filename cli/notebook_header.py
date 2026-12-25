@@ -73,6 +73,7 @@ _DESCRIPTIONS = {
     "spark-window-strategy=single": "Use one partition for global counters and ranks.",
     "spark-window-strategy=distributed": "Use range partitions and offsets for eligible global counters and ranks.",
     "spark-lazy-work": "Keep WORK as DataFrames and publish permanent outputs to Delta.",
+    "table-revision-generator": "Stage the permanent outputs together in a new Delta schema for separate approval.",
     "spark-persist-reused": "Cache costly DataFrames shared by multiple writes.",
     "spark-work-format": "Control padding in the returned WORK DataFrames.",
     "spark-temporal-mode=sas": "Calculate with numeric SAS dates and datetimes.",
@@ -114,7 +115,7 @@ def _code(value):
     return f"`{text}`"
 
 
-def _options(args):
+def _options(args, revisioned=False):
     rows = ["| Argument | Purpose |", "| --- | --- |"]
     i = 0
     while i < len(args):
@@ -130,6 +131,10 @@ def _options(args):
             value = _basename(value)
         argument = flag + (sep or " ") + value if value else flag
         purpose = _DESCRIPTIONS.get(f"{key}={value}") or _DESCRIPTIONS.get(key, "Compiler setting.")
+        if revisioned and key == "spark-lazy-work":
+            purpose = "Keep WORK as DataFrames and queue permanent outputs until submission."
+        if revisioned and key == "spark-schema":
+            purpose = "Map permanent library names to this logical schema before revisioning."
         rows.append(f"| {_code(argument)} | {purpose} |")
     return ("## Compiler options\n\nThese are the supplied arguments. File paths show the filename only.\n\n"
             + "\n".join(rows))
@@ -209,7 +214,7 @@ def _targets(source):
             elif isinstance(fn, ast.Name) and fn.id == "write_output":
                 index = 1
             elif (isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name)
-                  and fn.value.id in {"io", "sas"} and fn.attr in {"write", "append"}):
+                  and fn.value.id in {"io", "sas"} and fn.attr in {"write", "append", "stage"}):
                 index = 1
             else:
                 continue
@@ -224,12 +229,20 @@ def header(payload):
     notes = ["## Execution notes"]
     targets = dict.fromkeys(_targets(payload["source"]))
     names = ", ".join(_code(name) for name in targets if name)
-    if names:
+    revisioned = options.get("table_revision_generator")
+    if revisioned:
+        notes.append("Set `reporting_period` in **Job parameters** to a `YYYYMM` string before **Run All**. "
+                     "After changing inputs or transformations, run the full notebook again.")
+        notes.append(f"**Revision outputs**  {names}. The queue cells register DataFrames. "
+                     "The submission cell writes them to a new schema. "
+                     "Production revisions need separate approval. Test revisions cannot be approved.")
+    elif names:
         notes.append(f"**Review table writes before running.** This job targets {names}. "
                      "Rerunning write cells can change existing data.")
     if None in targets:
         notes.append("Some write destinations depend on runtime parameters. Check them before running.")
-    notes.append("Run the cells in order with **Run All**. After editing a cell, rerun the cells that depend on it.")
+    if not revisioned:
+        notes.append("Run the cells in order with **Run All**. After editing a cell, rerun the cells that depend on it.")
     if options.get("spark_lazy_work"):
         notes.append("WORK datasets remain available as DataFrames. Spark can recompute them when you inspect them.")
     if "with ExitStack() as _sas_cache:" in payload["source"]:
@@ -242,4 +255,4 @@ def header(payload):
                   ("temporal", "Dates and times"))
         effective = " · ".join(f"{label} {_code(settings[k])}" for k, label in labels if k in settings)
         notes.append("**Effective compiler settings**  \n" + effective)
-    return [title + "\n\n" + "\n\n".join(notes), _options(payload["args"]), _diagnostics(payload)]
+    return [title + "\n\n" + "\n\n".join(notes), _options(payload["args"], revisioned), _diagnostics(payload)]

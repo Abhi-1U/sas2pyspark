@@ -1043,6 +1043,107 @@ and permanent writes trim trailing spaces, preserve leading spaces and map
 all-blank strings to null. Compile with `--spark-work-format sas` to inspect
 the original WORK padding. This option leaves the permanent output unchanged.
 
+#### Versioned Delta outputs and separate approval
+
+Use `--table-revision-generator` to submit all final permanent outputs together
+for review. This opt-in flag implies lazy WORK and requires non-standalone
+PySpark Python or notebook output with the Delta runtime. It leaves the
+source SAS and logical schema unchanged. Without it, the normal write policy
+and two-value return signature stay in effect.
+
+```bash
+lua cli/sas2pyspark --target pyspark --table-revision-generator \
+  --input sales.sas --schema sales.csv --output sales.py
+
+spark-submit sales.py --reporting-period 202601
+spark-submit sales.py --reporting-period 202601 --run-type correction \
+  --reason "Updated product mapping"
+spark-submit sales.py --reporting-period 202601 --environment test --run-type feature-test
+spark-submit sales.py --reporting-period 202602
+```
+
+Use a shared persistent metastore and warehouse for separate jobs, approvers
+and readers. Configure the same Delta extensions, dependencies and storage
+credentials for each session. The default runtime can use
+`SAS_RUNTIME_METASTORE_URI` and `SAS_RUNTIME_WAREHOUSE`. A local Spark
+in-memory catalog cannot persist table registrations across applications.
+
+The generated job takes a reporting period as a six-digit `YYYYMM` string.
+This labels the release. It does not filter or change the SAS calculations.
+The pipeline defaults to the normalized SAS filename. Set `--pipeline`
+explicitly to distinguish same-named programs or to keep an identity across
+renames. Use a stable identifier containing letters, digits and underscores,
+starting with a letter or underscore. The runtime lowercases it. The Lua API
+accepts `table_revision_generator=true` and an optional `revision_pipeline`.
+Supply the pipeline at execution when no usable default exists.
+
+In Python, use `work, queries, revision = run(spark, reporting_period="202601")`.
+In a notebook, set the reporting month in **Job parameters**, then run all
+cells. Change the parameters and run the whole notebook again for another
+attempt. Each queue cell registers a lazy final DataFrame. Submission
+materializes the complete set once, checks the stored columns and types, and
+returns a schema name such as `sales_prod_202601_r001`. WORK stays local.
+Revisions use a fresh schema per attempt with the original table member names.
+The flag disables the ordinary `outputs` override. It rejects variable output
+names, colliding members, jobs without permanent outputs, mutations, APPEND
+and file exports. Ordinary supported same-job DATA step replacements still
+publish only their final versions.
+
+The job never approves itself. Run the following in a separate authorized
+review session after checking the submitted tables and business totals.
+
+```python
+from sas_runtime.revisions import approve_revision, revision_history
+
+revision_history(spark, "sales").orderBy("reporting_period", "revision").show()
+approve_revision(spark, "sales_prod_202601_r001", approved_by="reviewer-id")
+```
+
+For a correction, supply a non-empty reason and review the new release
+separately. A feature test requires `environment="test"`. All test releases
+are ineligible for approval. Submission checks data materialization and
+schema compatibility with the compiled manifest. Business-specific sign-off
+belongs to the reviewer. Approval rechecks the recorded Delta table IDs,
+versions and schemas before recording one approval for the whole set.
+
+Resolve once at the start of a report and use that name for every read.
+This keeps all reads on the same release if a newer one is approved mid-report.
+
+```python
+from sas_runtime.revisions import resolve_revision
+
+current = resolve_revision(spark, "sales")
+orders = spark.table(f"{current}.orders")
+totals = spark.table(f"{current}.totals")
+january = resolve_revision(spark, "sales", reporting_period="202601")
+original = resolve_revision(spark, "sales", reporting_period="202601", revision=1)
+```
+
+The resolver chooses the highest approved production period, then the highest
+approved revision within it. A backdated correction cannot displace a newer
+month. A requested historical revision must have been approved. No match
+raises `LookupError`. Existing direct reads of the original logical schema
+are not redirected. Consumers must adopt the resolver.
+
+**Control tables and operation.** `sas_control.publication_registry` records
+the attempt ID, namespace, period, run type, reason, time, submission state
+and output metadata. `sas_control.publication_approvals` records approval
+events. Use `revision_history` for the effective statuses PENDING, TEST,
+FAILED, APPROVED and SUPERSEDED. Both tables are created on first use.
+An exclusive schema creation reserves each number. Failed materializations
+can leave a partial, unapproved schema. A hard-stop can leave an unregistered
+schema. Retries reserve fresh names, so revision numbers can have gaps.
+Failures before submission create no output schema.
+
+Restrict approval-table writes to authorized approvers. The `approved_by`
+argument is an audit label. Authentication and authorization come from the
+catalog and storage permissions. Restrict writes to completed schemas and
+direct access to unapproved data. Readers use the current contents of the
+selected schema, so it must remain immutable. Retain historical releases
+needed by readers. Use a shared catalog with exclusive schema creation and
+a supported Delta write coordinator, or serialize writers to the shared
+control tables.
+
 #### Native dates and timestamps
 
 Use `--spark-temporal-mode native` for Parquet or Delta jobs whose calendar

@@ -399,6 +399,32 @@ local function emit_python(steps,bundle,clean,profile,standalone_warnings,logica
     functions,bundle.runtime_patterns,bundle.temporary_views,bundle.native_columns,bundle.has_export,bundle.has_mutations,standalone_warnings)
 end
 
+local function revision_error(message,span)
+  return nil,{{code='DELTA-REVISION',severity='error',span=span,message=message}}
+end
+
+-- The final Delta manifest already accounts for in-place SAS steps and
+-- native dates. A single revision schema must have unique physical members.
+local function revision_targets(manifest)
+  local targets,members={},{}
+  for _,output in ipairs(manifest.tables) do
+    local name=dataset_key(table.concat(output.name_parts,'.'))
+    if name:match('^temp%.') then
+      return revision_error('TEMP is reserved for temporary data. Use WORK or --spark-schema to map TEMP to WORK')
+    end
+    if not name:match('^work%.') then
+      local member=output.name_parts[#output.name_parts]:lower()
+      if members[member] then
+        return revision_error('Revision targets '..members[member]..' and '..name..' share a table name')
+      end
+      members[member]=name
+      targets[#targets+1]=output
+    end
+  end
+  if #targets==0 then return revision_error('A revision requires at least one permanent output') end
+  return targets
+end
+
 function M.emit(ir, ctx)
   if not ir.validated or not ir.authoritative then
     return nil,{{code='SQL-IR',severity='error',message='Emission requires validated IR'}}
@@ -424,6 +450,11 @@ function M.emit(ir, ctx)
     end
   end
   local profile=ctx.options.spark_profile
+  local revision=ctx.options.table_revision_generator and {pipeline=ctx.options.revision_pipeline}
+  if revision then
+    if ir.macro_stubs then return revision_error('A revision cannot contain unimplemented macro calls') end
+    bundle.requires_python=true
+  end
   bundle.native_columns=ctx.options.native_columns
   bundle.step_functions=ctx.options.spark_step_functions
   if ctx.options.spark_notebook then
@@ -453,7 +484,7 @@ function M.emit(ir, ctx)
     bundle.macro_parameters=macro_parameters.new()
     bundle.macro_parameters.lets=ir.lets
     if ctx.options.spark_lazy_work then
-      bundle.macro_parameters.lazy_work={schema=ctx.options.spark_schema,used={},inputs={},outputs={},reads={},work={}}
+      bundle.macro_parameters.lazy_work={schema=ctx.options.spark_schema,used={},inputs={},outputs={},reads={},work={},revision=revision}
       -- Bind dataset versions independently of notebook or function layout.
       python.plan_versions(bundle.macro_parameters.lazy_work,ir)
     end
@@ -496,6 +527,17 @@ function M.emit(ir, ctx)
     local export=root and root.kind=='Procedure' and root.plan.kind=='export' and root.plan
     if export and not export.skipped then bundle.requires_python,bundle.has_export=true,true end
     local mutation=root and root.kind=='Procedure' and root.plan.kind=='mutation' and root.plan
+    if revision then
+      local op=root and (root.input or root)
+      if export or mutation or op and op.kind=='Procedure' and op.plan.kind=='append' then
+        return revision_error('Revision jobs do not support APPEND, table mutations or file exports',graph.origin.span)
+      end
+      for _,output in ipairs(graph.output_schemas or {}) do
+        if names and names.tables[output.name:lower()] then
+          return revision_error('Revision jobs require fixed output table names',graph.origin.span)
+        end
+      end
+    end
     if in_place or mutation then
       bundle.requires_python=true
       -- The macro pass records fixed spellings with a false sentinel.
@@ -1029,12 +1071,18 @@ function M.emit(ir, ctx)
     if temporal or lazy then
       bundle.output_manifest=spark_output.delta_manifest(bundle.output_manifest,ctx.options.spark_temporal_mode=='native',calendars.ntz(ctx))
     end
+    if revision then
+      local outputs,issues=revision_targets(bundle.output_manifest)
+      if not outputs then return nil,issues end
+      revision.outputs=outputs
+    end
     if lazy then
       if ctx.options.spark_work_format~='sas' then lazy.trim_work=bundle.output_manifest.tables end
     end
     local standalone=ctx.options.standalone and require('sas2pyspark.transpilers.standalone')
     bundle.python=emit_python(python_steps,bundle,clean,profile,standalone and standalone.warnings(ir),
       ir.logical_sorts,ctx.options.spark_notebook)
+    if revision and lazy.dynamic then return revision_error('Revision jobs require fixed output table names') end
     if bundle.analytical_imports then
       local imports={}
       for statement in pairs(bundle.analytical_imports) do imports[#imports+1]=statement end

@@ -140,6 +140,13 @@ def parameters(module):
     for arg, default in [*zip(positional, args.defaults), *zip(args.kwonlyargs, args.kw_defaults)]:
         if arg.arg == "append_run_id":
             editable.append("# Set a unique batch ID. Reuse that ID only when retrying the same batch.")
+        if arg.arg == "reporting_period":
+            editable.append('# Required. Replace None with the reporting month as a string, e.g. "202601".')
+        if arg.arg == "environment":
+            editable.extend([
+                '# For a production correction set run_type="correction" and provide a reason.',
+                '# For a feature test set environment="test" and run_type="feature-test".',
+            ])
         lines = bindings if arg.arg.startswith("sas_") else editable
         lines.append(f"{arg.arg} = {ast.unparse(default)}")
     return editable, bindings
@@ -206,7 +213,7 @@ def _release_on_failure():
 def is_write(node):
     if not isinstance(node, ast.Expr) or not isinstance(node.value, ast.Call):
         return False
-    return ast.unparse(node.value.func) in {"io.write", "sas.write", "write_output", "export_file"}
+    return ast.unparse(node.value.func) in {"io.write", "io.stage", "sas.write", "write_output", "export_file"}
 
 
 def step_cells(book, module, statements, start, stop, cached):
@@ -230,8 +237,9 @@ def step_cells(book, module, statements, start, stop, cached):
             begin += 1
         elif begin in writes:
             call = writes[begin].value
-            title = "Export file" if ast.unparse(call.func) == "export_file" else "Write table"
-            if title == "Write table" and len(call.args) >= 2:
+            name = ast.unparse(call.func)
+            title = {"export_file": "Export file", "io.stage": "Queue output"}.get(name, "Write table")
+            if name != "export_file" and len(call.args) >= 2:
                 title += " · " + _code(ast.unparse(call.args[1]).strip("'"))
             book.add("markdown", "#### " + title)
         # Keep the original indentation inside the notebook's cache guard.
@@ -251,6 +259,7 @@ def step_cells(book, module, statements, start, stop, cached):
 def render(payload):
     module = Module(payload["source"])
     book = Notebook(payload)
+    revisioned = payload["options"].get("table_revision_generator")
     body = module.run.body
     result = body[-1]
     if not isinstance(result, ast.Return):
@@ -268,6 +277,9 @@ def render(payload):
     book.add("markdown", options)
     book.add("markdown", diagnostics)
     bindings = setup(book, module)
+    if revisioned:
+        # A failed rerun must not show the previous submission as its result.
+        bindings.append("revision = None")
     first = cache.lineno + 1 if cache else start
     labels = [i for i, (indent, _, _, _) in module.labels.items()
               if first <= i < result.lineno and indent == depth]
@@ -277,17 +289,43 @@ def render(payload):
     bindings.append(module.block(first, split, depth))
     book.section("Initialize the job", "\n".join(bindings))
     book.add("markdown", "## SAS transformations")
-    step_cells(book, module, statements, split, result.lineno, bool(cache))
+    stop = result.lineno
+    if revisioned:
+        # Submission belongs to the full run, independently of the last SAS step.
+        submit = statements[-1]
+        if not (isinstance(submit, ast.Assign) and isinstance(submit.value, ast.Call)
+                and ast.unparse(submit.value.func) == "io.submit"):
+            raise ValueError("Expected a final revision submission before returning results")
+        stop = submit.lineno
+    step_cells(book, module, statements, split, stop, bool(cache))
+    if revisioned:
+        code = module.block(submit.lineno, submit.end_lineno + 1, depth - (4 if cache else 0))
+        if cache:
+            code = "with _release_on_failure():\n" + code
+        book.add("markdown", "## Submit output revision\n\n"
+                 "Run this cell once after queuing all outputs. To start a new run, use **Run All**.")
+        book.add("code", code, sas_role="submit")
 
     output = []
     if cache:
         output.append("_sas_cache.close()")
     if isinstance(result.value, ast.Tuple):
         returned = module.block(result.lineno, result.end_lineno + 1, result.col_offset)
-        output.append("work = " + returned.removeprefix("return ").removesuffix(", queries"))
+        suffix = ", queries, revision" if revisioned else ", queries"
+        output.append("work = " + returned.removeprefix("return ").removesuffix(suffix))
         output.append('print(f"{len(work)} WORK tables", sorted(work))')
     output.append('print(f"{len(queries)} query results")')
+    if revisioned:
+        output.append('print("Submitted revision schema", revision)')
     book.section("Results and cleanup" if cache else "Results", "\n".join(output))
+    if revisioned:
+        book.add("markdown", "## Review and downstream access\n\n"
+                 "Review the submitted schema before approving a production revision through "
+                 "`sas_runtime.revisions.approve_revision` in a separate session.\n\n"
+                 "Import `resolve_revision` from `sas_runtime.revisions`. Select one approved schema per report "
+                 "with `resolve_revision(spark, pipeline)` for the latest approved period or "
+                 "`resolve_revision(spark, pipeline, reporting_period=reporting_period)` for this period. "
+                 "Use that same schema for all tables in the report.")
     return book.document()
 
 
