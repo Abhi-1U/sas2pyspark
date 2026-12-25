@@ -30,7 +30,7 @@ local temporal_units = {
 }
 local format_kinds = {
   DATE='date', DDMMYY='date', MMDDYY='date', YYMMDD='date', YYMMDDN='date',
-  WORDDATE='date', WEEKDATE='date', JULIAN='date', MONYY='date',
+  WORDDATE='date', WEEKDATE='date', JULIAN='date', MONYY='date', ANYDTDTE='date',
   E8601DA='date', B8601DA='date', DATETIME='datetime', DATEAMPM='datetime',
   E8601DT='datetime', B8601DT='datetime', TIME='time', TIMEAMPM='time',
   HHMM='time', TOD='time', E8601TM='time', B8601TM='time',
@@ -38,7 +38,10 @@ local format_kinds = {
 
 local registry=require('sas2pyspark.dialects.format_registry')
 local function format_kind(format,fidelity)
-  local name=type(format)=='string' and format:upper():match('^(.-)%d*%.%d*$')
+  if type(format)~='string' then return end
+  -- Metadata CSVs may carry a format name without the SAS source terminator.
+  local upper=format:upper()
+  local name=upper:match('^(.-)%d*%.%d*$') or upper:match('^(.-)%d*$')
   local def=name and registry[name]
   if def and def.dates and (not def.idiomatic or fidelity=='idiomatic') then return 'date' end
   return name and format_kinds[name]
@@ -65,6 +68,29 @@ function M.map_column(column,fidelity)
   local physical=column.semantic_kind=='reference_id' and 'BIGINT'
     or column.semantic_kind=='digest' and 'BINARY' or assert(spark_types[column.type])
   return {name=column.name,position=column.varnum,spark_type=physical,sas=sas}
+end
+
+-- The default lazy Delta writer exposes dates only in permanent tables.
+-- Native mode also types timestamps and temporary frames.
+function M.delta_manifest(manifest,native,ntz)
+  local result={version=manifest.version,dialect=manifest.dialect,tables={}}
+  for i,output in ipairs(manifest.tables) do
+    local parts=output.name_parts
+    local library=#parts>1 and parts[#parts-1]:lower() or 'work'
+    local permanent=library~='work' and library~='temp'
+    local columns={}
+    for j,field in ipairs(output.columns) do
+      local temporal=field.sas.temporal
+      if temporal and ((native or permanent) and temporal.kind=='date' or native and temporal.kind=='datetime') then
+        local physical=temporal.kind=='date' and 'DATE' or ntz and 'TIMESTAMP_NTZ' or 'TIMESTAMP'
+        columns[j]={name=field.name,position=field.position,spark_type=physical,sas=field.sas}
+      else
+        columns[j]=field
+      end
+    end
+    result.tables[i]={name_parts=parts,columns=columns}
+  end
+  return result
 end
 
 function M.field(dialect,value,column)

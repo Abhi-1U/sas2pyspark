@@ -149,7 +149,7 @@ function M.build(ast,ctx,api)
         keys[#keys+1]={found,not not key.descending}
       end
     elseif ctx.options.spark_fidelity=='idiomatic' then
-      api.warn(ast,'SAS-ORDER-003',proc..' uses input values to order rows. Supply --observation-order to recover the original sequence.')
+      api.warn(ast,'SAS-ORDER-003',proc..' uses input values to order rows. Recompile with --observation-order order.csv to specify the original sequence.')
       for _,col in ipairs(api.columns) do keys[#keys+1]={col.name,false} end
     else
       fail(ast,proc..' requires an ID or --observation-order')

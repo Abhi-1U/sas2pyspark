@@ -156,9 +156,10 @@ function M.stack(graph,bundle,tables,ctx)
   end
   if bundle.macro_parameters.fields['sas_'..info.scan.list] then return end
   local list=M.parameter(bundle,info.scan,info.items)
+  local ntz=ctx.options.spark_timestamp_mode=='ntz'
   local aligned=ctx.options.spark_native_inputs and
     require('sas2pyspark.transpilers.idiomatic').align_columns(
-      '[spark.table(source) for source in sources]',tables[1].columns)
+      '[spark.table(source) for source in sources]',tables[1].columns,{native_temporal=ntz,ntz=ntz})
   local body
   if aligned then
     body='return '..aligned
@@ -166,9 +167,16 @@ function M.stack(graph,bundle,tables,ctx)
     local fields={}
     for i,c in ipairs(tables[1].columns) do
       local ref=py.literal(ctx.dialect.quote_identifier(c.name))
-      fields[i]='F.col('..ref..').cast('..py.literal(c.spark_type:lower())..').alias('..py.literal(c.name)..')'
+      local unit=ntz and c.sas.temporal and c.sas.temporal.kind
+      local dtype=unit=='datetime' and 'timestamp_ntz' or unit=='date' and 'date' or c.spark_type:lower()
+      fields[i]='F.col('..ref..').cast('..py.literal(dtype)..').alias('..py.literal(c.name)..')'
     end
-    local select=py.call('spark.table(source).select',fields)
+    local frame='spark.table(source)'
+    if ntz then
+      local calendars=require('sas2pyspark.transpilers.temporal_frames')
+      frame=calendars.adapt(frame,calendars.fields(tables[1]),false,true)
+    end
+    local select=py.call(frame..'.select',fields)
     body='result = None\nfor source in sources:\n    rows = '..select:gsub('\n','\n    ')..
       '\n    result = rows if result is None else result.unionByName(rows)\nreturn result'
   end

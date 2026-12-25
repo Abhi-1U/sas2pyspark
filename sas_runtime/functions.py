@@ -34,11 +34,16 @@ from pyspark.sql import Column, functions as F
 
 from ._columns import column as _column, number as _number, char_pad, decode_slice as _decode_slice
 from .checksums import fixed_bytes, hex, hexw, md5, sha1, sha224, sha256, sha256_hex, sha384, sha512
-from .formats import varying, input, put
+from .formats import varying, input, put, put_date, put_native_date
 from .native_numeric import best as _best, mod, modz, mod_integer
 from . import dynamic_formats as _dynamic, financial as _financial, randoms as _randoms
 from .dynamic_formats import vname, vlabel
 from .intervals import intck, intnx
+from .native_intervals import (
+    native_intck_ntz, native_intnx_ntz, clock_periods_ntz,
+    native_intck, native_intnx, month_periods, day_periods, clock_periods,
+    submonth_periods, weekday_periods, iso_periods, retail_periods,
+)
 from ._scalar import PUBLIC as _PUBLIC, register_sql, strict_errors
 from . import calendar as _calendar, characters as _characters, numeric as _numeric, prx as _prx
 from .prx import prxparse
@@ -48,8 +53,13 @@ from .native_text import (propcase, propcase as kpropcase, translate, translate 
 from .calendar import macro_date
 from .native_calendar import yyq, datejul, juldate, juldate7, week, datdif, yrdif, nwkdom, holiday
 from .dataframe import (
+    datetime_ntz_frame, spark_timestamp_ntz, shift_datetime_ntz, elapsed_seconds_ntz,
+    date_frame, datetime_frame, sas_days, sas_seconds, spark_date, spark_timestamp,
+    timestamp_date, shift_timestamp_months, shift_date, shift_datetime,
+    elapsed_seconds, clock_seconds, with_calendar_state, do_calendar_fold,
     align_column_schema, array_index, assert_unique, do_conditional, do_final, do_fold, do_rows,
     do_sequence, finite, summary_percentile, summary_variance, with_running_state,
+    with_row_counter, with_global_rank, rank_strategies,
 )
 from .session import macro_items, macro_tables
 
@@ -199,42 +209,30 @@ def _cat_field(kind, value):
     return F.when(numeric, _best(value)).otherwise(text)
 
 
-def _cat(kind, option, values):
-    if kind != "catq":
-        fields = [_cat_field(kind, v) for v in values]
-        if kind == "catx":
-            return F.call_function("concat_ws", _text(option), *fields)
-        return F.concat(*fields)
-
-    # One Python call handles all numeric conversions. Spark folds typeof at analysis.
-    args = []
-    for value in values:
-        args.append(value)
-        if isinstance(value, Column):
-            dtype = F.call_function("typeof", value)
-            numeric = dtype.isin("tinyint", "smallint", "int", "bigint", "float", "double") | dtype.startswith("decimal(")
-            args.append(numeric)
-        else:
-            args.append(False)
-    return _characters.cat_typed(kind, option, *args)
-
-
 def cat(*values, character_only=False):
     if character_only:
         return F.concat(*map(_text, values))
-    return _cat("cat", "", values)
+    return F.concat(*(_cat_field("cat", v) for v in values))
 
 
 def cats(*values, character_only=False):
     if character_only:
         return F.concat(*map(strip, values))
-    return _cat("cats", "", values)
+    return F.concat(*(_cat_field("cats", v) for v in values))
 
 
 def catt(*values, character_only=False):
     if character_only:
         return F.concat(*map(trimn, values))
-    return _cat("catt", "", values)
+    return F.concat(*(_cat_field("catt", v) for v in values))
+
+
+def _catx_columns(delimiter, *values, character_only=False):
+    if character_only:
+        fields = [F.when(v != "", v) for v in map(strip, values)]
+    else:
+        fields = [_cat_field("catx", v) for v in values]
+    return F.call_function("concat_ws", _text(delimiter), *fields)
 
 
 def _checksum_message(delimiter, missing, values):
@@ -253,11 +251,8 @@ def catx(delimiter, *values, missing=None, character_only=False):
 
     With missing=, quote literal markers, separators, double quotes and line breaks.
     """
-    if missing is None and character_only:
-        fields = [F.when(v != "", v) for v in map(strip, values)]
-        return F.call_function("concat_ws", _text(delimiter), *fields)
     if missing is None:
-        return _cat("catx", delimiter, values)
+        return _catx_columns(delimiter, *values, character_only=character_only)
     return _checksum_message(delimiter, missing, values)
 
 
@@ -267,7 +262,17 @@ def row_checksum(*values, delimiter="|", missing="<NULL>"):
 
 
 def catq(modifiers, *values):
-    return _cat("catq", modifiers, values)
+    # Only CATQ needs a Python kernel to quote fields after numeric conversion.
+    args = []
+    for value in values:
+        args.append(value)
+        if isinstance(value, Column):
+            dtype = F.call_function("typeof", value)
+            numeric = dtype.isin("tinyint", "smallint", "int", "bigint", "float", "double") | dtype.startswith("decimal(")
+            args.append(numeric)
+        else:
+            args.append(False)
+    return _characters.cat_typed("catq", modifiers, *args)
 
 
 _OMITTED = object()

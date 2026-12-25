@@ -336,12 +336,8 @@ function Parser:do_block()
   local a=self:take().a
   local loop
   -- WHILE and UNTIL are also legal counted-loop index names.
-  if (self:is('WHILE') or self:is('UNTIL')) and self:peek(1).v~='=' then
-    local test=self:take().v:lower()
-    local opened=self:expect('(')
-    loop={test=test,condition=self:expression({[')']=true,[';']=true})}
-    if opened or self:is(')') then self:expect(')') end
-  elseif not self:is(';') then
+  local conditional=(self:is('WHILE') or self:is('UNTIL')) and self:peek(1).v~='='
+  if not self:is(';') and not conditional then
     local index=identifier(self:peek())
     if not index or self:peek(1).v~='=' then
       return self:unsupported(a,'Expected a counted DO index = start TO stop [BY increment]',{['END']=true})
@@ -355,16 +351,23 @@ function Parser:do_block()
     local stops={BY=true,WHILE=true,UNTIL=true,[',']=true,[';']=true}
     loop.stop=self:expression(stops)
     if self:accept('BY') then loop.increment=self:expression(stops) end
-    if not self:is(';') then
-      return self:unsupported(a,'Counted DO does not support list, WHILE or UNTIL clauses',{['END']=true})
-    end
+  end
+  if self:is('WHILE') or self:is('UNTIL') then
+    loop=loop or {}
+    loop.test=self:take().v:lower()
+    local opened=self:expect('(')
+    loop.condition=self:expression({[')']=true,[';']=true})
+    if opened or self:is(')') then self:expect(')') end
+  end
+  if loop and loop.index and not self:is(';') then
+    return self:unsupported(a,'Expected one counted DO range with at most one WHILE or UNTIL clause',{['END']=true})
   end
   self:semicolon()
   local statements=self:statement_list({['END']=true,['RUN']=true,['QUIT']=true})
   self:expect('END'); local b=self:semicolon()
   if loop then
     loop.statements=statements
-    return node(self.src,loop.test and 'ConditionalDo' or 'CountedDo',a,b,loop)
+    return node(self.src,loop.index and 'CountedDo' or 'ConditionalDo',a,b,loop)
   end
   return node(self.src,'DoBlock',a,b,{statements=statements})
 end

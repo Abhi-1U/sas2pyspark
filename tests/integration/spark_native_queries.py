@@ -123,14 +123,14 @@ def verify(spark, job):
     assert frames["empty"].count() == 0
     assert frames["inclusive"].columns == src.columns
     assert sorted(values("inclusive")) == [1, 2, 3, 4, 5, 6]
-    assert sorted(s.strip() for s in values("chars", "code")) == ["", "a", "b"]
+    assert [r.code for r in frames["chars"].orderBy("code").collect()] == [None, "a", "b"]
     assert values("median_rows", "m") == [1] * 6
     assert [r.total for r in frames["joined"].orderBy("seq").collect()] == [6, 6, 6, 6, 5, None]
     assert frames["above_avg"].columns == src.columns
     assert sorted(values("above_avg")) == [2, 5]
-    assert sorted((r.code.rstrip(), r.n) for r in frames["grouped_codes"].collect()) == [
-        ("", 2), ("a", 3), ("b", 1)]
-    assert sorted(c.rstrip() for c in values("unique_codes", "code")) == ["", "a", "b"]
+    assert [(r.code, r.n) for r in frames["grouped_codes"].orderBy("code").collect()] == [
+        (None, 2), ("a", 3), ("b", 1)]
+    assert [r.code for r in frames["unique_codes"].orderBy("code").collect()] == [None, "a", "b"]
     assert sorted(values("reversed_range")) == [1, 2, 3, 4]
     assert sorted(values("reversed_out")) == [5, 6]
     assert sorted(values("outside")) == [5, 6]
@@ -179,13 +179,13 @@ def verify_declarations(spark):
     exec(code, scope)
     frames, _ = scope["run"](spark, inputs={"src": src})
     assert frames["one"].columns == ["opened", "status", "closed", "note", "extra"]
-    assert [tuple(r) for r in frames["one"].collect()] == [(None, " " * 12, None, " " * 5, None)]
+    assert [tuple(r) for r in frames["one"].collect()] == [(None, None, None, None, None)]
     assert frames["populated"].columns == ["code", "seq", "id", "amount", "opened", "extra"]
     assert [(r.code, r.id, r.opened, r.extra) for r in frames["populated"].orderBy("seq").collect()] == [
-        ("A", 2, None, " " * 5), ("B", 3, None, " " * 5)]
+        ("A", 2, None, None), ("B", 3, None, None)]
     for name in ("empty", "removed", "before_append"):
         assert frames[name].count() == 0
-    assert tuple(frames["checked"].first()) == (None, " " * 5, 1, " " * 5)
+    assert tuple(frames["checked"].first()) == (None, None, 1, None)
     assert frames["empty"].columns == src.columns + ["added"]
     assert frames["before_append"].dtypes == src.dtypes
     assert frames["template"].orderBy("seq").collect() == src.orderBy("seq").collect()

@@ -24,6 +24,7 @@
 local py=require('sas2pyspark.transpilers.python')
 local expressions=require('sas2pyspark.transpilers.dataframe_expressions')
 local query=require('sas2pyspark.transpilers.dataframe_query')
+local calendar=require('sas2pyspark.transpilers.native_temporal')
 local M={}
 local lit,call=py.literal,py.call
 
@@ -34,8 +35,15 @@ local function resolve(node)
   local id=node.identifier
   if id then return column((id.identifier or id).name) end
 end
-local function cast(c,value)
+local function cast(c,value,ctx,expr)
   value=value or 'F.lit(None)'
+  if ctx and ctx.temporal_sources then
+    -- INSERT SELECT uses the numeric query backend. VALUES and UPDATE
+    -- expressions may already be native, including a typed calendar literal.
+    local kind=calendar.kind(c)
+    value=calendar.convert(value,calendar.kind(expr),kind,ctx)
+    if kind then return value end
+  end
   if c.type.kind=='character' then return 'SAS.char_pad('..value..', '..c.type.length..')' end
   if c.type.semantic_kind=='reference_id' then return '('..value..').cast("bigint")' end
   return '('..value..').cast("double")'
@@ -57,15 +65,16 @@ local function insert_rows(p,ctx)
   local lines,frames={},{}
   local reads
   local function project(frame,items)
-    local values,fields={},{}
+    local values,fields,sources={},{},{}
     for i,c in ipairs(p.dest) do
       local value=items and assignment(c,items[i].expr,ctx) or nil
       if not items then value=column('_insert_'..i) end
       if not value then return end
       values[c.name]=value
+      if items then sources[c.name]=items[i].expr end
     end
     for i,c in ipairs(p.columns) do
-      fields[i]=cast(c,values[c.name])..'.alias('..lit(c.name)..')'
+      fields[i]=cast(c,values[c.name],ctx,sources[c.name])..'.alias('..lit(c.name)..')'
     end
     return call(frame..'.select',fields)
   end
@@ -113,6 +122,11 @@ function M.emit(p,ctx,index)
   end
   local k=key(p.target)
   local source=p.work and lazy.sources[k]
+  if ctx.temporal_sources then
+    local native=setmetatable({native_temporal=true},{__index=ctx})
+    if not p.query then ctx=native end
+    if source then source=py.input(native,p.target) end
+  end
   if op=='drop' or op=='rename' then
     local old=lazy and lazy.outputs[k]
     if lazy then forget(k) end
@@ -167,7 +181,7 @@ function M.emit(p,ctx,index)
       for i,c in ipairs(p.fields) do
         local value=assignment(c,p.values[i].expr,ctx)
         if not value then return end
-        value=cast(c,value)
+        value=cast(c,value,ctx,p.values[i].expr)
         if p.work and p.where then value=call('F.when',{test,value})..'.otherwise('..column(c.name)..')' end
         fields[i]=lit(c.name)..': '..value
       end

@@ -40,6 +40,29 @@ function M.equivalent(a,b)
   return true
 end
 
+-- A grouped summary has one row per group even when the input join is
+-- many-to-many. Recover a total order only if all sort terms are projected
+-- and together include every grouping key. Never use this for a remerge.
+function M.grouped_order(plan,cols)
+  if #plan.group_by==0 or #plan.order_by==0 then return end
+  local terms,keys={},{}
+  for i,item in ipairs(plan.order_by) do
+    local name=item.semantic_expr and item.expr.identifier.name
+    if not name then
+      for j,field in ipairs(plan.columns) do
+        if M.equivalent(item.expr,field.expr) then name=cols[j].name;break end
+      end
+    end
+    if not name then return end
+    terms[i]={name=name,descending=item.direction=='desc'}
+    for j,group in ipairs(plan.group_by) do
+      if M.equivalent(group,item.semantic_expr or item.expr) then keys[j]=name end
+    end
+  end
+  for j in ipairs(plan.group_by) do if not keys[j] then return end end
+  return {sorted_by=terms,sequence=terms,unique_by={keys}}
+end
+
 -- Use references to earlier SELECT fields when a projection depends on them.
 -- Rename aliases that would otherwise resolve to an input column.
 function M.clean_calculated(plan,cols,sources,referenced)
@@ -134,6 +157,16 @@ local function stage(plan,cols,refs,summary,bind,join_count,sources)
   end
   plan.from={query=inner,alias=alias}
   local mapped,inner_cols,taken,source_ids={},{},{},{}
+  -- A grouped stage has its own namespace. Keep the first output name
+  -- for each producer, even if a later CALCULATED projects it again.
+  -- Hidden expressions and detail-stage inputs still need private names.
+  local preferred={}
+  if summary and #inner.group_by>0 then
+    plan.from.summary_stage=true
+    for i,field in ipairs(plan.columns) do
+      preferred[field.expr]=preferred[field.expr] or cols[i].name
+    end
+  end
   for _,col in ipairs(cols) do taken[col.name:lower()]=true end
   for _,source in ipairs(sources or {}) do
     if source.column_id then source_ids[source.column_id]=true end
@@ -141,8 +174,11 @@ local function stage(plan,cols,refs,summary,bind,join_count,sources)
   end
   local function expose(value)
     if mapped[value] then return mapped[value] end
-    local name=alias..'_'..(#inner.columns+1)
-    while taken[name] do name=name..'_' end
+    local name=preferred[value]
+    if not name then
+      name=alias..'_'..(#inner.columns+1)
+      while taken[name] do name=name..'_' end
+    end
     inner.columns[#inner.columns+1]={expr=value,alias=name}
     inner_cols[#inner_cols+1]={name=name,type=value.type}
     local ref={kind='identifier',identifier={identifier={name=name},qualifier=#plan.joins>0 and alias or nil},output_name=name,

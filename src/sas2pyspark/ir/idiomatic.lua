@@ -207,7 +207,7 @@ function M.plan(graph,tables)
       for _,a in ipairs(n.assignments or {}) do
         local expr=ladder(a.expression,definitions) or a.expression
         definitions[a.version_id]={name=a.name,expression=expr}
-        steps[#steps+1]={id=a.version_id,name=a.name,expr=expr}
+        steps[#steps+1]={id=a.version_id,name=a.name,type=a.type,expr=expr}
       end
     else source=n end
   end
@@ -231,9 +231,19 @@ function M.plan(graph,tables)
   end
   if not volatile then return {steps=steps,live=live,source=source,tables=ordered} end
 end
+-- A unit counter has no value-dependent increments, reset or temporal unit.
+-- Runtime macro overrides must keep the general sum.
+function M.row_counter(plan)
+  if plan.kind=='iteration_number' then return true end
+  if plan.kind~='running_sum' or plan.initial~=0 or plan.reset or plan.group_seed then return false end
+  local kind=plan.target.type.semantic_kind
+  return kind~='date' and kind~='datetime' and constant(plan.expression,1)
+    and not plan.expression.runtime_binding
+end
+
 -- Window and loop templates carry version references in their plans. Keep
 -- every such input and drop only assignments outside the dependency closure.
-function M.required(project)
+function M.required(project,windows)
   local live,seen={},{}
   local function mark(node)
     if type(node)~='table' or seen[node] then return end
@@ -243,19 +253,32 @@ function M.required(project)
       if key~='origin' and key~='span' and key~='type' then mark(child) end
     end
   end
-  mark(project.columns)
-  local n=project.input
+  local plans=windows and windows.plans or {}
+  if windows then
+    -- A shared frame must retain versions referenced by any OUTPUT site,
+    -- including its predicate and earlier snapshots of reassigned fields.
+    for _,root in ipairs(windows.roots) do
+      mark(root.input.columns)
+      mark(root.guard)
+    end
+  else mark(project.columns) end
+  local n=windows and windows.source or project.input
   while n do
     if n.kind=='Compute' then
       for i=#n.assignments,1,-1 do
         local a=n.assignments[i]
-        if live[a.version_id] then mark(a.expression) end
+        if live[a.version_id] then mark(plans[a] or windows and windows.expressions[a] or a.expression) end
       end
     elseif n.kind=='ReferenceId' then live[n.target.version_id]=true
     elseif n.kind=='Filter' then mark(n.condition)
-    elseif n.kind=='WindowState' or n.kind=='QueueState' or n.kind=='GroupFlag'
+    elseif windows and n.kind=='GroupFlag' then
+      mark(n.plan.prefix)
+      mark(n.plan.order)
+    elseif n.kind=='QueueState' or n.kind=='WindowState' and M.row_counter(n.plan) then
+      if live[n.plan.target.version_id] then mark(n.plan) end
+    elseif n.kind=='WindowState' or n.kind=='GroupFlag'
         or n.kind=='CountedLoop' or n.kind=='LoopRows' then
-      mark(n.plan)
+      mark(plans[n] or n.plan)
       mark(n.columns)
       if n.plan and n.plan.kind=='retained_chain' then
         for _,op in ipairs(n.plan.assignments) do
@@ -267,60 +290,124 @@ function M.required(project)
     n=n.input
   end
 end
--- Recognize FIRST.key reset, sum statement, LAST.key output with an
--- optional last-row assignment. Reject other effects and non-unique orders.
-function M.group_summary(graph)
+-- A block IF saves its test in a numeric 0/1 column. Unwrap just that
+-- conversion so FIRST./LAST. and conditional increments remain identifiable.
+local function summary_test(node,defs)
+  local flag=node.kind=='variable' and defs[node.version_id]
+  if flag and flag.kind=='conditional' and constant(flag.if_true,1) and constant(flag.if_false,0) then
+    return flag.test
+  end
+  return node
+end
+
+-- Only row-local increments can be evaluated inside a Spark aggregate.
+-- In particular, a condition that reads a *previous* accumulator requires
+-- the ordered renderer, even if both accumulators reset on the same key.
+local function row_local(node,inputs)
+  if type(node)~='table' then return true end
+  if node.kind=='variable' then return inputs[node.version_id]~=nil end
+  if node.semantics and node.semantics.volatile then return false end
+  for key,child in pairs(node) do
+    if key~='origin' and key~='span' and key~='type' and key~='attributes' and
+        key~='resolved_signature' and not row_local(child,inputs) then return false end
+  end
+  return true
+end
+
+local function summary_metric(state,defs,inputs)
+  local seed,value=state.reset.value,state.expression
+  local kind,test
+  if state.kind=='running_sum' and constant(seed,0) then
+    kind='sum'
+    if value.kind=='conditional' and constant(value.if_false,0) then
+      test,value=summary_test(value.test,defs),value.if_true
+    end
+    if constant(value,1) then kind='count'
+    elseif not test and value.type.kind=='boolean' then kind,test='count',value end
+  elseif (state.kind=='retain_min' or state.kind=='retain_max') and seed.kind=='missing' then
+    kind=state.kind:sub(8)
+    if value.kind=='conditional' and value.if_false.kind=='missing' then
+      test,value=summary_test(value.test,defs),value.if_true
+    end
+  else return end
+  if not row_local(test,inputs) or not row_local(value,inputs) then return end
+  return {kind=kind,value=value,test=test}
+end
+
+-- A LAST. summary can collapse to one aggregate per BY prefix only when
+-- every state resets at the same FIRST. and no intermediate row escapes.
+function M.group_summary(graph,arithmetic)
   if #graph.roots~=1 then return end
   local root=graph.roots[1]
   local project=root.input
-  if not root.guard or root.guard.kind~='variable' or project.kind~='Project' then return end
-  local node,defs=project.input,{}
-  while node.kind=='Compute' do
-    for _,a in ipairs(node.assignments) do defs[a.version_id]=a.expression end
+  if root.kind~='Emit' or project.kind~='Project' or project.phase~='final_output' then return end
+  local guard,node=root.guard,project.input
+  local defs,states={},{}
+  while node.kind=='Compute' or node.kind=='WindowState' or node.kind=='Filter' do
+    if node.kind=='Filter' then
+      -- A subsetting IF LAST. must follow every accumulator update.
+      if guard or #states>0 then return end
+      guard=node.condition
+    elseif node.kind=='WindowState' then
+      if not node.plan.reset then return end
+      states[#states+1]=node.plan
+    else
+      for _,a in ipairs(node.assignments) do
+        local kind=a.expression.kind
+        if kind~='missing' and kind~='conditional' and kind~='binary' then return end
+        defs[a.version_id]=a.expression
+      end
+    end
     node=node.input
   end
-  if node.kind~='WindowState' or node.plan.kind~='running_sum' then return end
-  local sum=node.plan
-  if not sum.reset or not constant(sum.reset.value,0) or sum.expression.kind~='variable' then return end
-  node=node.input
-  while node.kind=='Compute' do
-    for _,a in ipairs(node.assignments) do if a.expression.kind~='missing' then return end end
-    node=node.input
-  end
-  if node.kind~='GroupFlag' or node.input.kind~='Scan' then return end
+  if not guard or guard.kind~='variable' or #states==0 or
+      node.kind~='GroupFlag' or node.input.kind~='Scan' then return end
   local by=node.plan
-  -- NOTSORTED groups consecutive runs. A global groupBy would combine
-  -- separate visits to the same key, even with a unique input ordinal.
-  if by.notsorted then return end
-  if #by.prefix~=1 or #by.flags~=2 or by.prefix[1].type.kind~='numeric' then return end
-  local key=by.prefix[1].version_id
-  local first,last=by.flags[1].target.version_id,by.flags[2].target.version_id
-  if by.flags[1].direction~='previous' or by.flags[2].direction~='next' or
-     sum.reset.guard.version_id~=first then return end
-  local guard=root.guard.version_id
-  if guard~=last then
-    local flag=defs[guard]
-    if not flag or flag.kind~='conditional' or flag.test.version_id~=last or
-        not constant(flag.if_true,1) or not constant(flag.if_false,0) then return end
+  -- NOTSORTED groups consecutive runs, which can revisit the same key.
+  if #by.flags~=2 or not require('sas2pyspark.ir.group_windows').order(by) then return end
+  local first,last=by.flags[1],by.flags[2]
+  if first.direction~='previous' or last.direction~='next' or first.depth~=last.depth or
+      summary_test(guard,defs).version_id~=last.target.version_id then return end
+
+  local inputs,keys,metrics={},{},{}
+  for _,c in ipairs(node.input.columns) do inputs[c.version_id]=c end
+  for i=1,last.depth do
+    local key=by.prefix[i]
+    if not inputs[key.version_id] or key.type.semantic_kind=='digest' then return end
+    keys[i]=key
   end
-  local keys=sum.order.keys
-  if #keys~=#by.order.keys then return end
-  for i,k in ipairs(keys) do
-    if k.version_id~=by.order.keys[i].version_id or k.descending~=by.order.keys[i].descending then return end
+  for _,state in ipairs(states) do
+    if summary_test(state.reset.guard,defs).version_id~=first.target.version_id or
+        #state.order.keys~=#by.order.keys then return end
+    for i,k in ipairs(state.order.keys) do
+      local expected=by.order.keys[i]
+      if k.version_id~=expected.version_id or k.descending~=expected.descending then return end
+    end
+    local metric=summary_metric(state,defs,inputs)
+    if not metric then return end
+    -- Distributed SUM can reassociate doubles and lose a restart after
+    -- overflow. Strict arithmetic keeps the original sequence per group.
+    if arithmetic=='strict' and metric.kind=='sum' then return end
+    metrics[state.target.version_id]=metric
   end
-  local columns=project.columns
-  if #columns<2 or #columns>3 or columns[1].version_id~=key or
-      columns[2].version_id~=sum.target.version_id then return end
-  local result={source=node.input,key=key,amount=sum.expression.version_id,columns=columns}
-  if columns[3] then
-    local value=defs[columns[3].version_id]
-    if not value or value.kind~='conditional' or value.test.version_id~=guard or
-        value.if_true.kind~='variable' or #keys~=2 or keys[1].version_id~=key or
-        not keys[2].loop_index or keys[2].type.kind~='numeric' then return end
-    result.last=value.if_true.version_id
-    result.order=keys[2]
+  -- The projection may capture a source field on the last observation,
+  -- or do arithmetic on the completed summaries (e.g. total/count).
+  local derived={}
+  for _,c in ipairs(project.columns) do
+    if not metrics[c.version_id] and not inputs[c.version_id] then
+      local value=defs[c.version_id]
+      if not value or c.type.kind~='numeric' then return end
+      if value.kind=='conditional' and value.test.version_id==guard.version_id then value=value.if_true end
+      if value.type.kind~='numeric' or c.type.semantic_kind~=value.type.semantic_kind then return end
+      if value.kind=='variable' and inputs[value.version_id] then
+        metrics[c.version_id]={kind='last',value=value}
+      elseif value.kind=='binary' and row_local(value,metrics) then
+        derived[c.version_id]=value
+      else return end
+    end
   end
-  return result
+  return {source=node.input,keys=keys,metrics=metrics,columns=project.columns,
+    derived=derived,order=by.order.keys}
 end
 
 return M

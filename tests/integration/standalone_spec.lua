@@ -67,6 +67,45 @@ describe('Standalone runtime',function()
     assert.is_nil(r.sql.python:find('sas_runtime',1,true))
   end)
 
+  it('keeps ordinary CATX expressions independent of checksum and CATQ kernels',function()
+    local function job(expr)
+      local r=compiler.transpile('data result; set src; '..expr..' run;',{
+        dialect='pyspark',spark_fidelity='idiomatic',spark_lazy_work=true,standalone=true,
+        schema_provider={src={{name='s',type='character',length=10},{name='x',type='numeric'}}},
+      })
+      assert.is_true(r.ok,r.diagnostics[1] and r.diagnostics[1].message)
+      return r.sql.python
+    end
+    local plain=job([[a=catx('-',s,x); b=catx('|',s,'text');]])
+    for _,fragment in ipairs{'SAS.catx(', 'character_only=True', 'def _cat_field(', 'def _catx_columns('} do
+      assert.matches(fragment,plain,1,true)
+    end
+    for _,unused in ipairs{'_checksum_message', 'catx_missing', 'cat_typed', 'def catq(', 'def _needs_quotes('} do
+      assert.is_nil(plain:find(unused,1,true),unused)
+    end
+    local quoted=job([[a=catq('CS',s,x);]])
+    assert.matches('def catq(',quoted,1,true)
+    assert.matches('def cat_typed(',quoted,1,true)
+    assert.is_nil(quoted:find('_checksum_message',1,true))
+  end)
+
+  it('keeps CATX missing markers when any call needs the full signature',function()
+    local inline=require('sas2pyspark.transpilers.standalone').inline
+    local prefix='from sas_runtime import functions as S\na = S.catx("|", x)\n'
+    for _,expr in ipairs{
+      'b = S.catx("-", y, missing="?")',
+      'b = S.catx("-", y, **options)',
+      'helper = S.catx\nb = helper("-", y, missing="?")',
+    } do
+      local job=assert(inline(prefix..expr))
+      assert.matches('def _checksum_message(',job,1,true)
+      assert.matches('def catx_missing(',job,1,true)
+      assert.is_nil(job:find('def cat_typed(',1,true))
+    end
+    local plain=assert(inline(prefix..[[label = 'S.catx("-", y, missing="?")']]))
+    assert.is_nil(plain:find('_checksum_message',1,true))
+  end)
+
   it('retains the date normalizer defined by the generated job',function()
     local r=compiler.transpile('data result; set src; part=day(d); run;',{
       dialect='pyspark',spark_fidelity='idiomatic',spark_lazy_work=true,standalone=true,

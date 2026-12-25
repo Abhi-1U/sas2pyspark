@@ -118,7 +118,7 @@ local function sequence(api,ast)
     order[#order+1]={col.name,term.descending or false}
   end
   if #order==0 then
-    api.warn(ast,'SAS-PRINT-ORDER','PRINT observation numbers use input values. Supply --observation-order for the SAS sequence.')
+    api.warn(ast,'SAS-PRINT-ORDER','PRINT observation numbers use input values. Recompile with --observation-order order.csv to specify the SAS sequence.')
     for _,col in ipairs(api.columns) do order[#order+1]={col.name,false} end
   end
   return order

@@ -95,7 +95,13 @@ does not call `addPyFile`. Standalone jobs warn when they skip XLSX exports
 or replace functions requiring `mpmath` with numeric NULL. Neither affects
 this example.
 
-For an automated build, use `--fail-on-incomplete` with PySpark Python
+For a [runnable Jupyter notebook](../README.md#interactive-jupyter-notebooks),
+use `--target pyspark --output-format ipynb` and an output filename ending
+in `.ipynb`. Supply any external input tables in the notebook environment.
+The header lists compiler options and diagnostic locations. Review permanent
+writes before running the cells.
+
+For an automated build, use `--fail-on-incomplete` with PySpark Python or notebook
 output and check the compiler exit code before submitting. This catches
 ignored session settings, unresolved macro calls and known data or output
 omissions. A failed conversion preserves any previous output file.
@@ -199,7 +205,8 @@ Check that scored contains id, net and priority in that order, each with Spark t
 2. Set date conventions explicitly for ambiguous input. For example, add `--datestyle DMY --yearcutoff 1950` for a 1950–2049 window. Add `--locale de_DE` for the German NLMNY preset.
 3. Run strict mode against a small reference dataset. Check column names, types, row counts, duplicates, missing values, negative numbers and dates. Specify ORDER BY when comparing ordered results.
 4. Try idiomatic mode. Review rounding, division, overflow and write ordering before adopting it. For closer rounding behavior add `--spark-rounding strict`.
-5. Use a separate test database for real jobs. The generic writer can fail on existing tables. Review generated writes and partition settings before rerunning against persistent data.
+5. For Parquet or Delta calendar columns, try [native dates and timestamps](../README.md#native-dates-and-timestamps) with `--spark-temporal-mode native --standalone`. Add `--spark-timestamp-mode ntz` for SAS clock readings with no known timezone. Keep the SAS schema unchanged. Use `printSchema()` to check the Spark result and verify that downstream Delta readers support the chosen type.
+6. Use a separate test database for real jobs. The generic writer can fail on existing tables. Review generated writes and partition settings before rerunning against persistent data.
 
 A generic job can also read a real CSV through a Spark session you already own. The following snippet replaces the three inline orders in the example runner. Substitute your Spark-visible URI and output path.
 
@@ -223,7 +230,12 @@ for query in queries:
 | Missing or outdated sas_runtime | Regenerate the Python job with `--standalone` or deploy the matching runtime on the driver and workers. |
 | PY-INCOMPLETE | Review the listed codes. With `--fail-on-incomplete`, the compiler blocks the job before replacing the output. |
 | SAS-OPTIONS-IGNORED | Specify row bounds on SET inputs and use `--yearcutoff` for two-digit years. |
+| SAS-LIBNAME-MAPPED | A directory library uses the schema selected by `--spark-schema`. Check the destination before running the generated job. |
 | SAS-LIBNAME-IGNORED | Check the mapping from library names to Spark catalog tables. |
+| SAS-MERGE-003 or SAS-ORDER-001 | Pass `--observation-order order.csv` to the Lua compiler and regenerate the job. Declare only verified input sequences. |
+| SEM-SORT-LOGICAL | An in-place sort supplies BY metadata. Request the reported order when reading the result. |
+| SAS-WRITE-ORDER | Compile with `--spark-write-order preserve` to retain eligible final sorts. Order Delta reads explicitly. |
+| SAS-WINDOW-001 | Inspect the Spark plan for a global window before running on large inputs. |
 | SEM-STANDALONE-MPMATH | Review the affected expression. To calculate its value, compile without `--standalone` and supply the runtime and mpmath to the driver and workers. |
 | SEM-STANDALONE-OPENPYXL | The XLSX export was skipped. Use CSV or compile without `--standalone` and supply the runtime with openpyxl on the driver. |
 | S3A authentication failure | Check the credential provider configured by your deployment. Rebuild older images and regenerate previously embedded session code. |

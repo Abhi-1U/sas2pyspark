@@ -115,10 +115,14 @@ def verify(spark, directory):
 
             with patch.object(scope["SasSession"], "write", capture):
                 queries = scope["run"](spark)
-        rows = [(r.grp, r.color.strip(), r.COUNT, r.PERCENT) for r in work["counts"].collect()]
+        # The strict write hook sees the original SAS padding. The returned
+        # idiomatic WORK frames have already normalized blank strings to null.
+        missing = None if mode == "idiomatic" else ""
+        rows = [(r.grp, r.color.rstrip() if r.color is not None else None, r.COUNT, r.PERCENT)
+                for r in work["counts"].collect()]
         assert rows == [
             (4, "A", 5, 100), (3, "A", -1, None), (3, "B", 2, None), (2, "A", 2, 50), (2, "B", 2, 50),
-            (1, "", 8, None), (1, "A", 4, 40), (1, "B", 6, 60),
+            (1, missing, 8, None), (1, "A", 4, 40), (1, "B", 6, 60),
         ], rows
         cell = work["matrix"].where("grp=1 AND trim(color)='A' AND trim(band)='a'").first()
         assert (cell.COUNT, cell.PERCENT, cell.PCT_TABL, cell.PCT_ROW, cell.PCT_COL) == (1, 10, 10, 25, 20), cell

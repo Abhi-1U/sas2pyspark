@@ -914,6 +914,9 @@ function M.expand(source,preserve_values,preserve_lists,retain,pyspark,sql_run,o
     end
     if groups[ref]~=nil and groups[ref]~=group then group=false end
     groups[ref]=group
+    -- Only a resolved directory binding can be replaced by an explicitly
+    -- selected permanent Spark schema. Never accept engine options this way.
+    return group and ref~='work' and ref~='temp' and opts and opts.spark_schema
   end
   local function execute(nodes,env,depth)
     if depth>32 then fail(nodes[1] and nodes[1].p or 1,'Macro call or block nesting exceeded 32') end
@@ -932,17 +935,23 @@ function M.expand(source,preserve_values,preserve_lists,retain,pyspark,sql_run,o
           emit(source:sub(node.after,node.delimiter),node.after,node.delimiter+1,true)
         end
       elseif k=='LIBNAME' or k=='OPTIONS' then
-        if k=='LIBNAME' then library(node,env) end
+        local schema=k=='LIBNAME' and library(node,env)
         -- Report only executed statements, once per source location. Do not
         -- echo paths, credentials, macro text or option values.
-        if not node.reported then
-          node.reported=true
+        if not node.reported or (node.reported.code=='SAS-LIBNAME-MAPPED' and not schema) then
           map.ignored=map.ignored or {}
-          local message=k=='LIBNAME' and
+          local message=schema and
+            ('Using Spark schema '..schema..' for this LIBNAME. The SAS directory is not a storage location in Spark.') or
+            k=='LIBNAME' and
             'PySpark ignores LIBNAME paths and engines. Check Spark catalog mappings.' or
             'PySpark ignores this OPTIONS statement, including any row limits or date settings. Use dataset options and --yearcutoff.'
-          map.ignored[#map.ignored+1]={code='SAS-'..k..'-IGNORED',severity='warning',
-            message=message,span=locate(p,node.after)}
+          if not node.reported then
+            node.reported={span=locate(p,node.after)}
+            map.ignored[#map.ignored+1]=node.reported
+          end
+          node.reported.code=schema and 'SAS-LIBNAME-MAPPED' or 'SAS-'..k..'-IGNORED'
+          node.reported.severity=schema and 'info' or 'warning'
+          node.reported.message=message
         end
       elseif k=='SYMPUTX' then
         local args=node.args

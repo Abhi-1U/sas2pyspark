@@ -84,9 +84,10 @@ quit;
 """
 
 
-def compile_job(source=SOURCE, lazy=True):
-    options = "spark_profile='minio-delta',spark_fidelity='idiomatic',"
-    lua = LUA if lazy else LUA.replace("spark_lazy_work=true,", options)
+def compile_job(source=SOURCE, lazy=True, work_format="native"):
+    options = (f"spark_lazy_work=true,spark_work_format='{work_format}'," if lazy
+               else "spark_profile='minio-delta',spark_fidelity='idiomatic',")
+    lua = LUA.replace("spark_lazy_work=true,", options)
     code = subprocess.check_output(["lua", "-e", lua], input=source, text=True, cwd=ROOT)
     for token in ("spark.sql(", "F.expr(", ".selectExpr("):
         assert token not in code, code
@@ -110,18 +111,18 @@ def verify(spark, run, directory):
     assert abs(t.variance - 20/3) < 1e-10 and abs(t.sd**2 - t.variance) < 1e-10
     subtotals = frames["subtotals"].collect()
     assert [sum(r._FREQ_ for r in subtotals if r._TYPE_ == i) for i in range(4)] == [6]*4
-    assert [(r.total, r._FREQ_) for r in subtotals if r._TYPE_ == 1 and not r.code.strip()] == [(6, 2)]
+    assert [(r.total, r._FREQ_) for r in subtotals if r._TYPE_ == 1 and r.code is None] == [(6, 2)]
     assert {r.code.strip(): r.total for r in frames["detail"].collect()} == {"a,,b": 2, "year": 4, "c": 0}
     by = frames["bygroup"].collect()
     assert sorted((r.id, r.total) for r in by if r._TYPE_ == 0) == [(1, 6), (2, 0)], by
     stats = {r._STAT_: r for r in frames["defaults"].collect()}
     assert set(stats) == {"N", "MIN", "MAX", "MEAN", "STD"}
     assert stats["N"].amount == 4 and stats["MEAN"].id == 1.4
-    counts = {r.code.strip(): r for r in frames["counts"].collect()}
+    counts = {r.code: r for r in frames["counts"].collect()}
     assert len(counts) == 4 and counts["a,,b"].COUNT == 2 and counts["a,,b"].PERCENT == 50
-    assert counts[""].COUNT == 2 and counts[""].PERCENT is None
+    assert counts[None].COUNT == 2 and counts[None].PERCENT is None
     cells = frames["matrix"].collect()
-    cell = next(r for r in cells if r.id == 2 and not r.code.strip())
+    cell = next(r for r in cells if r.id == 2 and r.code is None)
     assert cell.PCT_ROW == cell.PCT_COL == 50 and abs(cell.PCT_TABL-100/6) < 1e-9
     assert seqs("firsts") == [1, 2, 5] and seqs("others") == [3, 4, 6]
     assert frames["others"].columns == ["seq", "amount"]
@@ -130,10 +131,10 @@ def verify(spark, run, directory):
     assert sorted(r.amount for r in frames["copies"].collect()) == [0, 2, 4, 99, 99, 99]
     b = frames["bytes"].first()
     assert (b.pos, b.found, b.n, b.back, b.digit, b.ch, b.cnt) == (3, 3, 4, 3, 3, "b", 2), b
-    assert (b.rev, b.l, b.r) == ("cba", "é  ", "  é"), b
+    assert (b.rev, b.l, b.r) == ("cba", "é", "  é"), b
     assert frames["handles"].orderBy("seq").collect()[1].capture == "a"
     w = frames["words"].orderBy("seq").collect()[1]
-    assert (w.word, w.wc, w.pos, w.found, w.emptyword, w.allwords) == ("b", 2, 4, 4, "", 3), w
+    assert (w.word, w.wc, w.pos, w.found, w.emptyword, w.allwords) == ("b", 2, 4, 4, None, 3), w
     assert (w.d, w.s, w.m, w.q, w.w) == (0, 7384, 1, 91, 1), w
     dates = frames["dates"].orderBy("seq").collect()
     assert (dates[0].nextq, dates[0].nextpair, dates[0].nextdt, dates[0].qcount) == ("01APR1960", 60, 86400, 1)
@@ -146,7 +147,7 @@ def verify(spark, run, directory):
     frames["counts"].write.format("delta").save(path)
     restored = spark.read.format("delta").load(path).collect()
     assert len(restored) == 4
-    missing = next(row for row in restored if not row.code.strip())
+    missing = next(row for row in restored if row.code is None)
     assert missing.COUNT == 2 and missing.PERCENT is None
 
 
@@ -169,7 +170,7 @@ def verify_transpose(spark):
     assert "Python" not in wide._jdf.queryExecution().executedPlan().toString()
 
     plain = "proc transpose data=src out=wide; id id; var code; run;"
-    run = compile_job(plain)
+    run = compile_job(plain, work_format="sas")  # compare exact padding with the SQL result
     unique = spark.createDataFrame([(1., 1., "A", 10.), (2., 2., None, None), (3., None, "C", 0.)], schema)
     result = run(spark, inputs={"src": unique})[0]["wide"]
     assert result.columns == ["_NAME_", "two", "one", "three"]

@@ -454,7 +454,7 @@ function M.order_warning(plan,line)
     '# observation when duplicate keys contain conflicting values.',
     plan.dupout and '# Review the shared DUPOUT ranking. Row values are a technical fallback.'
       or '# Review which row should survive before relying on this result.',
-    '# If the choice matters, order a window within each key by a business tie-breaker.',
+    '# To select by the original sequence, recompile with --observation-order order.csv.',
   }, '\n')
 end
 
@@ -483,7 +483,7 @@ function M.key_dataframe(plan,ctx,tables)
   local function ordered(value,key)
     return value..(key.descending and '.desc_nulls_last()' or '.asc_nulls_first()')
   end
-  local rows=py.input(ctx,plan.source.name,quote_name(plan.source.name,ctx.dialect))
+  local rows=py.input(ctx,plan.source.name,quote_name(plan.source.name,ctx.dialect),plan.inline_order)
   local keys,order,temps,lines,used={},{},{},{},{}
   local simple=plan.unordered_key and plan.nodupkey and not plan.dupout
   for _,field in ipairs(plan.tie_columns or {}) do used[field:lower()]=true end
@@ -505,13 +505,16 @@ function M.key_dataframe(plan,ctx,tables)
   end
   local function output(branch,frame,index)
     if opts.spark_write_order=='preserve' then frame=py.call(frame..'.orderBy',order) end
+    -- Lazy native reads already have the declared order, names and types.
+    -- A rank/filter/drop preserves that schema on both sides of DUPOUT.
+    local cast=not opts.spark_native_inputs or not (opts.spark_lazy_work or plan.unordered_key)
     local fields,project={},#branch.columns~=plan.input_width
     for i,c in ipairs(branch.columns) do
       local value=col(c.raw)
-      if not plan.unordered_key or not opts.spark_native_inputs then
+      if cast then
         value=value..'.cast('..py.literal(tables[index].columns[i].spark_type:lower())..')'
       end
-      if c.raw~=c.alias or not plan.unordered_key or not opts.spark_native_inputs then
+      if c.raw~=c.alias or cast then
         project=true
         value=value..'.alias('..py.literal(c.alias)..')'
       end
@@ -530,9 +533,16 @@ function M.key_dataframe(plan,ctx,tables)
     if plan.unordered_key then
       for i,name in ipairs(plan.tie_columns) do ties[i]=input(name) end
     else
-      for i,key in ipairs(plan.stable_sequence.order_by) do
-        ties[i]=ordered(normalized(key.column.raw,key.character_length and (not key.partition_type or is_text(key.partition_type))),key)
+      -- A preceding sort often repeats the NODUPKEY terms. They are
+      -- constant within the survivor window. Match the normalized
+      -- expressions so blank-sensitive tie breakers are never dropped.
+      local fixed={}
+      for _,key in ipairs(keys) do fixed[key]=true end
+      for _,key in ipairs(plan.stable_sequence.order_by) do
+        local value=normalized(key.column.raw,key.character_length and (not key.partition_type or is_text(key.partition_type)))
+        if not fixed[value] then ties[#ties+1]=ordered(value,key) end
       end
+      if #ties==0 then ties[1]=order[1] end
     end
     local rank=py.literal(plan.window_column)
     lines[1]='survivors = '..py.call(py.call('Window.partitionBy',keys)..'.orderBy',ties)
@@ -549,7 +559,8 @@ function M.key_dataframe(plan,ctx,tables)
       local test='F.col('..rank..')'
       if plan.record_columns then test=(duplicate and '' or '~')..test
       else test=test..(duplicate and ' > 1' or ' == 1') end
-      return 'ranked_rows.filter('..test..').drop('..rank..')'
+      local drop=plan.inline_order and rank..', '..py.literal(plan.inline_order) or rank
+      return 'ranked_rows.filter('..test..').drop('..drop..')'
     end
     local persist=plan.dupout and not opts.spark_lazy_work
     if persist then

@@ -144,6 +144,56 @@ describe('Migration review SQL regressions',function()
     assert.matches('%.groupBy%(F%.rtrim.-%.agg%(.-%.select%(.-SAS%.upcase',code)
   end)
 
+  it('uses named summaries before HAVING, derived metrics and ordering',function()
+    local code=compile([[
+      proc sql;create table audit as
+        select a.s,count(distinct b.id) as n,sum(b.x) as net,
+          sum(case when b.x<0 then 1 else 0 end) as debits,
+          calculated net/calculated n as avg_per_id
+        from src a left join ref b on a.id=b.id
+        group by a.s having calculated n>0 order by net desc;
+      quit;
+    ]],true)
+    assert.is_nil(code:find('__sas_summary',1,true),code)
+    assert.is_nil(code:find('.select(',1,true),code)
+    assert.matches('%.groupBy%(.-%.agg%(.-%.alias%("n"%).-%.alias%("net"%).-%.alias%("debits"%)',code)
+    assert.matches('%.filter%(.-F%.col%("n"%).-%.withColumn%(%s*"avg_per_id".-%.orderBy%(',code)
+    assert.matches('F.try_divide(F.col("net"), F.col("n"))',code,1,true)
+    assert.matches('F.col("net").desc_nulls_last()',code,1,true)
+  end)
+
+  it('keeps renamed keys, shadowing aggregates and hidden sort values distinct',function()
+    local code=compile([[
+      proc sql;create table audit as
+        select id as account,sum(x) as id,calculated id as copy
+        from src group by src.id order by count(*) desc;
+      quit;
+    ]],true)
+    assert.matches('%.alias%("__sas_agg_2"%).-%.select%(.-%.alias%("account"%).-%.alias%("id"%)',code)
+    assert.matches('F%.col%("id"%).-%.alias%("copy"%)',code)
+    assert.matches('%.orderBy%(F%.col%("__sas_order_1"%).-%.drop%("__sas_order_1"%)',code)
+  end)
+
+  it('batches independent grouped calculations but shares a referenced draw only once',function()
+    local code=compile([[
+      proc sql;create table grouped as
+        select id,sum(x) as net, calculated net*2 as twice, calculated net*3 as triple
+        from src group by id;
+      quit;
+    ]],true)
+    assert.matches('%.agg%(.-%.withColumns%(%s*{.-"twice":.-"triple":',code)
+    assert.is_nil(code:find('.select(',1,true),code)
+    code=compile([[
+      proc sql;create table grouped as
+        select id,count(*) as n,rand('uniform') as draw,calculated draw as copy
+        from src group by id;
+      quit;
+    ]],true)
+    local _,calls=code:gsub('F%.rand%(','')
+    assert.equals(1,calls,code)
+    assert.matches('%.agg%(.-%.withColumn%(.-F%.rand%(',code)
+  end)
+
   it('reuses a single random draw in WHERE, nested CALCULATED references and SELECT *',function()
     local code,tables,sql=compile([[
       proc sql;create table sample as

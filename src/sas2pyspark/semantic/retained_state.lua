@@ -96,13 +96,74 @@ local function variables(e,visit)
   for _,item in ipairs(e.args or e.values or {}) do variables(item,visit) end
 end
 
+local function independent(e,seeds,local_ids)
+  local ok=true
+  variables(e,function(col)
+    if seeds[col.version_id] or local_ids[col.version_id] then ok=false end
+  end)
+  return ok
+end
+
+local function independent_window(op,seeds,local_ids)
+  return independent(op.expr,seeds,local_ids) and independent(op.guard,seeds,local_ids)
+    and (not op.reset or independent(op.reset.guard,seeds,local_ids) and independent(op.reset.value,seeds,local_ids))
+end
+
+-- Multiple guarded replacements of one slot can share a single last-write
+-- window. In particular FIRST.key may reset a flag on the very row where a
+-- second condition sets it. The last matching assignment wins, even if its
+-- value is missing. Keep reads of intermediate versions on the fold path.
+local function replacements(ops,first,last,seeds,finals,retained,require_order)
+  local result,pending,intermediate={},{},{}
+  local function simple(e)
+    return e.kind=='variable' or e.kind=='literal' or e.kind=='missing'
+  end
+  for i,op in ipairs(ops) do
+    if i<first or i>last then
+      result[#result+1]=op
+    elseif op.kind=='assign' and not op.temporary and retained[op.target.name:lower()] then
+      local key=op.target.name:lower()
+      local previous=pending[key]
+      local e=op.expr
+      if e.kind~='conditional' or e.if_false.kind~='variable' then return end
+      local prior=e.if_false.version_id
+      if previous and prior~=previous.target.version_id or not previous and seeds[prior]~=key then return end
+      -- Guards can appear in both the write indicator and the chosen value.
+      -- Never repeat volatile calls or skip evaluation of a checked expression.
+      local guard,value=e.test,e.if_true
+      if not (simple(guard) or guard.kind=='binary' and guard.type.kind=='boolean'
+          and simple(guard.left) and simple(guard.right)) or not simple(value)
+          or not independent(guard,seeds,intermediate) or not independent(value,seeds,intermediate) then return end
+      if previous then
+        value={kind='conditional',test=guard,if_true=value,if_false=previous.expr,type=e.type,span=e.span}
+        guard={kind='binary',operator='or',left=previous.guard,right=guard,type={kind='boolean'},span=e.span}
+      end
+      local write={kind='ordered_value',mode='retain',target=op.target,span=op.span,
+        expr=value,guard=guard,initial=retained[key].initial}
+      local id=op.target.version_id
+      if finals[id] then
+        write.order=require_order(op)
+        result[#result+1]=write
+        pending[key]=nil
+      else
+        pending[key]=write
+        intermediate[id]=true
+      end
+    elseif op.kind=='assign' or op.kind=='ordered_value' or op.kind=='ordered_sum' then
+      if not independent_window(op,seeds,intermediate) then return end
+      result[#result+1]=op
+    else return end
+  end
+  if not next(pending) then return result end
+end
+
 function M.fold(step,initials,retained,bindings,require_order,warn,reject)
   local seeds,finals={},{}
   for _,op in ipairs(initials) do
     local key=op.target.name:lower()
     local col=bindings[key]
     if op.retain and retained[key] and col.version_id~=op.target.version_id then
-      seeds[op.target.version_id]=col.version_id
+      seeds[op.target.version_id]=key
       finals[col.version_id]=op.target.version_id
     end
   end
@@ -118,6 +179,8 @@ function M.fold(step,initials,retained,bindings,require_order,warn,reject)
   end
   -- A straight overwrite never consults previous state.
   if not first or not last or first>last then return end
+  local windows=replacements(ops,first,last,seeds,finals,retained,require_order)
+  if windows then step.statements=windows;return end
   local start=ops[first]
   local result,local_ids,seen={}, {}, {}
   local plan={kind='retained_chain',order=require_order(start),span=start.span,
@@ -125,7 +188,11 @@ function M.fold(step,initials,retained,bindings,require_order,warn,reject)
   for i=1,first-1 do result[#result+1]=ops[i] end
   for i=first,last do
     local op=ops[i]
-    if op.kind=='assign' then
+    if op.kind=='assign' and op.temporary and independent(op.expr,seeds,local_ids) then
+      -- A saved IF/ELSE predicate can feed an independent sum window, even
+      -- when other assignments really do need the ordered recurrence.
+      result[#result+1]=op
+    elseif op.kind=='assign' then
       variables(op.expr,function(col)
         local id=col.version_id
         if not local_ids[id] and not seeds[id] and not seen[id] then
@@ -139,13 +206,9 @@ function M.fold(step,initials,retained,bindings,require_order,warn,reject)
     elseif op.kind=='ordered_value' or op.kind=='ordered_sum' then
       -- Independent windows can run before the recurrence. A retained value
       -- feeding a queue that in turn feeds the recurrence would be cyclic.
-      local function independent(e)
-        if local_ids[e.version_id] or seeds[e.version_id] then
-          reject(op,'SEM-RETAIN-UPDATE','A window between retained updates depends on the current retained state')
-        end
+      if not independent_window(op,seeds,local_ids) then
+        reject(op,'SEM-RETAIN-UPDATE','A window between retained updates depends on the current retained state')
       end
-      variables(op.expr,independent); variables(op.guard,independent)
-      if op.reset then variables(op.reset.value,independent);variables(op.reset.guard,independent) end
       result[#result+1]=op
     else
       reject(op,'SEM-RETAIN-UPDATE','Place loops, filters and OUTPUT outside the sequence of retained updates')

@@ -27,7 +27,7 @@ import os
 import re
 from collections.abc import Mapping
 
-from pyspark.sql import SparkSession
+from pyspark.sql import SparkSession, functions as F
 
 
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
@@ -99,6 +99,8 @@ class SasSession:
         self._libraries[library.lower()] = schema
 
     def _resolve(self, dataset):
+        if not isinstance(dataset, str):
+            raise ValueError(f"Expected a Delta catalog table name: {dataset!r}")
         parts = dataset.split(".")
         if len(parts) == 1:
             parts.insert(0, self.spark.catalog.currentDatabase())
@@ -280,13 +282,30 @@ class JobIO:
             return snapshot(frame)
         return frame
 
-    def write(self, frame, name):
+    @staticmethod
+    def output_frame(frame, *dates):
+        """Normalize only the exposed result. Intermediate SAS calculations retain days and padding."""
+        updates = {}
+        for name, dtype in frame.dtypes:
+            col = F.col("`" + name.replace("`", "``") + "`")
+            if name in dates:
+                if dtype in ("date", "timestamp", "timestamp_ntz"):
+                    updates[name] = col.cast("date")
+                else:
+                    updates[name] = F.date_add(F.lit("1960-01-01").cast("date"), col.cast("int"))
+            elif dtype == "string":
+                trimmed = F.rtrim(col)
+                updates[name] = F.when(trimmed != "", trimmed)
+        return frame.withColumns(updates) if updates else frame
+
+    def write(self, frame, name, *dates):
         """A runtime macro may redirect a permanent output to WORK."""
         key = self._key(name)
         if key.startswith("work."):
             self.work[key.split(".", 1)[1]] = frame
             return
-        self._delta.write(frame, self._outputs.get(key, key if self._schema else name), mode="replace")
+        target = self._outputs.get(key, key if self._schema else name)
+        self._delta.write(self.output_frame(frame, *dates), target, mode="replace")
 
     def append_work(self, name, rows):
         """A WORK base supplied at the job boundary is optional."""
@@ -307,8 +326,8 @@ class JobIO:
                 raise ValueError(f"Mutation requires the same catalog input and output for {name}")
         return target
 
-    def append(self, frame, name, *, txn_id):
+    def append(self, frame, name, *dates, txn_id):
         key = self._key(name)
         target = self._outputs.get(key, key if self._schema else name)
-        self._delta.write(frame, target, mode="append", txn_id=txn_id)
+        self._delta.write(self.output_frame(frame, *dates), target, mode="append", txn_id=txn_id)
         return self._delta.read(target)

@@ -176,6 +176,25 @@ def varying(value, length, width):
     return F.decode(F.encode(padded, "UTF-8").substr(F.lit(1), size), "UTF-8")
 
 
+def _numeric_field(v, result, width):
+    return (F.when(v.isNull(), F.lit(".".rjust(width)))
+            .when(F.length(result) <= width, F.lpad(result, width, " "))
+            .otherwise(F.lit("*" * width)))
+
+
+def put_native_date(day, pattern, width):
+    """Format a Spark DATE using the same SAS width and missing-value rules."""
+    return _numeric_field(day, F.upper(F.date_format(day, pattern.replace("#", "'M'"))), width)
+
+
+def put_date(value, pattern, width):
+    """Use a compile-time date pattern without the general format registry."""
+    v = number(value)
+    days = F.when(v.between(-2147483648, 2147483647), v.cast("int"))
+    day = F.date_add(F.lit(_EPOCH).cast("date"), days)
+    return _numeric_field(v, F.upper(F.date_format(day, pattern.replace("#", "'M'"))), width)
+
+
 def put(value, fmt, *, rules=None, locale="en_US"):
     """Format a Column or literal. Supply rules for a custom VALUE mapping."""
     name = fmt.strip().upper()
@@ -187,12 +206,10 @@ def put(value, fmt, *, rules=None, locale="en_US"):
     if family.startswith("$"):
         text = F.coalesce(column(value).cast("string"), F.lit(""))
         return char_pad(F.upper(text) if family == "$UPCASE" else text, width)
-    v = number(value)
     if family in DATES:
-        days = F.when(v.between(-2147483648, 2147483647), v.cast("int"))
-        pattern = DATES[family][width]
-        result = F.upper(F.date_format(F.date_add(F.lit(_EPOCH).cast("date"), days), pattern.replace("#", "'M'")))
-    elif family == "WORDDATE":
+        return put_date(value, DATES[family][width], width)
+    v = number(value)
+    if family == "WORDDATE":
         days = F.when(v.between(-2147483648, 2147483647), v.cast("int"))
         day = F.date_add(F.lit(_EPOCH).cast("date"), days)
         tail = " d, yyyy" if width >= 12 else ""
@@ -225,9 +242,7 @@ def put(value, fmt, *, rules=None, locale="en_US"):
     else:
         fill = f"0{width}" if family == "Z" else ""
         result = F.format_string(f"%{fill}.{decimals}f", v)
-    return (F.when(v.isNull(), F.lit(".".rjust(width)))
-            .when(F.length(result) <= width, F.lpad(result, width, " "))
-            .otherwise(F.lit("*" * width)))
+    return _numeric_field(v, result, width)
 
 
 def input(value, fmt, *, rules=None, datestyle="MDY", yearcutoff=1926):

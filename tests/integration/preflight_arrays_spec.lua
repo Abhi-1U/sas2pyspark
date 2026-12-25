@@ -76,6 +76,27 @@ describe('PySpark pre-deployment checks',function()
     assert.is_true(ok.sql.authoritative)
   end)
 
+  it('accepts explicitly mapped LIBNAME directories but still blocks ignored settings',function()
+    local opts={spark_schema='analytics',fail_on_incomplete=true}
+    local ok=compile('libname out "/private/path"; data out.saved; x=1; run;',opts)
+    assert.is_true(ok.ok)
+    assert.equals('SAS-LIBNAME-MAPPED',ok.diagnostics[1].code)
+    assert.equals('info',ok.diagnostics[1].severity)
+    assert.matches('io.write(df_analytics_saved, "analytics.saved")',ok.sql.python,1,true)
+    assert.is_nil(ok.sql.python:find('/private/path',1,true))
+    for _,declaration in ipairs{
+      'libname out oracle user=x password=y;',
+      'libname out "/private/path" access=readonly;',
+      'libname out "&unknown.";','libname out clear;',
+      'libname out "/first"; libname out "/second";',
+      '%macro bind(p); libname out &p; %mend; %bind("/first"); %bind(oracle);'
+    } do
+      local r=compile(declaration..' data out.saved; x=1; run;',opts)
+      assert.is_false(r.ok,declaration)
+      assert.same({'SAS-LIBNAME-IGNORED'},r.metadata.incomplete_codes)
+    end
+  end)
+
   local partial=[[
     data result; x=beta(2,3); run;
     proc export data=result outfile="skip.xlsx" dbms=xlsx; run;

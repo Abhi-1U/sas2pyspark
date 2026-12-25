@@ -82,6 +82,17 @@ local function multiline_cases(tokens)
 end
 
 local M={}
+-- SQL fallbacks have their own window layout. Inspect emitted clauses only,
+-- ignoring quoted identifiers, literals and comments via the existing lexer.
+function M.global_window(source)
+  if not source:find('OVER',1,true) then return false end
+  local tokens=lex:match(source)
+  for i=1,#tokens-2 do
+    if tokens[i][2]=='OVER' and tokens[i+1][2]=='(' and tokens[i+2][2]~='PARTITION' then return true end
+  end
+  return false
+end
+
 function M.replace_relation(source,identifier,replacement)
   local tokens,finish=lex:match(source)
   local parts={}

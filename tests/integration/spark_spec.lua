@@ -279,6 +279,63 @@ describe('Spark SQL compilation',function()
     end)
   end)
 
+  it('keeps explicitly reset sums local to the individual observation',function()
+    local source=[[
+      data forecast;
+        set work.orders;
+        projected=amount;
+        do yr=1 to 5 while (projected<2000);
+          projected=round(projected*1.15,0.01);
+        end;
+        steps=0;
+        do k=10 to 1 by -3;
+          steps+k;
+        end;
+      run;
+    ]]
+    local r=compiler.transpile(source,{dialect='pyspark',schema_provider=schema,
+      spark_temporal_mode='native',spark_lazy_work=true,standalone=true,fail_on_incomplete=true})
+    assert.is_true(r.ok,r.diagnostics[1] and r.diagnostics[1].message)
+    local code=r.sql.python
+    assert.matches('can_leave=True',code,1,true)
+    assert.is_nil(code:find('collect_list',1,true))
+    assert.is_nil(code:find('sas_runtime',1,true))
+    assert.is_nil(code:find('addPyFile',1,true))
+  end)
+
+  it('carries implicit loop sums in verified order, including a reset and OUTPUT',function()
+    local source=[[
+      data history;
+        set work.orders;
+        retain running 10;
+        if id=3 then running=0;
+        do k=1 to 3 until (running>=5000);
+          if k=2 then continue;
+          running+amount;
+          output;
+        end;
+      run;
+    ]]
+    local opts={observation_order={key='id',stable=true,unique=true,source='metadata'}}
+    local sql=compile(source,opts)[1].sql
+    assert.matches('COLLECT_LIST(',sql,1,true)
+    assert.matches('ORDER BY `id` ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW',sql,1,true)
+    assert.matches('LATERAL VIEW EXPLODE',sql,1,true)
+  end)
+
+  it('rejects unordered carried sums, invalid targets and nonnumeric addends',function()
+    for _,case in ipairs{
+      {'set work.orders; do i=1 to 2; counter+1; end;','SEM-ORDER-REQUIRED'},
+      {'do i=1 to 2; i+1; end;','SEM-SUM-WRITES'},
+      {'length t $3; do i=1 to 2; t+i; end;','SEM-SUM-TYPE'},
+      {"do i=1 to 2; t+'bad'; end;",'SEM-SUM-TYPE'},
+    } do
+      local r=compiler.transpile('data out; '..case[1]..' run;',{dialect='pyspark',schema_provider=schema})
+      assert.is_false(r.ok,case[1])
+      assert.equals(case[2],r.diagnostics[1].code,case[1])
+    end
+  end)
+
   it('uses the source sequence and an explicit ROWS frame for a SAS sum statement',function()
     local result=compiler.transpile('data w; set work.events; total+amount; run;',{
       dialect='pyspark',schema_provider={['work.events']={

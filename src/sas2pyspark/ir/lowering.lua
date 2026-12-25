@@ -425,7 +425,12 @@ local function lookup_targets(step,names)
 end
 local function lower_loop(st,ctx)
   local plan={guard=st.guard and lower_expr(st.guard,ctx),
-    fields=copy(st.fields),body={}}
+    fields=copy(st.fields),body={},order=copy(st.order)}
+  for i,field in ipairs(st.fields) do
+    if field.reset then
+      plan.fields[i].reset={guard=lower_expr(field.reset.guard,ctx),value=lower_expr(field.reset.value,ctx)}
+    end
+  end
   if st.condition then
     plan.test,plan.condition=st.test,lower_expr(st.condition,ctx)
   else
@@ -572,7 +577,7 @@ function M.lower_data_step(step,ctx)
   if step.by_plan and #step.by_plan.flags>0 then
     local by=step.by_plan
     graph=node(ctx,'GroupFlag',by,{input=graph,plan={kind='by_prefix',order=copy(by.order),
-      prefix=copy(by.prefix),flags=copy(by.flags),notsorted=by.notsorted}})
+      prefix=copy(by.prefix),flags=copy(by.flags),notsorted=by.notsorted,sorted=by.sorted}})
   end
   if step.merge and step.merge.left_marker then
     local left=step.merge.left_marker
@@ -638,13 +643,17 @@ function M.lower_program(model,validation,opts)
   for _,step in ipairs(ordered_values(assert(model.steps,'semantic model steps required'))) do
     if step.kind=='data_step' then reserve_user_columns(ctx,step) end
   end
-  local subgraphs={}
+  local subgraphs,logical_sorts={},{}
   for _,step in ipairs(ordered_values(assert(model.steps,'semantic model steps required'))) do
     local graph
     if step.kind=='data_step' then graph=M.lower_data_step(step,ctx)
     elseif step.kind=='proc' then
       -- Logical sorts have already supplied the order to later semantic plans.
-      if not step.logical_sort then graph=M.lower_proc(step,ctx) end
+      if step.logical_sort then
+        -- Retain the source position for generated review comments without
+        -- creating an executable operation or a duplicate table output.
+        logical_sorts[#logical_sorts+1]={after=#subgraphs,line=step.span.start_line,message=step.plan.order_note}
+      else graph=M.lower_proc(step,ctx) end
     else append(ctx,diagnostic('IR-003','Unknown model step: '..tostring(step.kind),step.span)) end
     if graph then
       graph.external_inputs=step.external_inputs
@@ -653,7 +662,7 @@ function M.lower_program(model,validation,opts)
   end
   local has_error=#ctx.diagnostics>0
   local result=I.lowered_node(ctx,'IRProgram',model,{subgraphs=subgraphs,nodes=ctx.nodes,lets=model.lets,macro_stubs=model.macro_stubs,
-    internal_columns=copy(ctx.internals),validated=not has_error,
+    internal_columns=copy(ctx.internals),validated=not has_error,logical_sorts=logical_sorts,
     authoritative=not has_error,missing_policy=ctx.opts.missing_policy or 'preserve'})
   if not has_error then
     local ok,message=I.validate(result)

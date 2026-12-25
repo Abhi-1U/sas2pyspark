@@ -134,7 +134,8 @@ A DATA step DELETE discards the current observation. It never removes a table.
 PROC IMPORT, PRINTTO and TEMPLATE remain unsupported.
 
 The reporting, statistics, model and time-series procedures above require
-`--target pyspark --output-format python`. Use `--standalone` to inline the
+`--target pyspark` with Python or [interactive notebook](#interactive-jupyter-notebooks)
+output. Use `--standalone` to inline the
 selected implementations and their dependencies. A report adds a DataFrame
 to `queries`. A named output goes through the usual table writer or lazy WORK
 instead. For lazy WORK, use `work, queries = run(spark, inputs=inputs)`.
@@ -809,7 +810,7 @@ Idiomatic emission uses clean formatting and rejects explicit `raw` style.
 | Option | Strict default | Idiomatic default | Effect |
 | --- | --- | --- | --- |
 | `--spark-rounding` | `strict` | `idiomatic` | Use SAS fuzzing or Spark half-up rounding for powers of ten from 1e-15 to 1e15. |
-| `--spark-arithmetic` | `strict` | `idiomatic` | Both settings guard nonfinite results of binary arithmetic. The option remains for compatibility. |
+| `--spark-arithmetic` | `strict` | `idiomatic` | Strict keeps DATA-step sum statements in observation order. Idiomatic allows distributed SUM in eligible BY summaries. Both guard nonfinite binary results. |
 | `--spark-write-order` | `preserve` | `skip` | Omit eligible final PROC SORT and PROC SQL write sorts. Keep survivor selection, window ordering and ordered result queries. |
 
 For example, `--spark-fidelity idiomatic --spark-rounding strict` keeps SAS
@@ -926,6 +927,19 @@ The join uses `df_priced` and `df_customers` to build `df_enriched`. Spark SQL
 receives `df_enriched` directly as a DataFrame argument. The output dictionary
 is assembled only for callers at the end of the job.
 
+By default, `run()` contains the sequence of DataFrame transformations in
+source order. Runtime helpers and callbacks for operations such as loops
+can still be functions. Use `--spark-step-functions` with clean Delta output
+to extract eligible transformations into separately testable functions.
+For lazy WORK this applies to pipelines of at least four steps without
+shared runtime captures or macro stubs.
+
+When PROC SQL builds a grouped summary with `CALCULATED`, idiomatic output
+uses the requested metric names in `.agg()` where possible. Independent ratios
+and other derived fields can be added together with `.withColumns()`. Hidden
+sort fields, name collisions and dependencies between metrics may require
+additional projections.
+
 For a standalone job, supply JSON mappings of logical names to catalog names.
 
 ```sh
@@ -937,9 +951,9 @@ spark-submit job.py \
 - Input keys are case-insensitive. `orders` and `WORK.ORDERS` are equivalent.
   An unmapped external input raises an error unless it is a permanent table
   with `--spark-schema`. DataFrame inputs are used directly.
-- One-level and WORK outputs stay local to each invocation. The return value is
-  a dictionary of WORK results keyed by lowercase member name and a list of
-  query DataFrames in SAS order. Spark SQL accepts DataFrames as query inputs.
+- One-level and WORK outputs stay local to each invocation. `--outputs`
+  rejects these names. The return value is a dictionary of WORK results
+  keyed by lowercase member name and a list of query DataFrames in SAS order.
 - Permanent outputs use the existing Delta create-or-replace policy. Unmapped
   destinations keep their SAS names. Use one- or two-part physical table
   names in the active catalog. Configure partition layouts by physical name.
@@ -952,6 +966,175 @@ spark-submit job.py \
 
 See the [generated job](examples/native_inputs/lazy.py) and
 [Docker validation](examples/native_inputs/check_lazy.py).
+
+#### Reuse expensive DataFrames across writes
+
+Add `--spark-persist-reused` to `--spark-lazy-work` to cache expensive
+intermediate results that feed multiple Delta writes. The compiler tracks
+each version of a table separately. It considers joins, grouped queries,
+sorts, ranks, loops and stateful operations. Multiple references within
+one write or returning a WORK result alone do not trigger persistence.
+
+The generated `run()` releases its own caches on success and on exceptions.
+An existing cache owned by the caller stays in place. A later action on
+a returned WORK frame may recompute its lineage. Leave the option off when
+memory is tight or when the extra writes share little work.
+
+#### Save selected results to Delta
+
+Name the permanent copies in SAS. For example, the following two steps
+leave the inputs in WORK and write two managed tables when compiled with
+`--spark-lazy-work --spark-schema analytics`.
+
+```sas
+libname results "/data/analytics";
+data results.master;
+  set work.master;
+run;
+data results.txn_full;
+  set work.txn_full;
+run;
+```
+
+Both `run(spark)` and the generated command write `analytics.master` and
+`analytics.txn_full`. To redirect the first table, pass
+`--outputs '{"results.master":"review.master"}'` to the generated job.
+The other permanent table still uses its default destination. Rerunning
+replaces each compatible Delta table in a separate transaction. An existing
+table with a different column type requires an explicit schema migration or
+a new destination.
+
+With `--spark-lazy-work`, a single-output DATA step can also update a
+permanent table that a previous single-output DATA step built in this job.
+Use fixed table names and either one SET input or a MERGE. For example,
+
+```sas
+data results.detail;
+  set work.claims;
+run;
+data results.detail;
+  set results.detail;
+  paid = coalesce(claim_amt, 0);
+run;
+proc sort data=results.detail;
+  by descending paid claim_id;
+run;
+data results.detail;
+  set results.detail;
+  seq_no + 1;
+run;
+```
+
+Steps read the preceding DataFrame. Only the final version, including
+`paid` and `seq_no`, is written to Delta. A rerun checks that final schema
+against the existing table. A schema CSV or an in-place sort of an external
+table alone cannot authorize its replacement. Use a distinct destination
+when reading an external table for the first time.
+
+By default, lazy WORK jobs keep dates as numeric SAS days since 1960-01-01 in WORK.
+At permanent Delta writes, the compiler converts known SAS calendar fields to
+Spark `DATE`. It uses type, format, informat and expression metadata.
+Numeric durations, times and datetimes retain their numeric units. Declare
+dates with a format such as `format start_date date9.;` if the source only
+provides untyped numbers.
+
+SAS calculations retain their character widths. Returned WORK DataFrames
+and permanent writes trim trailing spaces, preserve leading spaces and map
+all-blank strings to null. Compile with `--spark-work-format sas` to inspect
+the original WORK padding. This option leaves the permanent output unchanged.
+
+#### Native dates and timestamps
+
+Use `--spark-temporal-mode native` for Parquet or Delta jobs whose calendar
+fields should remain Spark `DATE` and `TIMESTAMP` columns, including in WORK.
+The flag selects clean, idiomatic PySpark Python output and works with
+`--standalone`. In Lua, set `spark_temporal_mode='native'`. Omitting it or
+passing `--spark-temporal-mode sas` keeps the default numeric behavior.
+
+```bash
+lua cli/sas2pyspark -i input.sas -s schema1.csv -t pyspark \
+  --output-format python --spark-profile minio-delta --spark-schema analytics \
+  --spark-lazy-work --spark-temporal-mode native --standalone -o input_native.py
+```
+
+Use CSV types `date` and `datetime`, or numeric fields with SAS formats such
+as `DATE9.` and `DATETIME20.`. The compiler also recognizes direct arguments
+of calendar functions with known units. Specify the units explicitly for
+ambiguous numeric fields. Bare numbers remain numbers. Numeric calendar
+inputs use SAS days or seconds since 1960-01-01. Counts, durations and
+time-of-day values remain numeric. For a datetime argument use `DTMONTH`
+or extract its date with `DATEPART` before using `MONTH` intervals.
+
+Simple DATA steps and PROC SQL projections emit Spark column expressions.
+For example, `intnx('month',d,1,'same')` uses `F.add_months`. A lower-bound
+filter against a date literal can be pushed down to Parquet. Standalone
+jobs include only the Spark helpers required by the program.
+
+| SAS operation | Native temporal behavior |
+| --- | --- |
+| `INTNX` | Beginning, middle, end and same alignments, including variable-length periods. |
+| `INTCK` | Discrete boundary counts and continuous anniversary counts in both directions. |
+| Interval specifications | Standard intervals, multiples and shifts such as `YEAR.4`, `QTR2.3` and `DTHOUR8.7`, plus supported weekday, submonth, ISO and retail calendars. With a known interval, the method or alignment can vary by row. |
+| `MERGE`, multi-input `SET` and SQL unions | Preserve date and timestamp fields and typed missing values. Sequential MERGE carries earlier observations within a BY group and respects explicit missing updates. |
+| `RETAIN`, `LAG`, `DIF` and DO | Carry typed calendar values in windows, dependent state and loop snapshots. Differences are days for dates and seconds for timestamps. |
+| `PROC RANK`, `PROC MEANS` and `PROC SUMMARY` | Order native fields, preserve calendar extrema, and return numeric ranks, ranges and counts. |
+
+Native mode keeps the same observation-order requirements. Supply
+`--observation-order` when sequence matters, especially for repeated MERGE
+keys. A retained calendar value initialized from a matching input column
+at `FIRST.key` can use a partitioned window when the BY order is known.
+Conditional resets and disjoint groups keep the general reset logic.
+Dependent RETAIN chains can replay the ordered prefix at each row,
+which can be expensive on large groups. Check `SAS-RETAIN-FOLD` warnings.
+
+An interval name supplied by a column or a retained macro can change the
+unit at runtime. These calls keep the existing SAS calculation. Use a
+literal interval when the calendar is known. Operations requiring the
+actual SAS number, including explicit rounding of an absolute date,
+convert the operand to days or seconds. Numeric inputs and DATALINES
+values are converted once when entering a typed path.
+
+##### Choosing how to represent SAS datetimes
+
+Use `--spark-timestamp-mode ntz` with native mode for historical SAS clock
+readings whose timezone is unknown. Keep your existing SAS schema. In Lua,
+set `spark_temporal_mode='native', spark_timestamp_mode='ntz'`.
+
+```bash
+lua cli/sas2pyspark -i input.sas -s schema1.csv -t pyspark \
+  --output-format python --spark-profile minio-delta --spark-schema analytics \
+  --spark-lazy-work --spark-temporal-mode native --spark-timestamp-mode ntz \
+  --standalone -o input_ntz.py
+```
+
+| Mode | Spark representation | When to use it |
+| --- | --- | --- |
+| `--spark-temporal-mode sas` | Numeric days and seconds in WORK | Existing SAS numeric pipelines |
+| `--spark-temporal-mode native` with `--spark-timestamp-mode ltz` or no timestamp flag | Spark TIMESTAMP with the standard session defaults | Instants displayed and processed in the Spark session zone |
+| `--spark-temporal-mode native --spark-timestamp-mode ntz` | TIMESTAMP_NTZ in WORK and permanent outputs | Values whose calendar and clock fields must stay unchanged across session zones |
+
+Both native modes use DATE for dates and numeric values for durations,
+counts and times of day. NTZ preserves the original clock reading, including
+`2024-03-10 02:30:00` in a New York session, even though the clocks skipped
+that hour. A repeated time such as `2024-11-03 01:30:00` cannot distinguish
+the two occurrences. NTZ differences measure wall-clock seconds.
+
+NTZ jobs keep physical NTZ fields, parse timezone-free strings directly
+and add numeric SAS seconds to a timezone-free 1960 epoch. If a source
+already contains a TIMESTAMP instant, Spark uses the session zone to obtain
+its clock fields when casting to NTZ. Set `spark.sql.session.timeZone`
+consistently for those inputs and for current date/time functions. The
+compiler does not infer a source zone or change `spark.sql.timestampType`.
+In the default native mode, NTZ inputs are interpreted in the session
+zone. UTC enables faster arithmetic for instants.
+
+Check that all Delta readers and writers support the `timestampNtz` table
+feature. Use a new destination or migrate an existing DOUBLE or TIMESTAMP
+column explicitly. The compiler checks the target types before replacing
+the table. This option does not change which outputs are permanent.
+
+See the [standalone correctness tests](docs/native-temporal-benchmark.md)
+and [comparison of all three modes](docs/ntz-temporal-benchmark.md).
 
 #### Native Spark input schemas
 
@@ -985,7 +1168,7 @@ data report;
 run;
 ```
 
-In both fidelity modes, numeric SAS day counts pass through unchanged.
+With the default `--spark-temporal-mode sas`, numeric SAS day counts pass through unchanged.
 Spark dates and timestamps become days since 1960-01-01, using the Spark
 session time zone for timestamps with an instant. This also changes the
 carried-through numeric `order_date` column. For a physical string in a SAS
@@ -1018,8 +1201,9 @@ Spark schemas, reuses matching DataFrames, and casts only fields that need
 conversion. It fills absent fields with blanks or numeric NULLs, adjusts
 declared character width differences, and calls `unionByName` while keeping
 duplicates. Output columns follow first appearance across the inputs.
-Spark DATE and TIMESTAMP fields in the `dates` and `datetimes` groups are
-converted to SAS days and seconds using the Spark session time zone.
+In numeric mode the `dates` and `datetimes` groups become SAS days and
+seconds. Native mode keeps the configured Spark calendar types, including
+typed nulls when one SET or UNION input lacks a field.
 Input options such as WHERE run before alignment. Use SAS numeric time units
 when a filter depends on those units.
 
@@ -1230,6 +1414,84 @@ columns and separates long CASE branches and lambda bodies. Generated Python
 labels steps with SAS source lines and uses multiline SQL blocks where
 indentation is safe. Use `--target spark` with the same style for standalone SQL.
 
+For PySpark, the clean CLI wraps long nested calls, containers, lambdas and
+window expressions using Python's tokenizer. The formatter compares Python
+syntax trees before accepting a change. It leaves comments, multiline SQL
+and long literal values intact. Plain Python jobs can still be generated
+without Python on the compiler host, using the Lua emitter's layout.
+Idiomatic loops use the SAS index and variable names for callbacks and state
+slots. Sequential MERGE inputs and read columns include their source names.
+Internal names are disambiguated without renaming output columns.
+
+### Interactive Jupyter notebooks
+
+Use `--output-format ipynb` with `--target pyspark` to generate a Jupyter
+notebook. The compiler uses the Python 3.9+ standard library for this
+conversion. The following example embeds the required helpers and represents
+WORK datasets as lazy DataFrames.
+
+```sh
+lua cli/sas2pyspark --target pyspark --output-format ipynb \
+  --input examples/getting_started/orders.sas \
+  --schema examples/getting_started/inputs.csv \
+  --spark-profile minio-delta --spark-lazy-work --standalone \
+  --output orders.ipynb
+```
+
+Open the file in a PySpark kernel. The header explains the supplied flags,
+groups compiler messages by code with SAS source locations, and identifies
+known write destinations. It also shows effective arithmetic, rounding,
+missing-value and ordering settings, including implicit defaults.
+Review them before using **Run All**. A rerun can
+write permanent tables again. The input schema describes columns only.
+For the example, supply the `orders` table or set `inputs = {"orders": df_orders_input}`
+in the parameters cell using a DataFrame you have already prepared.
+
+The notebook reuses an existing Spark session or creates one with the
+selected profile. Storage access and Delta support must be available in
+that environment. The notebook leaves Spark running. With `--standalone`,
+the job helpers are embedded in a collapsible cell. No runtime package
+installation is required.
+
+The data flow table links to each transformation in execution order. Step
+headings report facts from the compiler's plan such as inputs, outputs, BY
+keys, duplicate handling, conditional output, loops, rank ties and merge
+strategy. A step's Markdown cell stores these facts under
+`metadata.sas_step`. The matching code cells carry `metadata.sas_step_id`.
+IDs distinguish repeated occurrences on the same source line within one
+compilation. The notes describe the program and do not infer business intent.
+
+By default each step shows its PySpark statements directly under the SAS
+heading. Both layouts keep the data flow, step descriptions, source-based
+names and expression formatting. Loops that need Spark callbacks still
+define those callbacks next to the calculation.
+
+Add `--spark-step-functions` to the example above to show eligible lazy WORK
+functions in their own cells just before their calls. These definitions use
+`metadata.sas_role = "definition"`. Standalone runtime helpers remain in a
+separate collapsible cell. Short pipelines, runtime macro captures and other
+ineligible steps retain their existing inline form.
+
+In lazy notebooks and scripts, successive
+static writes use distinct local DataFrames. For example, two updates to a
+new `work.sales` can bind `df_sales_v1`, `df_sales_v2`, then `df_sales`.
+The final `work["sales"]` entry and the physical destination names stay the
+same. A first update of an external input can read `df_sales_input`. Dynamic
+destinations, mutation and append targets, and jobs containing unresolved
+macro stubs keep their existing binding rules. Rerunning a deterministic
+transformation with unchanged inputs uses its predecessor again. This does
+not make external writes, random draws, or changing data sources repeatable.
+
+The transformation cells expose DataFrames directly in the kernel. Inspect
+`df_scored` after its DATA step or `work["scored"]` after the results cell
+when using lazy WORK. Query DataFrames are available in `queries`.
+After changing a value or rerunning a cell, rerun its dependent cells in
+order. The results cell releases caches created by `--spark-persist-reused`.
+If you stop early, use `_sas_cache.close()` when the setup cell created
+that cache. The next full run also releases outstanding job-owned caches.
+
+### Python scripts in notebooks
+
 Clean PySpark deployment jobs include notebook cell markers for macro defaults,
 connection setup, the generated job and its command-line entry point. Run the
 setup and definition cells, then call `run(spark, ...)` with your active session.
@@ -1243,7 +1505,7 @@ tables. When the compiler cannot establish those conditions, it emits the
 individual queries. The [SHOP examples](examples/shop_clean/README.md) show
 the generated layout and benchmark coverage.
 
-Clean `minio-delta` jobs generate named builders for their SAS steps. Eligible
+Clean `minio-delta` jobs keep SAS steps inline by default. Eligible
 plans use DataFrame operations and native `sas_runtime` Column helpers. This
 includes simple PROC SQL projections, joins and grouped summaries, ordered
 DATA-step state, and eligible numeric counted loops with one unconditional
@@ -1373,12 +1635,12 @@ numeric expressions for the bounds and increment. The increment defaults to
 lands on it. Nested counted loops, sequential assignments, and conditional
 OUTPUT use the values at the point of execution. After normal completion, its index
 holds the first value past the range, or its start value if it ran zero times.
-Spark uses `SEQUENCE` and a per-row accumulator by default. Set
-`spark_loop_strategy = 'auto'` or pass `--spark-loop-strategy auto` to emit
-`SEQUENCE` and `EXPLODE` directly for proven independent OUTPUT iterations.
-The PySpark target can compute the same accumulator with `withColumn` and
-expand an OUTPUT snapshot with `F.explode` when the DATA step has one output
-event. The independent expansion selected by `auto` uses the SQL path.
+Idiomatic PySpark expands independent index-only loops directly. In native
+temporal mode it also expands independent calendar assignments with one
+unconditional final OUTPUT. Spark explodes the indices and computes each
+row's fields directly. Use `--spark-loop-strategy fold` to force the per-row
+accumulator. On the Spark SQL path, `--spark-loop-strategy auto` enables
+direct `SEQUENCE` and `EXPLODE` for independent OUTPUT iterations.
 The compiler keeps the accumulator when a later iteration reads a prior value,
 an OUTPUT snapshot can contain prior-iteration state, or code reads the PDV
 after the loop. For independent nested loops, each output query evaluates the
@@ -1415,6 +1677,38 @@ observation per input row that reaches the end of the step.
 Counted loop bounds must be exact integers with magnitude up to 9,007,199,254,740,991.
 Spark raises an execution error for invalid dynamic bounds or a zero step.
 
+One counted range can also have a `WHILE` or `UNTIL` clause after the stop
+value or optional `BY` increment.
+
+```sas
+data forecast;
+  set policy(keep=pol_id premium);
+  projected = premium;
+  do yr = 1 to 5 while (projected < 2000);
+    projected = round(projected * 1.15, 0.01);
+  end;
+  steps = 0;
+  do k = 10 to 1 by -3;
+    steps + k;
+  end;
+run;
+```
+
+`WHILE` tests the current index and values before the body. A premium of
+2100 skips the body and leaves `yr=1`. `UNTIL` tests after the body, including
+on `CONTINUE`, before the index advances. An empty range runs neither body.
+In the example the second loop adds 10, 7, 4 and 1, leaving `steps=22` and
+`k=-2` on every observation.
+
+Inside iterative loops, `total + expression;` treats a missing contribution
+as zero. An unconditional reset such as `steps = 0;` before the loop keeps
+the calculation local to each row. Without a reset a new sum variable starts
+at zero (or its explicit RETAIN value) and carries across observations.
+For that case supply a reliable observation sequence, for example through
+`--observation-order`. The compiler reports `SAS-RETAIN-FOLD` because it
+replays the ordered prefix for each row. Keep updates to a carried sum
+inside one outer loop. Nested loops and conditional resets are supported.
+
 `DO WHILE (condition)` tests before each iteration and can run zero times.
 `DO UNTIL (condition)` runs the body at least once and tests after each
 iteration. `CONTINUE` skips the rest of the innermost iteration. `LEAVE`
@@ -1443,6 +1737,11 @@ loop needs a variable updated in the loop or a LEAVE that exits it.
 A loop that still needs another iteration after 1,000,000 iterations raises
 an execution error. List ranges and changes to an active counted index
 remain unsupported. Use ORDER BY when consuming loop output in a specific order.
+
+Run the [standalone loop tests](tests/integration/spark_counted_conditions.py)
+with `python3 tests/integration/spark_counted_conditions.py`. For separate
+compiler and Spark hosts, use `--generate DIR`, then `--jobs DIR` on the
+Spark host with the generated files.
 
 ### DATA-step SELECT groups and CALL MISSING
 
@@ -1635,6 +1934,69 @@ of `_N_` are supported in this mode. Expressions like `if _N_ = 1;` require
 sequential mode. Use the copied key for equality joins, not for ordering,
 arithmetic or counting.
 
+### Global row counters and ranking
+
+In idiomatic PySpark, `--spark-window-strategy` selects the implementation
+for sequential `_N_`, unconditional counters such as `seq_no + 1;` starting
+at zero, and PROC RANK without BY. The corresponding Lua option is
+`spark_window_strategy`. These settings work with `--standalone`.
+
+| Strategy | When to use it |
+| --- | --- |
+| `auto` (default) | Use estimated input size for counters and consider both size and distinct values for each global rank variable. |
+| `single` | Keep the simple ordered window for small results or environments without JVM access. Unit counters use a cumulative count with an explicit ROWS frame. |
+| `distributed` | Use range partitioning and exact offsets for large ordered populations or when estimates are unavailable. |
+
+Automatic planning keeps a single window for small inputs and for plans
+with no usable size estimate. At 2 million rows or 64 MiB, counters switch
+to distributed execution. For global PROC RANK the planner also checks how
+many distinct keys would enter the rank lookup.
+
+* If the estimated distinct count is at least 80% of the input row count,
+  use a single window to avoid a large lookup and join. Otherwise use
+  distributed ranking. Missing values are excluded from the lookup. All
+  input rows count toward the cost of sorting the single window.
+* At 8 million rows or 256 MiB, keep the distributed plan regardless of
+  cardinality to limit the load on one executor. These thresholds are
+  heuristics. Spark's estimates can differ from the actual data.
+* Use Spark optimizer column statistics when available. In the intermediate
+  size range, missing statistics trigger one parallel aggregate per PROC
+  RANK during `run()`. It counts rows and estimates distinct counts for
+  all remaining VAR columns together. This can rescan the input. Only the
+  summary row reaches Python. Both ranking algorithms compute exact ranks.
+
+For example, with 3 million rows and an estimated size of 70 MiB,
+`var amount customer_id;` can rank a frequently repeated amount using
+distributed lookup and a unique customer ID using a single window. A single
+window may produce Spark's `WindowExec` warning. Explicit modes skip the
+cardinality check, as do BY-group ranks and row counters.
+
+The distributed algorithm preserves the complete sort key including direction
+and missing-value placement. It computes prefix counts within ranges and adds
+the totals of earlier ranges. The driver collects only one total per occupied
+range. PROC RANK first reduces equal values to distinct keys or weighted
+frequencies, then joins the exact ranks back. The extra shuffle and join
+can cost more when almost every value is distinct.
+
+Distributed execution targets classic PySpark. It uses Spark's internal JVM
+DataFrame API to share one range exchange between the totals and local
+windows. Both passes must use identical range boundaries. Set
+`spark.sql.shuffle.partitions` for the cluster. Computing offsets starts
+work during `run()`, including for a distributed WORK result which the
+caller might never read. Use `single` to keep those transformations lazy.
+The automatic choice uses optimizer estimates, which can be inaccurate.
+
+These strategies preserve existing order requirements. Supply a reliable
+tie-breaker for order-sensitive rows. BY-group operations retain their local
+windows, and conditional sums or dependent retained values still use their
+stateful calculations. `SAS-WINDOW-001` warns for remaining global windows
+and when the automatic strategy can select a single window. A distributed
+counter does not guarantee the presentation order of a DataFrame or Delta
+table. Read with `orderBy("seq_no")` to display rows in sequence.
+
+See [standalone performance measurements and checks](docs/window-benchmark.md)
+and the [cardinality comparison](docs/rank-cardinality-benchmark.md).
+
 ### Running totals and BY-group flags
 
 ```sas
@@ -1665,6 +2027,58 @@ The runtime buffers and replays increments after the first overflow until
 the next reset. A long sequence after overflow can be costly. The retained
 assignment `total = total + amount;` propagates missing until reset.
 
+#### Choosing a group aggregate or a running window
+
+In idiomatic mode, the compiler checks which observations reach each output.
+For example, this step emits one row per region and customer.
+
+```sas
+data totals(keep=region customer n refunds total average);
+  set orders;
+  by region customer;
+  if first.customer then do;
+    n=0; refunds=0; total=0;
+  end;
+  n+1;
+  if amount<0 then refunds+1;
+  total+amount;
+  if last.customer then do;
+    average=total/n;
+    output;
+  end;
+run;
+```
+
+With native inputs, verified BY order and an observation sequence, the compiler
+can generate one `groupBy(...).agg(...)` for independent counts, conditional
+counts, totals and extrema. Arithmetic on the finished metrics follows the
+aggregate. SAS numeric missing sorts below zero, so the condition above includes
+missing amounts. Specify `if not missing(amount) and amount<0` to exclude them.
+
+Distributed floating-point SUM can round differently and cannot restart a
+total after an overflowing prefix. The generated Python marks these reductions
+with `SAS-SUM-001`. Add `--spark-arithmetic strict` to the idiomatic command
+when reconciling order-sensitive DATA-step totals.
+The compiler keeps ordered accumulation within each proven partition and
+can still group pure counts and extrema. This option does not change PROC SQL
+aggregate semantics.
+
+When detail rows are also needed, a reset on `FIRST.customer` can use a
+window partitioned by both `region` and `customer`. A reset on `FIRST.region`
+uses only the outer key. Counts and extrema share explicit row frames.
+Identical zero-initialized running totals over the same column can share a
+result. Retaining a field from the first observation preserves a missing
+first value. An unconditional numeric `prev=lag(amount);` followed by
+`if first.customer then prev=.;` can use a customer window for the masked
+value. Any use of the original queue still sees the previous group.
+
+The compiler checks sort metadata or a matching prefix of the observation
+order. `BY NOTSORTED`, unverified grouping, row-dependent reset values,
+and conditional queues keep their ordered behavior. Provide the real
+tie-breaker to choose survivors and the order within each group.
+
+#### Other retained values and queues
+
 Outside sum statements, RETAIN supports numeric and character initial values,
 grouped initializer lists, repeated assignments and dependent updates.
 See the [ordered state examples](docs/sequential-enhancements.md#dependent-retain-updates)
@@ -1679,6 +2093,11 @@ prefix to preserve per-observation rounding, so large groups can be expensive.
 With a known observation sequence, IF branches may contain sum statements
 and retained extrema such as `peak=max(peak, amount);` or
 `low=min(low, amount);`. A conditional reset can initialize each BY group.
+For example, `if first.id then flag=0;` followed by
+`if status='OPEN' then flag=1;` sets the flag even when the first row is
+open. Independent conditional sums between these assignments can use their
+own windows. A sum that reads an intermediate retained value in a circular
+dependency still raises `SEM-RETAIN-UPDATE`.
 
 `LAG`, `LAGn`, `DIF`, and `DIFn` work in DATA-step assignments and IF conditions.
 Each call site reads its own queue in the observation sequence, even across BY
@@ -1862,12 +2281,14 @@ region. Each variable has its own population. Missing values receive NULL
 and contribute to neither ranks nor denominators. Rows tied on a variable
 stay together, so some group numbers may be absent.
 
-The compiler emits PySpark DataFrame windows in idiomatic mode and Spark SQL
+The compiler emits PySpark DataFrame operations in idiomatic mode and Spark SQL
 windows in strict mode. Supply an explicit `DATA=` source and a separate
 `OUT=` target. No Python UDF or prior physical sort is needed.
 Ordinary `BY` values define the partitions. Trailing blanks in character
 keys are ignored. `BY NOTSORTED` is unsupported. Without `BY`, a global
-window can move the entire population to one Spark partition. Delta tables
+window can move the entire population to one Spark partition. See
+[global row counters and ranking](#global-row-counters-and-ranking) for
+the exact distributed alternative. Delta tables
 have no guaranteed read order. Use an explicit sort for downstream ordering.
 
 Use one new `RANKS` name per explicit numeric `VAR` name. Omitting `RANKS`
@@ -1920,6 +2341,13 @@ keys alone. Without a verified sequence, `SEM-BY-TIES` warns that Spark
 can choose different first and last rows among ties. BY NOTSORTED,
 running totals and other sequence-dependent operations still need order evidence.
 
+An unconditional row counter such as `seq_no + 1;` can use the declared
+sort order of a single SET input in idiomatic PySpark. If the sort keys
+can tie, `SAS-ORDER-003` warns that remaining input values break ties.
+For a grouped PROC SQL summary, the compiler can recover the exact sequence
+when all ORDER BY terms are projected and include every grouping key.
+This applies to one row per group and excludes remerged detail rows.
+
 When BY keys can tie, supply a verified observation sequence for operations
 that depend on which row comes first. The compiler can also use a declared
 unique key covered by the sort keys. A single SET with implicit output can
@@ -1932,7 +2360,13 @@ materialized intermediate table loses that evidence. Without a
 deterministic order, dependent steps can raise
 `SEM-ORDER-REQUIRED`.
 
-In idiomatic PySpark, `NODUPKEY` without observation metadata warns with
+With `--spark-lazy-work`, PROC SORT can recover input order from a WORK table
+created directly by a single INPUT and DATALINES block without executable
+transformations. Unless an explicit sequence is supplied, `NODUPKEY`, `NODUP`
+and `NODUPRECS` use the original line order to break ties. The ordinal remains
+private to the sort and never appears in the WORK or `DUPOUT=` schemas.
+
+In idiomatic PySpark, `NODUPKEY` without a known observation order warns with
 `SEM-SORT-TIES`. Generated Python also marks the affected step with
 `# WARNING SAS-ORDER-001`, including the SAS line, input dataset and BY keys.
 If conflicting rows matter, review the survivor rule. Use a window partitioned
@@ -1943,13 +2377,18 @@ select any survivor using `dropDuplicates`. SAS character keys are compared
 after trimming trailing blanks and treating nulls as blanks. For `DUPOUT=`,
 a shared window ranks rows by input values in column order. This produces
 complementary outputs, but the survivor can differ from the first SAS row.
-Supply `--observation-order` when that choice matters.
+Supply `--observation-order order.csv` to the **Lua compiler** when that
+choice matters. The compiler uses this metadata to choose windows and
+MERGE strategies. A change to the sequence requires regenerating the script.
 
 With idiomatic native inputs, PROC SORT supports mixed numeric and character
 keys, descending keys, output renames and verified duplicate selection. Use
 `--spark-write-order preserve` to request a final sort before writing. The
 default skips that final sort while retaining the windows needed for selection.
-Delta readers must still request any required presentation order.
+`SAS-WRITE-ORDER` reports skipped final sorts and their keys, including SQL
+`ORDER BY` on table creation. `SAS-WINDOW-001` flags global windows that
+can move all rows to one partition. Delta readers must still request any
+required presentation order.
 
 `NODUP` and `NODUPRECS` compare each record with its predecessor within
 the sorted BY group. With verified order, a sequence A, B, A retains both
@@ -2078,11 +2517,13 @@ statement site, including settings in macro bodies. This ignores row limits such
 `OBS=` and `FIRSTOBS=` and date settings such as `YEARCUTOFF=`. Set any
 required row limits explicitly and use `--yearcutoff` for two-digit years.
 
-PySpark reports `SAS-LIBNAME-IGNORED` for each executed SAS `LIBNAME`
-statement site. Paths and connection options in these statements
-do not need to resolve. A reference such as `set sales.orders;` still reads
-the Spark catalog table `sales.orders`. The compiler still needs to resolve
-the structure of the SAS program, including table names.
+With an explicit `--spark-schema`, a resolved, quoted directory declaration
+such as `libname sales "/data/sales";` receives `SAS-LIBNAME-MAPPED`.
+The Spark catalog determines storage. The SAS path is used to identify
+directory aliases. This mapping passes `--fail-on-incomplete`.
+Unsupported engines, connection options, unresolved bindings and declarations
+without a schema mapping still receive `SAS-LIBNAME-IGNORED` and block that
+check. With no mapping, `set sales.orders;` reads `sales.orders` in Spark.
 
 #### Review unsupported macro calls in PySpark
 
@@ -2878,6 +3319,9 @@ replaces the carried value, including a read of missing. A BY-group change
 also clears that state. Both lookup and sequential merges use this rule.
 Updates that depend on unsupported read or write sequences produce
 `SEM-MERGE-UPDATE`. Supply a stable sequence for a repeated input.
+An `IN=` flag stays constant within its BY group. A default such as
+`if not b then total=0;` therefore requires no additional observation
+sequence for the assignment itself. The merge still checks input keys.
 An in-place sort followed by SET carries the new logical order forward.
 The original sequence breaks ties within that order.
 
@@ -3163,6 +3607,8 @@ Run the Busted suite from the package root.
 ```sh
 luarocks install busted
 LUA_PATH='./src/?.lua;./src/?/init.lua;;' busted tests
+python3 -B tests/integration/test_notebook_steps.py
+python3 -B tests/integration/test_python_layout.py
 ```
 
 Run the standalone analytics checks with the local compiler and PySpark

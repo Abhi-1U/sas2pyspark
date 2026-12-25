@@ -26,6 +26,7 @@ local sort = require('sas2pyspark.transpilers.proc_sort')
 local procedures = require('sas2pyspark.transpilers.procedures')
 local spark_output = require('sas2pyspark.dialects.spark_output')
 local python = require('sas2pyspark.transpilers.python')
+local calendars=require('sas2pyspark.transpilers.temporal_frames')
 local spark_layout = require('sas2pyspark.transpilers.spark_layout')
 local datalines_csv = require('sas2pyspark.transpilers.datalines_csv')
 local macro_parameters=require('sas2pyspark.transpilers.macro_parameters')
@@ -113,8 +114,10 @@ local function shared_step(alternative,bundle,profile,write_query)
 end
 
 -- Restrict SQL substitutions to the validated sources of this step.
+local expensive={WindowState=true,GroupFlag=true,MatchMerge=true,CountedLoop=true,Sort=true,Aggregate=true,Pivot=true}
 local function input_relations(graph,dialect)
   local names,seen={},{}
+  local costly=false
   local function add(name)
     local parts={}
     for part in name:gmatch('[^.]+') do parts[#parts+1]=dialect.quote_identifier(part) end
@@ -122,6 +125,7 @@ local function input_relations(graph,dialect)
   end
   local function query(plan)
     if plan.kind=='set_operation' then query(plan.left);query(plan.right);return end
+    if plan.distinct or #(plan.group_by or {})>0 or #(plan.joins or {})>0 or plan.global_remerge then costly=true end
     local function source(t)
       if t and t.name then add(table.concat(t.name.parts,'.')) end
       if t and t.query then query(t.query) end
@@ -132,6 +136,7 @@ local function input_relations(graph,dialect)
   local function visit(node)
     if not node or seen[node] then return end
     seen[node]=true
+    if expensive[node.kind] or node.kind=='Procedure' and node.plan.kind=='rank' then costly=true end
     if node.kind=='Scan' then
       add(node.dataset)
       for _,lookup in ipairs(node.lookups or {}) do add(lookup.source) end
@@ -154,10 +159,66 @@ local function input_relations(graph,dialect)
     end
   end
   for _,root in ipairs(graph.roots) do visit(root) end
-  return names
+  return names,costly
 end
 
-local function emit_python(steps,bundle,clean,profile,standalone_warnings)
+-- Count independent write actions, not references. Two projections consumed
+-- by one write, or WORK frames only returned from run(), need no cache.
+-- Track each version separately so an in-place update can read its predecessor.
+local function reused_frames(ir,dialect)
+  local latest,frames,selected={},{},{}
+  if ir.macro_stubs then return selected end
+  local function demand(frame,sink)
+    if not frame.first then frame.first=sink
+    elseif frame.first~=sink then frame.second=sink end
+  end
+  for index,graph in ipairs(ir.subgraphs) do
+    local root=graph.roots[1]
+    local op=root and (root.input or root)
+    local names=ir.lets and ir.lets.steps[graph.origin.span.let_step]
+    local opaque=op and op.kind=='Procedure' and (op.plan.kind=='mutation' or op.plan.kind=='append')
+    for _,template in pairs(names and names.tables or {}) do
+      if template then opaque=true end
+    end
+    if opaque then
+      -- Do not carry reuse assumptions across runtime aliases or catalog changes.
+      latest={}
+    elseif root and root.kind=='Emit' then
+      local inputs,costly=input_relations(graph,dialect)
+      local parents={}
+      for _,name in pairs(inputs) do
+        local prior=latest[dataset_key(name)]
+        if prior then parents[prior]=true end
+      end
+      local deferred=root.target.properties and root.target.properties.defer_write
+      for _,output in ipairs(graph.output_schemas or {}) do
+        local key=dataset_key(output.name)
+        local frame={key=key,index=index,parents=parents,costly=costly}
+        latest[key]=frame
+        frames[#frames+1]=frame
+        if not deferred and not key:match('^work%.') then demand(frame,frame) end
+      end
+    end
+  end
+  for i=#frames,1,-1 do
+    local frame=frames[i]
+    if frame.first then
+      if frame.second and frame.costly then
+        selected[frame.index]=selected[frame.index] or {}
+        selected[frame.index][frame.key]=true
+        -- The materialized frame shields its ancestors from repeated use.
+        frame.first,frame.second=frame,nil
+      end
+      for parent in pairs(frame.parents) do
+        demand(parent,frame.first)
+        if frame.second then demand(parent,frame.second) end
+      end
+    end
+  end
+  return selected
+end
+
+local function emit_python(steps,bundle,clean,profile,standalone_warnings,logical_sorts,notebook)
   local rendered={}
   local lazy=bundle.macro_parameters and bundle.macro_parameters.lazy_work
   local bound_reads={}
@@ -171,7 +232,14 @@ local function emit_python(steps,bundle,clean,profile,standalone_warnings)
     end
   end
   local function add_step(lines,step,ordinal)
-    if lazy or not clean or profile~='minio-delta' then rendered[#rendered+1]=lines;return end
+    if step.builder and not (step.native and step.builder.alias) then
+      -- Leave the body visible to runtime kernel selection until module layout.
+      lines.builder=step.builder
+      if notebook then lines.builder.notebook_label=step.label end
+      rendered[#rendered+1]=lines
+      return
+    end
+    if lazy or not bundle.step_functions or not clean or profile~='minio-delta' then rendered[#rendered+1]=lines;return end
     local name='build_'..(step.target or 'step'):lower():gsub('[^%w_]','_')..'_'..ordinal
     local definition={}
     if step.label then definition[#definition+1]=step.label end
@@ -180,16 +248,28 @@ local function emit_python(steps,bundle,clean,profile,standalone_warnings)
       if line~=step.label then definition[#definition+1]='    '..line:gsub('\n','\n    ') end
     end
     if step.frame and step.target then
-      definition[#definition+1]='    return '..step.frame
+      local result=step.temporal_sources and calendars.output(step.frame,step.output_tables,step.target,step.ntz) or step.frame
+      definition[#definition+1]='    return '..result
       definition[#definition+1]=python.output_call(profile,name..'()',step.target,bundle.macro_parameters,step.work_update)
     else
       definition[#definition+1]=name..'()'
     end
     rendered[#rendered+1]=definition
   end
+  local next_sort=1
+  local function sort_notes(after)
+    while logical_sorts and logical_sorts[next_sort] and logical_sorts[next_sort].after<=after do
+      local note=logical_sorts[next_sort]
+      rendered[#rendered+1]={('# SAS line %s: PROC SORT'):format(note.line),
+        '# WARNING SEM-SORT-LOGICAL '..note.message}
+      next_sort=next_sort+1
+    end
+  end
   local i=1
   while i<=#steps do
+    sort_notes(i-1)
     local step=steps[i]
+    if lazy then lazy.persist=step.persist end
     invoke_through(step.stub_through or 0)
     if step.lazy_reads and #step.lazy_reads>0 then rendered[#rendered+1]=step.lazy_reads end
     if bundle.macro_parameters then bundle.macro_parameters.names=step.names end
@@ -221,6 +301,8 @@ local function emit_python(steps,bundle,clean,profile,standalone_warnings)
     else
       local lines=step.native or {}
       if not step.native then
+        -- A discarded native plan may have registered different parameters.
+        if step.builder then step.builder.arguments={spark=true} end
         if clean and (profile=='minio-delta' or bundle.native_columns) then lines[#lines+1]='# Spark SQL fallback for this SAS plan.' end
         for index=step.first,step.last do
           local statement=bundle.statements[index]
@@ -235,23 +317,25 @@ local function emit_python(steps,bundle,clean,profile,standalone_warnings)
             source=query
           end
           local bindings={}
-          if lazy then source,bindings=spark_layout.frame_relations(source,step.inputs) end
+          if lazy or step.sql_frames then source,bindings=spark_layout.frame_relations(source,step.inputs) end
           local argument=python.sql_string(source,clean,true)
           local args={argument}
           if statement.parameter_sql then
+            if step.builder then step.builder.arguments.sql_parameters=true end
             args[2]='args=sql_parameters'
           end
           for _,var in ipairs(bindings) do
-            args[#args+1]=var..'='..var
+            args[#args+1]=var..'='..(step.sql_frames and step.sql_frames[var] or var)
           end
           local call=python.call('spark.sql',args)
           if not clean and #args==1 then call='spark.sql('..argument..')' end
           local root=step.root
           if target then
             local name=target
+            if step.temporal_sources then call=calendars.output(call,step.output_tables,name,step.ntz) end
             local frame='df_'..name:lower():gsub('[^%w_]','_')..'_result'
             if lazy then
-              call=python.output_call(profile,call,name,bundle.macro_parameters)
+              call=python.output_call(profile,call,name,bundle.macro_parameters,nil,step.output_tables,step.defer_write,step.output_bindings)
             else
               lines[#lines+1]=frame..' = '..call
               call=python.output_call(profile,frame,name,nil,step.work_update)
@@ -267,7 +351,7 @@ local function emit_python(steps,bundle,clean,profile,standalone_warnings)
       end
       if step.capture_frame then runtime_macros.emit(lines,bundle,step.root,step.capture_frame,clean) end
       if step.order_warning then table.insert(lines,1,step.order_warning) end
-      if clean and step.label then table.insert(lines,1,step.label) end
+      if (clean or notebook) and step.label then table.insert(lines,1,step.label) end
       if step.reads then
         local inputs={}
         for var,read in pairs(step.reads) do
@@ -289,10 +373,12 @@ local function emit_python(steps,bundle,clean,profile,standalone_warnings)
           end
         end
       end
+      if step.persist and step.builder then step.builder.arguments._sas_cache=true end
       add_step(lines,step,i)
       i=i+1
     end
   end
+  sort_notes(#steps)
   invoke_through(#calls)
   -- Planning SQL registers candidate kernels even when the final job calls
   -- a Column helper directly. Register only kernels referenced by the job.
@@ -318,6 +404,7 @@ function M.emit(ir, ctx)
     return nil,{{code='SQL-IR',severity='error',message='Emission requires validated IR'}}
   end
   local bundle,diagnostics={statements={} },{}
+  local advisories={}
   local python_steps=ctx.options.dialect:lower()=='pyspark' and {}
   local clean=ctx.dialect.name=='pyspark' and ctx.options.spark_code_style=='clean'
   if ctx.dialect.name=='pyspark' and ctx.options.spark_datalines_uri then
@@ -338,6 +425,16 @@ function M.emit(ir, ctx)
   end
   local profile=ctx.options.spark_profile
   bundle.native_columns=ctx.options.native_columns
+  bundle.step_functions=ctx.options.spark_step_functions
+  if ctx.options.spark_notebook then
+    -- Report normalized settings separately from the user's CLI arguments.
+    local options=ctx.options
+    bundle.notebook={steps={},settings={
+      fidelity=options.spark_fidelity or 'strict',arithmetic=options.spark_arithmetic or 'strict',
+      rounding=options.spark_rounding or 'strict',write_order=options.spark_write_order or 'preserve',
+      missing=options.missing_policy,temporal=options.spark_temporal_mode or 'sas',
+    }}
+  end
   bundle.macro_helpers={}
   ctx.python_helpers=bundle.macro_helpers
   if ir.macro_stubs then
@@ -357,13 +454,20 @@ function M.emit(ir, ctx)
     bundle.macro_parameters.lets=ir.lets
     if ctx.options.spark_lazy_work then
       bundle.macro_parameters.lazy_work={schema=ctx.options.spark_schema,used={},inputs={},outputs={},reads={},work={}}
+      -- Bind dataset versions independently of notebook or function layout.
+      python.plan_versions(bundle.macro_parameters.lazy_work,ir)
     end
   end
   local manifest_positions,replaced,appended={},{},{}
+  local temporal=ctx.options.spark_temporal_mode=='native' and {}
+  -- Keep short pipelines inline. Runtime captures and stubs share state in
+  -- run() and must stay in their original scope.
+  local split_work=bundle.step_functions and ctx.options.spark_lazy_work and #ir.subgraphs>=4 and not captures and not ir.macro_stubs
   -- Capture a version before building expressions that need to outlive
   -- a later destructive catalog change. Track the last such change so
   -- that a read of an already updated version can be protected as well.
   local changes,snapshots={},{}
+  local persist=ctx.options.spark_persist_reused and reused_frames(ir,ctx.dialect) or {}
   if ctx.options.spark_lazy_work then
     for index,graph in ipairs(ir.subgraphs) do
       local root=graph.roots[1]
@@ -379,23 +483,27 @@ function M.emit(ir, ctx)
   end
   for index,graph in ipairs(ir.subgraphs) do
     local result,issues,tables
+    if ctx.options.spark_lazy_work then bundle.macro_parameters.lazy_work.persist=persist[index] end
     local names=ir.lets and ir.lets.steps[graph.origin.span.let_step]
     if bundle.macro_parameters then bundle.macro_parameters.names=names end
     local root=graph.roots[1]
-    local work_update=root and root.kind=='Emit' and root.target.properties and root.target.properties.work_update
+    local properties=root and root.kind=='Emit' and root.target.properties
+    local work_update=properties and properties.work_update
+    local defer_write=properties and properties.defer_write
+    local in_place=work_update or defer_write or properties and properties.permanent_update
     local symputx=root and root.target and root.target.properties and root.target.properties.symputx
     if root and (root.macro_capture or symputx) then bundle.requires_python,bundle.macro_capture=true,true end
     local export=root and root.kind=='Procedure' and root.plan.kind=='export' and root.plan
     if export and not export.skipped then bundle.requires_python,bundle.has_export=true,true end
     local mutation=root and root.kind=='Procedure' and root.plan.kind=='mutation' and root.plan
-    if work_update or mutation then
+    if in_place or mutation then
       bundle.requires_python=true
       -- The macro pass records fixed spellings with a false sentinel.
-      -- A runtime override could redirect a WORK update to a permanent table.
+      -- A runtime override could redirect a write or break a chain of updates.
       for _,template in pairs(names and names.tables or {}) do
         if template then
-          return nil,{{code=work_update and 'SEM-OVERWRITE' or 'SEM-MUTATION',severity='error',span=graph.origin.span,
-            message=work_update and 'In-place WORK steps require fixed dataset names' or 'Table mutations require fixed dataset names'}}
+          return nil,{{code=in_place and 'SEM-OVERWRITE' or 'SEM-MUTATION',severity='error',span=graph.origin.span,
+            message=in_place and 'In-place DATA steps require fixed dataset names' or 'Table mutations require fixed dataset names'}}
         end
       end
     end
@@ -500,13 +608,21 @@ function M.emit(ir, ctx)
       tables={schema}
       emission_context=setmetatable({stage_step=index},{__index=ctx})
     end
+    if temporal then
+      if emission_context==ctx then emission_context=setmetatable({},{__index=ctx}) end
+      emission_context.temporal_sources=calendars.bind(temporal,graph.external_inputs,tables,
+        input_relations(graph,ctx.dialect))
+    end
     emission_context.requires_column_fold=false
+    emission_context.window_usage={}
     emission_context.external_inputs=graph.external_inputs
+    emission_context.output_tables=tables
     emission_context.work_update=work_update
+    emission_context.defer_write=defer_write
     emission_context.macro_parameters=bundle.macro_parameters
-    if graph.sequential_merge or graph.reference_id then
-      -- These operators require native DataFrames. Never replay a volatile
-      -- reference key through an independently generated SQL statement.
+    if graph.sequential_merge or graph.reference_id or (is_sort and root.input.plan.inline_order) then
+      -- These operators require native DataFrames. Standalone SQL cannot
+      -- reproduce a volatile key or read an ordinal hidden from WORK.
       bundle.requires_python=true
       result,issues={statements={} },{}
     elseif analytical or export or mutation or special_append then
@@ -595,13 +711,13 @@ function M.emit(ir, ctx)
       local line=graph.origin.span.start_line
       local label=line and ('# SAS line %d: %s'):format(line,
         graph.source_kind=='data_step' and 'DATA step' or 'PROC '..(operation or 'SQL'):upper())
-      if clean and tables and #tables>0 then
+      if (clean or ctx.options.spark_notebook) and tables and #tables>0 then
         local names={}
         for _,t in ipairs(tables) do names[#names+1]=table.concat(t.name_parts,'.') end
         label=(label or '# SAS step')..' -> '..table.concat(names,', ')
       end
       local inputs=ctx.options.spark_lazy_work and input_relations(graph,ctx.dialect)
-      local lazy_reads
+      local lazy_reads,builder,output_bindings
       if inputs then
         local bindings=tables
         if mutation and not bindings and mutation.target and mutation.action~='drop' then
@@ -612,7 +728,11 @@ function M.emit(ir, ctx)
           lazy.inputs={}
           lazy.stub_through=graph.origin.span.stub_through
         end
-        python.bind_inputs(bundle.macro_parameters,inputs,bindings,graph.external_inputs)
+        output_bindings=python.bind_inputs(bundle.macro_parameters,inputs,bindings,graph.external_inputs)
+        if split_work and tables and not (is_append or mutation or analytical or export) then
+          builder=python.work_builder(bundle.macro_parameters,tables,inputs)
+          emission_context.builder=builder
+        end
         -- A preceding macro may prepare the source table. Keep reads at
         -- the consuming step instead of moving them above that call.
         if ir.macro_stubs then lazy_reads,lazy.reads=lazy.reads,{} end
@@ -636,8 +756,9 @@ function M.emit(ir, ctx)
         end
       end
       local native,frame,target,reads,unused_count,capture_frame
-      local delta_builder=clean and profile=='minio-delta' and not ctx.options.spark_lazy_work
-      local columns=delta_builder or bundle.native_columns
+      local clean_delta=clean and profile=='minio-delta' and not ctx.options.spark_lazy_work
+      local delta_builder=clean_delta and bundle.step_functions
+      local columns=clean_delta or bundle.native_columns
       if analytical then
         bundle.analytical_imports=bundle.analytical_imports or {}
         native=require('sas2pyspark.transpilers.analytics').emit(analytical,emission_context,
@@ -682,7 +803,7 @@ function M.emit(ir, ctx)
           end
         end
         if not native then
-          native,frame=data.dataframe(graph,(columns or names or work_update) and emission_context or ctx,tables)
+          native,frame=data.dataframe(graph,(columns or names or in_place) and emission_context or ctx,tables)
           if delta_builder and native and frame then
             native[#native]=nil
             target=root.target.name
@@ -690,10 +811,15 @@ function M.emit(ir, ctx)
         end
       elseif columns and root and ctx.options.spark_output_policy~='replace' then
         local query=root.kind=='RelationalQuery' and root or root.input
+        local write_ctx
         if query and query.kind=='Procedure' and ctx.options.spark_fidelity=='idiomatic' and tables then
-          native,frame=procedures.dataframe(query.plan,emission_context,tables[1])
+          native,frame,write_ctx=procedures.dataframe(query.plan,emission_context,tables[1])
         elseif query and query.kind=='RelationalQuery' then
-          native,frame,reads=dataframe_query.emit(query.plan,emission_context,tables and tables[1])
+          local query_ctx=emission_context
+          if temporal and not root.macro_capture and (query.plan.kind=='select' or query.plan.kind=='set_operation') then
+            query_ctx=setmetatable({native_temporal=true},{__index=emission_context})
+          end
+          native,frame,reads=dataframe_query.emit(query.plan,query_ctx,tables and tables[1])
         end
         if native then
           if root.kind=='Emit' then
@@ -701,7 +827,7 @@ function M.emit(ir, ctx)
             if not delta_builder then
               local parts={}
               for i,part in ipairs(tables[1].name_parts) do parts[i]=ctx.dialect.quote_identifier(part) end
-              native[#native+1]=python.write(emission_context,frame,target,table.concat(parts,'.'))
+              native[#native+1]=python.write(write_ctx or emission_context,frame,target,table.concat(parts,'.'))
             end
           elseif root.macro_capture then
             capture_frame=frame
@@ -726,15 +852,24 @@ function M.emit(ir, ctx)
         local alternative=data.emit(graph,staged)
         if alternative then
           native=shared_step(alternative,bundle,profile,write_query)
-          if native then bundle.macro_parameters.needs_date_components=true end
+          if native then
+            bundle.macro_parameters.needs_date_components=true
+            -- This native wrapper executes the shared Spark SQL stage.
+            emission_context.window_usage.shared_sql=true
+          end
         end
       end
       if is_sort and ctx.options.spark_output_policy~='replace' then
-        native=sort.key_dataframe(root.input.plan,emission_context,tables)
+        local sort_ctx=emission_context
+        if temporal and ctx.options.spark_native_inputs and ctx.options.spark_lazy_work then
+          sort_ctx=setmetatable({native_temporal=true},{__index=emission_context})
+        end
+        native=sort.key_dataframe(root.input.plan,sort_ctx,tables)
       end
       if is_sort and not native and root.input.plan.dupout then
         if profile=='minio-delta' or profile=='minio-hive' or ctx.options.spark_output_policy~='replace' then
           native=sort.split_dataframe(root.input.plan,result.ranked,tables,emission_context,inputs)
+          if builder then builder.arguments.spark=true end
         end
       elseif (bundle.macro_parameters or bundle.native_columns and ctx.options.spark_output_policy~='replace') and is_sort and not native and (graph.origin.span.macro_call or columns) and tables then
         local helper,name
@@ -778,6 +913,52 @@ function M.emit(ir, ctx)
       end
       local warnings={}
       if is_sort then warnings[1]=sort.order_warning(root.input.plan,line) end
+      local function advisory(code,message,location)
+        message=message:gsub('[%c]',' ')
+        -- A single PROC can emit several outputs. Annotate each plan, but
+        -- report a given advisory only once at the same source location.
+        local span=type(location)=='table' and location or graph.origin.span
+        local key=table.concat({code,span.start_line,span.start_col,message},':')
+        if not advisories[key] then
+          diagnostics[#diagnostics+1]={code=code,severity='warning',message=message,span=span}
+          advisories[key]=true
+        end
+        warnings[#warnings+1]='# WARNING '..code..' '..message
+      end
+      local query=root and (root.kind=='RelationalQuery' and root or root.input)
+      local sql_plan=query and query.kind=='RelationalQuery' and query.plan
+      if ctx.options.spark_write_order=='skip' then
+        local keys
+        if is_sort and not root.input.plan.output_order_contract then
+          local terms={}
+          for i,key in ipairs(root.input.plan.by) do terms[i]=key.column.raw..' '..key.direction end
+          keys=table.concat(terms,', ')
+        elseif native and sql_plan and root.kind=='Emit' then
+          keys=sql_plan.requested_order
+        end
+        if keys then
+          advisory('SAS-WRITE-ORDER','Skipped final ORDER BY '..keys..' for '..table.concat(tables[1].name_parts,'.')..
+            '. Recompile with --spark-write-order preserve to sort the output DataFrame. Sort again when reading stored tables.')
+        end
+      end
+      -- Only the selected rendering matters. SQL emitted while trying the
+      -- native path may still contain a global window later made local.
+      local usage=emission_context.window_usage
+      if not native or usage.shared_sql then
+        usage={}
+        for i=first,#bundle.statements do
+          if spark_layout.global_window(bundle.statements[i].sql) then usage.single=true;break end
+        end
+      elseif procedure and procedure.kind=='rank' and #procedure.by==0 then
+        usage[ctx.options.spark_window_strategy or 'auto']=true
+      elseif procedure and procedure.kind=='freq' and #procedure.by==0 then
+        usage.single=true
+      end
+      if usage.single then
+        advisory('SAS-WINDOW-001','A global window can move all rows to one partition. Check the Spark plan for large inputs.',usage.single)
+      elseif usage.auto then
+        advisory('SAS-WINDOW-001','Automatic window planning may use a single partition. Use --spark-window-strategy distributed to force distributed execution.',usage.auto)
+      end
       for code,messages in pairs(graph.warnings or {}) do
         for _,message in ipairs(type(messages)=='table' and messages or {messages}) do
           warnings[#warnings+1]='# WARNING '..code..' '..message:gsub('[\r\n]',' ')
@@ -807,10 +988,34 @@ function M.emit(ir, ctx)
       -- A stub can have side effects. Do not combine macro-generated
       -- operations across a call whose implementation is still unknown.
       if ir.macro_stubs then group=nil end
-      python_steps[index]={first=first,last=#bundle.statements,root=root,label=label,names=names,work_update=work_update,
+      local sql_frames
+      if temporal and not native then
+        -- SQL fallback evaluates SAS arithmetic in numeric units. Bind only
+        -- temporal sources to adapted DataFrames at this statement.
+        inputs=inputs or {}
+        for relation,name in pairs(input_relations(graph,ctx.dialect)) do
+          local fields=emission_context.temporal_sources[dataset_key(name)]
+          if fields then
+            sql_frames=sql_frames or {}
+            local var=inputs[relation] or ('temporal_'..name:lower():gsub('[^%w_]','_'))
+            inputs[relation]=var
+            sql_frames[var]=python.input(emission_context,name,relation)
+          end
+        end
+      end
+      if ctx.options.spark_notebook and label then
+        -- Several statements and macro expansions can share a source line.
+        -- Pass an occurrence ID through the Python label, including builders.
+        local facts=require('sas2pyspark.notebook_steps').describe(graph,index,tables,output_bindings,defer_write)
+        table.insert(bundle.notebook.steps,facts)
+        label=label..(' [step %d]'):format(index)
+      end
+      python_steps[index]={first=first,last=#bundle.statements,root=root,label=label,names=names,work_update=work_update,defer_write=defer_write,
+        output_bindings=output_bindings,
         stub_through=graph.origin.span.stub_through,lazy_reads=lazy_reads,capture_frame=capture_frame,symputx=symputx,
         order_warning=#warnings>0 and table.concat(warnings,'\n'),
-        native=native,group=group,frame=frame,target=target,reads=reads,inputs=inputs,mutation=mutation}
+        native=native,group=group,frame=frame,target=target,reads=reads,inputs=inputs,mutation=mutation,builder=builder,
+        persist=persist[index],output_tables=tables,temporal_sources=emission_context.temporal_sources,sql_frames=sql_frames,ntz=calendars.ntz(ctx)}
     end
   end
   local used={}
@@ -820,8 +1025,16 @@ function M.emit(ir, ctx)
   local patterns=ctx.dialect.runtime_patterns
   if patterns and #patterns>0 then bundle.runtime_patterns=patterns end
   if python_steps then
+    local lazy=bundle.macro_parameters and bundle.macro_parameters.lazy_work
+    if temporal or lazy then
+      bundle.output_manifest=spark_output.delta_manifest(bundle.output_manifest,ctx.options.spark_temporal_mode=='native',calendars.ntz(ctx))
+    end
+    if lazy then
+      if ctx.options.spark_work_format~='sas' then lazy.trim_work=bundle.output_manifest.tables end
+    end
     local standalone=ctx.options.standalone and require('sas2pyspark.transpilers.standalone')
-    bundle.python=emit_python(python_steps,bundle,clean,profile,standalone and standalone.warnings(ir))
+    bundle.python=emit_python(python_steps,bundle,clean,profile,standalone and standalone.warnings(ir),
+      ir.logical_sorts,ctx.options.spark_notebook)
     if bundle.analytical_imports then
       local imports={}
       for statement in pairs(bundle.analytical_imports) do imports[#imports+1]=statement end

@@ -300,6 +300,7 @@ end
 -- Keep grouping keys separate from analysis variables. SAS classifies a
 -- blank string and a null string together, ignoring trailing padding.
 local py=require('sas2pyspark.transpilers.python')
+local calendar=require('sas2pyspark.transpilers.native_temporal')
 local lit,call=py.literal,py.call
 local function col(name) return 'F.col('..lit(name)..')' end
 local function alias(value,name) return value..'.alias('..lit(name)..')' end
@@ -355,7 +356,66 @@ function M.append_dataframe(plan,ctx,schema)
   return call(source..'.select',fields),table_name(ctx.dialect,plan.target)
 end
 
+local function projected_field(ctx,output,value)
+  local temporal=output.sas.temporal
+  if not (ctx.native_temporal and temporal and (temporal.kind=='date' or temporal.kind=='datetime')) then
+    value=value..'.cast('..lit(output.spark_type:lower())..')'
+  end
+  return alias(value,output.name)
+end
+
+local function rank_value(ctx,field)
+  local raw=source_column(ctx,field.column)
+  if ctx.native_temporal and calendar.kind(field.column) then return raw end
+  return 'F.nanvl('..raw..'.cast("double"), F.lit(None).cast("double"))'
+end
+
+-- Give each analysis variable its own rank lookup. All lookup branches
+-- read the original frame, never the result of a preceding lookup join.
+local function frame_global_rank(plan,ctx,schema,source)
+  local lines={'rows = '..source}
+  local outputs,used={},{}
+  for i,key in ipairs(plan.input) do
+    outputs[i]=source_column(ctx,key)
+    used[(key.source_name or key.name):lower()]=true
+  end
+  if #plan.fields>1 then lines[#lines+1]='rank_source = rows' end
+  local strategy=ctx.options.spark_window_strategy or 'auto'
+  local keys={}
+  if strategy=='auto' then
+    lines[#lines+1]='rank_values = {'
+    for i,field in ipairs(plan.fields) do
+      keys[i]=lit(field.column.source_name or field.column.name)
+      lines[#lines+1]='    '..keys[i]..': '..rank_value(ctx,field)..','
+    end
+    lines[#lines+1]='}'
+    lines[#lines+1]='rank_modes = SAS.rank_strategies(rows, rank_values)'
+  end
+  for i,field in ipairs(plan.fields) do
+    local name='__sas_rank_'..i
+    while used[name] do name=name..'_' end
+    used[name]=true
+    local value=keys[i] and 'rank_values['..keys[i]..']' or rank_value(ctx,field)
+    local args={'rows',lit(name),value,'ties='..lit(plan.ties)}
+    if plan.method then args[#args+1]='method='..lit(plan.method) end
+    if plan.groups then args[#args+1]='groups='..plan.groups end
+    if plan.descending then args[#args+1]='descending=True' end
+    if i>1 then args[#args+1]='source=rank_source' end
+    args[#args+1]='strategy='..(keys[i] and 'rank_modes['..keys[i]..']' or lit(strategy))
+    lines[#lines+1]='rows = '..call('SAS.with_global_rank',args)
+    outputs[field.position]=col(name)
+  end
+  for i,value in ipairs(outputs) do
+    outputs[i]=projected_field(ctx,schema.columns[i],value)
+  end
+  lines[#lines+1]='result = '..call('rows.select',outputs)
+  return lines,'result',ctx
+end
+
 local function frame_rank(plan,ctx,schema,source)
+  if #plan.by==0 and ctx.options.spark_window_strategy~='single' then
+    return frame_global_rank(plan,ctx,schema,source)
+  end
   local lines={'rows = '..source}
   local keys,values,inputs,used={},{},{},{}
   for i,key in ipairs(plan.by) do keys[i]=group_key(ctx,key) end
@@ -369,7 +429,7 @@ local function frame_rank(plan,ctx,schema,source)
     local value='rank_value_'..i
     local order='rank_order_'..i
     local direction=plan.descending and '.desc_nulls_last()' or '.asc_nulls_last()'
-    lines[#lines+1]=value..' = F.nanvl('..source_column(ctx,field.column)..'.cast("double"), F.lit(None).cast("double"))'
+    lines[#lines+1]=value..' = '..rank_value(ctx,field)
     lines[#lines+1]=order..' = rank_group.orderBy('..value..direction..')'
     local low='F.rank().over('..order..')'
     -- A cumulative RANGE includes every peer even when the peer order is arbitrary.
@@ -402,11 +462,10 @@ local function frame_rank(plan,ctx,schema,source)
     lines[#lines+1]='rows = '..call('rows.select',inputs)
   end
   for i,value in ipairs(outputs) do
-    local output=schema.columns[i]
-    outputs[i]=alias(value..'.cast('..lit(output.spark_type:lower())..')',output.name)
+    outputs[i]=projected_field(ctx,schema.columns[i],value)
   end
   lines[#lines+1]='result = '..call('rows.select',outputs)
-  return lines,'result'
+  return lines,'result',ctx
 end
 
 local function frame_means(plan,ctx,lines,groups,fields)
@@ -449,8 +508,21 @@ local function frame_means(plan,ctx,lines,groups,fields)
     end
     return 'F.'..fn:lower()..'('..x..')'
   end
-  local function aggregate(fn,key,name)
-    stats[#stats+1]=alias(statistic(fn,ref(key))..'.cast("double")',name)
+  local function aggregate(fn,key,name,mixed)
+    local value=ref(key)
+    local unit=ctx.native_temporal and calendar.kind(key)
+    if unit and not mixed and (fn=='MIN' or fn=='MAX') then
+      stats[#stats+1]=alias(statistic(fn,value),name)
+      return
+    end
+    if unit and fn=='RANGE' then
+      stats[#stats+1]=alias(calendar.difference(unit,'F.max('..value..')','F.min('..value..')',ctx),name)
+      return
+    end
+    if unit and fn~='COUNT' and fn~='NMISS' and fn~='SUMWGT' then
+      value=calendar.convert(value,unit,nil)
+    end
+    stats[#stats+1]=alias(statistic(fn,value)..'.cast("double")',name)
   end
   local mask=(1 << #plan.class)-1
   local cube=mask>0 and not plan.nway and not plan.types
@@ -517,7 +589,7 @@ local function frame_means(plan,ctx,lines,groups,fields)
       local values={alias('F.lit('..lit(stat[1])..')','label')}
       for j,key in ipairs(plan.default_variables) do
         local name='stat_'..i..'_'..j
-        aggregate(stat[2],key,name)
+        aggregate(stat[2],key,name,true)
         values[#values+1]=alias(col(name),'v'..j)
       end
       defaults[i]=call('F.struct',values)
@@ -577,6 +649,9 @@ function M.dataframe(plan,ctx,schema)
   end
   if plan.kind=='transpose' then return transpose.dataframe(plan.spec,ctx,schema) end
   if plan.kind~='rank' and plan.kind~='means' and plan.kind~='freq' then return end
+  if ctx.temporal_sources and not calendar.kind(plan.weight) and not calendar.kind(plan.freq) then
+    ctx=setmetatable({native_temporal=true},{__index=ctx})
+  end
   local source=py.input(ctx,plan.source,table_name(ctx.dialect,plan.source))
   if plan.kind=='rank' then return frame_rank(plan,ctx,schema,source) end
   local groups,fields,keys,filters={},{},{},{}
@@ -623,7 +698,7 @@ function M.dataframe(plan,ctx,schema)
     if key and is_text(key.type) then
       field='SAS.pad_group(F.coalesce('..field..', F.lit("")), '..key.type.length..')'
     end
-    fields[i]=alias(field..'.cast('..lit(output.spark_type:lower())..')',output.name)
+    fields[i]=projected_field(ctx,output,field)
   end
   lines[#lines+1]='result = '..call('summary.select',fields)
   if plan.kind=='freq' then
@@ -635,7 +710,7 @@ function M.dataframe(plan,ctx,schema)
     end
     lines[#lines+1]='result = '..call('result.orderBy',order)
   end
-  return lines,'result'
+  return lines,'result',ctx
 end
 
 function M.emit(plan,ctx)

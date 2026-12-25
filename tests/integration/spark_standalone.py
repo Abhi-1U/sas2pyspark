@@ -57,6 +57,41 @@ update default.published set n=n+10 where n=1;
 delete from default.published where n=4;
 quit;
 """
+REPLACEMENTS = """data events;
+input id day :date9. amount active;
+format day date9.;
+datalines;
+1 01JAN2026 4 1
+1 01JAN2026 9 0
+1 02JAN2026 . 0
+2 03JAN2026 2 0
+;
+run;
+proc sort data=events out=kept nodupkey dupout=dups; by id day; run;
+data totals;
+  set kept; by id;
+  retain flag first_day;
+  format first_day date9.;
+  if first.id then do;
+    flag=0; first_day=day; n_missing=0; total=0;
+  end;
+  if missing(amount) then n_missing+1;
+  else total+amount;
+  if active then flag=1;
+  if last.id then output;
+  keep id first_day flag n_missing total;
+run;
+data default.ranked; set totals; run;
+data prior; set default.ranked; run;
+data default.ranked;
+  merge default.ranked(in=a) sample(in=b rename=(n=id) keep=n);
+  by id;
+  if not a then do; total=0; n_missing=0; end;
+  matched=b;
+run;
+proc sort data=default.ranked; by descending total id; run;
+data default.ranked; set default.ranked; position+1; run;
+"""
 EXPORT = """proc export data=unavailable outfile="report.xlsx" dbms=xlsx replace;
 sheet="Monthly";
 run;
@@ -115,6 +150,8 @@ def generate(job, mode, program=SOURCE):
         source.write_text(program)
         schema.write_text(SCHEMA)
         flags = ["--spark-lazy-work"] if mode == "idiomatic" else []
+        if program == REPLACEMENTS:
+            flags.extend(["--spark-native-inputs", "--spark-temporal-mode", "native", "--retain-macros"])
         result = subprocess.run([
             "lua", COMPILER, "-i", source, "-s", schema, "-t", "pyspark",
             "--spark-profile", "minio-delta", "--spark-fidelity", mode, *flags,
@@ -173,6 +210,21 @@ def verify(spark, directory, options):
         rows = spark.table("default.published").select("n").collect()
         assert [row.n for row in rows] == [11.], rows
 
+        replace = runpy.run_path(str(directory / "replacements.py"))["run"]
+        for version in range(2):
+            work, _ = replace(spark, inputs={"sample": sample})
+            assert "position" not in work["prior"].columns and work["prior"].count() == 2
+            assert [r.amount for r in work["dups"].collect()] == [9.]
+            assert all(not c.startswith("__sas_") for c in work["events"].columns)
+            result = spark.table("default.ranked")
+            assert dict(result.dtypes)["first_day"] == "date"
+            rows = result.orderBy("position").collect()
+            assert [(r.id, r.total, r.flag, r.n_missing, r.matched, r.position) for r in rows] == [
+                (1., 4., 1., 1., 1., 1.), (2., 2., 0., 0., 0., 2.), (4., 0., None, 0., 1., 3.)
+            ], rows
+            assert str(rows[0].first_day) == "2026-01-01"
+            assert spark.sql("DESCRIBE HISTORY default.ranked").count() == version + 1
+
     check_isolation()
     spark.sparkContext.parallelize([0, 1], 2).foreach(check_isolation)
 
@@ -197,6 +249,7 @@ def main():
         if args.delta:
             assert find_spec("delta") is None, "Use Delta jars without the delta-spark Python package"
             generate(directory / "mutations.py", "idiomatic", MUTATIONS)
+            generate(directory / "replacements.py", "idiomatic", REPLACEMENTS)
             builder = (builder.config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
                        .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
                        .config("spark.databricks.delta.snapshotPartitions", 2))

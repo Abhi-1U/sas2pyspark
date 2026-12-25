@@ -115,7 +115,8 @@ def check(spark, folder):
     try:
         generate(folder, "unordered", ordered=False)(spark)
     except Exception as exc:
-        assert "require --observation-order" in str(exc), exc
+        assert "Repeated MERGE BY keys" in str(exc), exc
+        assert "--observation-order order.csv" in str(exc) and "Recompile the SAS source" in str(exc), exc
     else:
         raise AssertionError("Unordered repeats must not silently multiply rows")
 

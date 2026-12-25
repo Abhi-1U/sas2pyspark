@@ -65,7 +65,13 @@
 ---@field spark_arithmetic? 'strict'|'idiomatic'
 ---@field spark_row_number? 'sequential'|'unique'
 ---@field spark_write_order? 'preserve'|'skip'
+---@field spark_window_strategy? 'auto'|'single'|'distributed'
+---@field spark_persist_reused? boolean
 ---@field spark_lazy_work? boolean @Keep one-level and WORK datasets in the job as DataFrames.
+---@field spark_work_format? 'native'|'sas' @Trim returned WORK strings or keep SAS padding.
+---@field spark_temporal_mode? 'native'|'sas' @Use Spark DATE/TIMESTAMP expressions or SAS numeric units (default).
+---@field spark_timestamp_mode? 'ltz'|'ntz' @For native datetimes use session-local instants (default) or timezone-free clock fields.
+---@field spark_step_functions? boolean @Extract eligible Delta transformations into functions instead of inline blocks.
 ---@field spark_native_inputs? boolean @Enforce declared input columns and trust physical types.
 ---@field retain_macros? boolean @Include executed %LET values in Python output.
 ---@field batch_date? string @Pin the calendar date for macro expansion (YYYY-MM-DD).
@@ -130,6 +136,8 @@ local OPTION_KEYS = {
   locale=true, datestyle=true, yearcutoff=true, batch_date=true, spark_profile=true, spark_table_provider=true, spark_loop_strategy=true, spark_code_style=true,
   spark_schema=true, spark_fidelity=true, spark_rounding=true, spark_arithmetic=true, spark_write_order=true, spark_row_number=true,
   spark_native_inputs=true, spark_lazy_work=true, retain_macros=true, spark_datalines_uri=true, standalone=true,
+  spark_window_strategy=true, spark_persist_reused=true, spark_notebook=true,
+  spark_work_format=true, spark_step_functions=true, spark_temporal_mode=true, spark_timestamp_mode=true,
   spark_stage_run_id=true, spark_output_policy=true, fail_on_incomplete=true, allow_incomplete=true,
 }
 local standalone_exceptions={
@@ -190,6 +198,20 @@ local function normalize(base, overrides)
       and schema:lower()~='work' and schema:lower()~='temp',
       'spark_schema requires a single permanent schema name other than WORK or TEMP')
   end
+  assert(options.spark_timestamp_mode==nil or options.spark_temporal_mode=='native' and
+    (options.spark_timestamp_mode=='ntz' or options.spark_timestamp_mode=='ltz'),
+    'spark_timestamp_mode requires spark_temporal_mode native and ntz or ltz')
+  if options.spark_temporal_mode~=nil then
+    assert(options.dialect=='pyspark' and (options.spark_temporal_mode=='native' or options.spark_temporal_mode=='sas'),
+      'spark_temporal_mode requires PySpark and native or sas')
+    if options.spark_temporal_mode=='native' then
+      options.spark_fidelity=options.spark_fidelity or 'idiomatic'
+      assert(options.spark_fidelity=='idiomatic','spark_temporal_mode native requires idiomatic PySpark')
+    end
+  end
+  assert(options.spark_work_format==nil or options.spark_lazy_work and
+    (options.spark_work_format=='native' or options.spark_work_format=='sas'),
+    'spark_work_format requires spark_lazy_work and native or sas')
   if options.spark_lazy_work then
     assert(options.spark_lazy_work==true and options.dialect=='pyspark' and
       (not options.spark_profile or options.spark_profile=='generic' or options.spark_profile=='minio-delta'),
@@ -197,6 +219,14 @@ local function normalize(base, overrides)
     options.spark_profile='minio-delta'
     options.spark_fidelity=options.spark_fidelity or 'idiomatic'
     assert(options.spark_fidelity=='idiomatic','spark_lazy_work requires idiomatic PySpark')
+  end
+  assert(not options.spark_persist_reused or options.spark_persist_reused==true and options.spark_lazy_work,
+    'spark_persist_reused requires spark_lazy_work')
+  if options.spark_window_strategy~=nil then
+    local strategy=options.spark_window_strategy
+    assert(options.dialect=='pyspark' and options.spark_fidelity=='idiomatic' and
+      (strategy=='auto' or strategy=='single' or strategy=='distributed'),
+      'spark_window_strategy requires idiomatic PySpark and auto, single or distributed')
   end
   if options.spark_row_number~=nil then
     assert(options.dialect=='pyspark' and options.spark_fidelity=='idiomatic' and
@@ -239,6 +269,9 @@ local function normalize(base, overrides)
       'minio-delta selects its own storage provider')
     options.spark_code_style=options.spark_code_style or 'clean'
   end
+  assert(options.spark_step_functions==nil or type(options.spark_step_functions)=='boolean' and
+    (not options.spark_step_functions or options.spark_profile=='minio-delta' and options.spark_code_style=='clean'),
+    'spark_step_functions requires clean PySpark Delta output')
   assert(options.spark_table_provider == nil or options.spark_table_provider == 'parquet'
     or options.spark_table_provider == 'iceberg', 'invalid spark_table_provider')
   assert(options.spark_loop_strategy == nil or options.spark_loop_strategy == 'fold'

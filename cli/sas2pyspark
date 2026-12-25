@@ -40,7 +40,8 @@ Usage: sas2pyspark --input program.sas --schema schema.csv --target pyspark --ou
       --actual-schema PATH         Compare an exported descriptor CSV directly
   -t, --target DIALECT   spark, pyspark, postgres, postgresql, sqlserver, oracle, snowflake
   -o, --output PATH      Output file (requires LuaFileSystem), or - for standard output
-      --output-format sql|python|manifest  Defaults to python for pyspark and sql otherwise
+      --output-format sql|python|ipynb|manifest  Defaults to python for pyspark and sql otherwise
+                                 ipynb creates an interactive PySpark notebook (requires python3 3.9+)
       --compiler-root PATH        Path to an unpacked sas2pyspark compiler
       --locale NAME              NLMNY preset (en_US, en_GB, de_DE or fr_FR)
       --datestyle STYLE          Ambiguous ANYDTDTE dates (MDY, DMY or YMD)
@@ -56,13 +57,20 @@ Usage: sas2pyspark --input program.sas --schema schema.csv --target pyspark --ou
       --allow-incomplete LIST    Keep warnings but allow mpmath, openpyxl or both (comma-separated)
                                  Requires --standalone and --fail-on-incomplete
       --spark-table-provider NAME parquet (default) or iceberg
-      --spark-loop-strategy MODE  fold (default) or auto (expand independent loops)
+      --spark-loop-strategy MODE  fold (force accumulator) or auto (expand independent loops)
       --spark-fidelity MODE      strict (default) or idiomatic PySpark
       --spark-rounding MODE      strict or idiomatic for ROUND
-      --spark-arithmetic MODE    strict or idiomatic (both guard overflow)
+      --spark-arithmetic MODE    strict keeps DATA-step sums ordered, idiomatic allows grouped SUM
       --spark-row-number MODE    sequential (default) or unique for _N_ reference keys
       --spark-write-order MODE   preserve or skip terminal sorts
-      --spark-lazy-work          Keep WORK as DataFrames and write permanent outputs to Delta
+      --spark-window-strategy MODE  auto, single or distributed for global counters and ranks
+                                 auto considers input size and distinct values for PROC RANK
+      --spark-lazy-work          Keep WORK local and write permanent datasets to Delta
+      --spark-persist-reused     Cache expensive frames reused by multiple lazy Delta writes
+      --spark-work-format MODE   native (default, trim returned strings) or sas (retain padding)
+      --spark-temporal-mode MODE sas (default) or native Spark DATE/TIMESTAMP expressions
+      --spark-timestamp-mode MODE ltz (default) or ntz (preserve clock fields in native mode)
+      --spark-step-functions     Extract eligible clean Delta steps into functions (default inline)
       --spark-native-inputs      Enforce column list, trust types (idiomatic default)
       --no-spark-native-inputs   Restore explicit projections and casts
       --retain-macros            Include executed %LET values in generated Python
@@ -93,6 +101,10 @@ local flags = {
   ['--spark-arithmetic']='spark_arithmetic',
   ['--spark-row-number']='spark_row_number',
   ['--spark-write-order']='spark_write_order',
+  ['--spark-window-strategy']='spark_window_strategy',
+  ['--spark-work-format']='spark_work_format',
+  ['--spark-temporal-mode']='spark_temporal_mode',
+  ['--spark-timestamp-mode']='spark_timestamp_mode',
   ['--spark-code-style']='spark_code_style',
   ['--spark-stage-run-id']='spark_stage_run_id', ['--spark-output-policy']='spark_output_policy',
 }
@@ -127,6 +139,10 @@ local function parse_args()
       options.fail_on_incomplete=true
     elseif arg[i] == '--spark-lazy-work' then
       options.spark_lazy_work=true
+    elseif arg[i] == '--spark-persist-reused' then
+      options.spark_persist_reused=true
+    elseif arg[i] == '--spark-step-functions' then
+      options.spark_step_functions=true
     elseif arg[i] == '--spark-native-inputs' then
       options.spark_native_inputs=true
     elseif arg[i] == "--no-spark-native-inputs" then
@@ -148,7 +164,9 @@ local function parse_args()
       'datalines_dir', 'datalines_uri',
       'spark_fidelity', 'spark_rounding', 'spark_arithmetic', 'spark_write_order', 'spark_row_number',
       'spark_schema', 'spark_profile', 'spark_table_provider', 'spark_loop_strategy', 'spark_code_style', 'spark_stage_run_id', 'spark_output_policy',
-      'spark_native_inputs','spark_lazy_work','retain_macros','standalone','fail_on_incomplete','allow_incomplete','collapse'}) do
+      'spark_native_inputs','spark_lazy_work','spark_work_format','spark_temporal_mode','spark_timestamp_mode','spark_step_functions',
+      'spark_window_strategy','spark_persist_reused',
+      'retain_macros','standalone','fail_on_incomplete','allow_incomplete','collapse'}) do
       if options[key]~=nil then fail('--actual-schema cannot be combined with compilation options') end
     end
     return options
@@ -161,15 +179,20 @@ local function parse_args()
   if (options.observation_order or options.transpose_domains) and options.target~='spark' and options.target~='pyspark' then
     fail('--observation-order and --transpose-domains require a Spark target')
   end
-  if options.output_format == 'python' then
-    if options.target ~= 'pyspark' then fail('--output-format python requires --target pyspark') end
+  local python_format=options.output_format=='python' or options.output_format=='ipynb'
+  if python_format then
+    if options.target ~= 'pyspark' then fail('--output-format '..options.output_format..' requires --target pyspark') end
+    if options.output_format=='ipynb' then
+      -- Clean emission labels SAS steps for the interactive cell boundaries.
+      options.spark_code_style=options.spark_code_style or 'clean'
+    end
   elseif options.output_format and options.output_format ~= 'sql' then
-    if options.output_format ~= 'manifest' then fail('--output-format must be sql, python or manifest') end
+    if options.output_format ~= 'manifest' then fail('--output-format must be sql, python, ipynb or manifest') end
     if options.target ~= 'spark' and options.target ~= 'pyspark' then
       fail('--output-format manifest requires a Spark target')
     end
   end
-  local python_job=options.target=='pyspark' and (not options.output_format or options.output_format=='python')
+  local python_job=options.target=='pyspark' and (not options.output_format or python_format)
   if options.standalone and not python_job then fail('--standalone requires PySpark Python output') end
   if options.fail_on_incomplete and not python_job then fail('--fail-on-incomplete requires PySpark Python output') end
   if options.allow_incomplete then
@@ -189,11 +212,46 @@ local function parse_args()
     options.allow_incomplete=names
   end
   if options.spark_schema and options.target~='pyspark' then fail('--spark-schema requires PySpark') end
+  if options.spark_timestamp_mode and (options.spark_temporal_mode~='native' or
+      options.spark_timestamp_mode~='ntz' and options.spark_timestamp_mode~='ltz') then
+    fail('--spark-timestamp-mode requires --spark-temporal-mode native and ntz or ltz')
+  end
+  if options.spark_temporal_mode then
+    if not python_job or options.spark_temporal_mode~='native' and options.spark_temporal_mode~='sas' then
+      fail('--spark-temporal-mode requires PySpark Python output and native or sas')
+    end
+    if options.spark_temporal_mode=='native' then
+      if options.spark_fidelity=='strict' or options.spark_code_style=='raw' then
+        fail('--spark-temporal-mode native requires idiomatic PySpark and clean output')
+      end
+      options.spark_fidelity=options.spark_fidelity or 'idiomatic'
+    end
+  end
+  if options.spark_work_format and (not options.spark_lazy_work or
+      options.spark_work_format~='native' and options.spark_work_format~='sas') then
+    fail('--spark-work-format requires --spark-lazy-work and native or sas')
+  end
   if options.spark_lazy_work then
     if not python_job then fail('--spark-lazy-work requires PySpark Python output') end
     if options.spark_profile=='minio-hive' then fail('--spark-lazy-work requires Delta or generic output') end
     options.spark_profile=options.spark_profile or 'minio-delta'
     options.spark_fidelity=options.spark_fidelity or 'idiomatic'
+  end
+  if options.spark_persist_reused and not options.spark_lazy_work then
+    fail('--spark-persist-reused requires --spark-lazy-work')
+  end
+  if options.spark_window_strategy then
+    local strategy=options.spark_window_strategy
+    if strategy~='auto' and strategy~='single' and strategy~='distributed' then
+      fail('--spark-window-strategy must be auto, single or distributed')
+    end
+    if not python_job or options.spark_fidelity~='idiomatic' then
+      fail('--spark-window-strategy requires idiomatic PySpark Python output')
+    end
+  end
+  if options.spark_step_functions and (not python_job or options.spark_code_style=='raw' or
+      not options.spark_lazy_work and options.spark_profile~='minio-delta') then
+    fail('--spark-step-functions requires clean PySpark Delta output')
   end
   if options.spark_row_number then
     if options.spark_row_number~='sequential' and options.spark_row_number~='unique' then
@@ -491,6 +549,8 @@ local function run(options)
     spark_arithmetic = options.spark_arithmetic,
     spark_row_number = options.spark_row_number,
     spark_write_order = options.spark_write_order,
+    spark_window_strategy = options.spark_window_strategy,
+    spark_persist_reused = options.spark_persist_reused,
     batch_date = options.batch_date,
     locale = options.locale, datestyle = options.datestyle, yearcutoff = options.yearcutoff and assert(tonumber(options.yearcutoff), "Invalid YEARCUTOFF"),
     spark_schema = options.spark_schema,
@@ -500,11 +560,16 @@ local function run(options)
     allow_incomplete = options.allow_incomplete,
     spark_native_inputs = options.spark_native_inputs,
     spark_lazy_work = options.spark_lazy_work,
+    spark_work_format = options.spark_work_format,
+    spark_temporal_mode = options.spark_temporal_mode,
+    spark_timestamp_mode = options.spark_timestamp_mode,
+    spark_step_functions = options.spark_step_functions,
     retain_macros = options.retain_macros,
     spark_table_provider = options.spark_table_provider,
     spark_loop_strategy = options.spark_loop_strategy,
     spark_datalines_uri = datalines_uri,
     spark_code_style = options.spark_code_style,
+    spark_notebook = options.output_format=='ipynb' or nil,
     spark_stage_run_id = options.spark_stage_run_id,
     spark_output_policy = options.spark_output_policy,
     missing_policy = options.collapse and 'collapse' or 'preserve',
@@ -518,8 +583,14 @@ local function run(options)
   end
 
   local output
-  if options.output_format == 'python' or (not options.output_format and options.target == 'pyspark') then
+  if options.output_format == 'ipynb' then
+    output = require('sas2pyspark.notebook').render(result.sql.python, options, arg, result.diagnostics,
+      result.sql.notebook)
+  elseif options.output_format == 'python' or (not options.output_format and options.target == 'pyspark') then
     output = result.sql.python
+    if options.spark_code_style=='clean' or result.sql.native_columns then
+      output=require('sas2pyspark.notebook').format_script(output)
+    end
   elseif options.output_format == 'manifest' then
     output = require('sas2pyspark.output_manifest').encode(result.sql.output_manifest)
   else

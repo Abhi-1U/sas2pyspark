@@ -114,7 +114,7 @@ describe('SELECT, LEAVE and CALL MISSING',function()
     it('retains the unmatched-row error for empty WHEN actions in a loop in '..mode,function()
       local job=accepts('do i=1 to 2; select(i); when (1) ; end; output; end;',mode,true)
       assert.matches('SAS SELECT has no matching WHEN and no OTHERWISE',job,1,true)
-      if mode=='idiomatic' then assert.matches('_unmatched_%d+.otherwise%(updated%)',job) end
+      if mode=='idiomatic' then assert.matches('updated = unmatched_if.otherwise(updated)',job,1,true) end
     end)
     it('uses the declared widths and accepts OF and multidimensional list members in '..mode,function()
       local code,cols=accepts([[

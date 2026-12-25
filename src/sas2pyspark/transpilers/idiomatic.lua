@@ -27,6 +27,8 @@ local py=require('sas2pyspark.transpilers.python')
 local expr=require('sas2pyspark.transpilers.dataframe_expressions')
 local symbols=require('sas2pyspark.semantic.symbols')
 local spark_output=require('sas2pyspark.dialects.spark_output')
+local calendar=require('sas2pyspark.transpilers.native_temporal')
+local calendars=require('sas2pyspark.transpilers.temporal_frames')
 local M={}
 local lit=py.literal
 
@@ -78,6 +80,10 @@ function M.align_columns(frames,columns,options)
   end
   local args={type(frames)=='table' and collection(frames) or frames}
   if options.positional then args[#args+1]='positional=True' end
+  if options.native_temporal and (#groups.dates>0 or #groups.datetimes>0) then
+    args[#args+1]='native_temporal=True'
+    if options.ntz and #groups.datetimes>0 then args[#args+1]='timestamp_type="timestamp_ntz"' end
+  end
   for _,key in ipairs{'character','numeric','longs','dates','datetimes','binary'} do
     if #groups[key]>0 then args[#args+1]=key..'='..collection(groups[key],key=='character') end
   end
@@ -130,7 +136,7 @@ local function stack(node,ctx,refs)
     if #widths>0 then resize[#resize+1]=(i-1)..': '..collection(widths) end
     frames[i]=frame
   end
-  return M.align_columns(frames,fields,{resize=resize})
+  return M.align_columns(frames,fields,{resize=resize,native_temporal=ctx.native_temporal,ntz=calendars.ntz(ctx)})
 end
 
 -- A match merge zips observations within each BY group. Keep each read
@@ -150,6 +156,11 @@ local function sequential_merge(node,ctx,lines,refs)
   end
   local function add(line) lines[#lines+1]=line end
   local repeated=false
+  -- Keep each source identifiable even when two input names normalize to
+  -- the same Python spelling, or a source is merged with itself. Allocate
+  -- read aliases across all inputs since the joined frame contains them all.
+  local names,by_names={},{}
+  for j,key in ipairs(spec.keys) do by_names[j]=py.private_name(names,'key_'..key) end
   for i,scan in ipairs(scans) do
     local source=spec.sources[i]
     local filter
@@ -159,6 +170,9 @@ local function sequential_merge(node,ctx,lines,refs)
     if scan.kind~='Scan' then return end
     local input=py.scan(ctx,scan,table_name(ctx,scan.dataset))
     if not input then return end
+    local dataset=scan.dataset:lower():gsub('^work%.','')
+    frames[i]=py.private_name(names,'input_'..dataset)
+    local prefix=frames[i]:gsub('^input_','read_')..'_'
     local columns,values,fields={},{},{}
     for j,c in ipairs(scan.columns) do
       local key=c.name:lower()
@@ -170,18 +184,19 @@ local function sequential_merge(node,ctx,lines,refs)
       if spark_output.is_text(c.type) and c.type.length~=target.type.length then
         value='SAS.char_pad('..value..', '..target.type.length..')'
       end
-      local name='read_'..i..'_'..c.name
+      local name=py.private_name(names,prefix..c.name)
       fields[j]='F.struct('..value..'.alias("value")).alias('..lit(name)..')'
+      if j==1 then presence[i]=column(name)..'.isNotNull().cast("double")' end
       reads[key]=reads[key] or {}
       table.insert(reads[key],1,column(name))
     end
     if filter then
-      local test=expr.predicate(filter,ctx,function(c) return columns[c.version_id] end)
+      local test=expr.filter(filter,ctx,function(c) return columns[c.version_id] end)
       if not test then return end
       input=py.call(input..'.filter',{test})
     end
     local keys={}
-    for j,key in ipairs(spec.keys) do keys[j]=values[key]..'.alias("key_'..j..'")' end
+    for j,key in ipairs(spec.keys) do keys[j]=values[key]..'.alias('..lit(by_names[j])..')' end
     -- Spark treats a struct containing null keys as a comparable, non-null key.
     add('by_key = '..py.call('F.struct',keys))
     local pos='F.lit(1)'
@@ -196,13 +211,11 @@ local function sequential_merge(node,ctx,lines,refs)
       add('sequence = '..py.call('Window.partitionBy(by_key).orderBy',order))
       pos='F.row_number().over(sequence)'
     elseif not source.unique then
-      local message='Repeated MERGE BY keys in '..scan.dataset..' require --observation-order with a stable sequence'
+      local message='Repeated MERGE BY keys in '..scan.dataset..' require --observation-order order.csv with a stable sequence. Recompile the SAS source using this compiler option.'
       pos='F.when(F.count("*").over(Window.partitionBy(by_key)) == 1, 1).otherwise(F.raise_error('..lit(message)..'))'
     end
     table.insert(fields,1,pos..'.alias("position")')
     table.insert(fields,1,'by_key.alias("by_key")')
-    presence[i]=column('read_'..i..'_'..scan.columns[1].name)..'.isNotNull().cast("double")'
-    frames[i]='input_'..i
     add(frames[i]..' = '..py.call(input..'.select',fields))
   end
   add('rows = '..frames[1])
@@ -307,7 +320,7 @@ function M.merge(node,ctx,lines,refs,live)
       local input=py.scan(ctx,scan,table_name(ctx,scan.dataset))
       if not input then return end
       if filter then
-        local test=expr.predicate(filter,ctx,function(c) return columns[c.version_id] end)
+        local test=expr.filter(filter,ctx,function(c) return columns[c.version_id] end)
         if not test then return end
         input=py.call(input..'.filter',{test})
       end
@@ -333,8 +346,12 @@ function M.merge(node,ctx,lines,refs,live)
     add('rows = '..py.call('lookup.join',{'master',table.concat(tests,' & '),'"left_anti"'}))
     for _,f in ipairs(plan.fields) do
       local typ=f.target.type
+      -- Unmatched right rows still expose the left schema. A DOUBLE null
+      -- cannot participate in a subsequent date or timestamp expression.
+      local unit=ctx.native_temporal and typ.semantic_kind
+      local dtype=unit=='date' and 'date' or unit=='datetime' and calendars.timestamp_type(ctx) or 'double'
       refs[f.target.version_id]=fields[f.right] or (typ.kind=='character'
-        and 'F.lit('..lit(string.rep(' ',typ.length))..')' or 'F.lit(None).cast("double")')
+        and 'F.lit('..lit(string.rep(' ',typ.length))..')' or 'F.lit(None).cast('..lit(dtype)..')')
     end
     for i,flag in pairs(plan.markers) do
       refs[flag.version_id]=i==1 and 'F.lit(0.0)' or 'F.lit(1.0)'
@@ -398,24 +415,114 @@ local function native_projection(frame,source,columns,outputs,refs,macros,typed)
   return frame..'.withColumns({\n    '..table.concat(entries,',\n    ')..',\n})'
 end
 
-local function group_summary(plan,ctx,name)
-  local scan,cols=plan.source,plan.columns
-  local refs={}
-  for _,c in ipairs(scan.columns) do refs[c.version_id]=column(c.source_name or c.name,ctx.macro_parameters) end
-  if not refs[plan.amount] or not refs[plan.key] then return end
+local function summary_aggregate(metric,ctx,resolve)
+  local condition
+  if metric.test then
+    condition=expr.predicate(metric.test,ctx,resolve)
+    if not condition then return end
+  end
+  if metric.kind=='count' then
+    local count=condition and py.call('F.count_if',{condition}) or 'F.count("*")'
+    return count..'.cast("double")'
+  end
+  local value=expr.emit(metric.value,ctx,resolve)
+  if not value then return end
+  if metric.value.type.semantic_kind=='reference_id' or metric.value.type.kind=='boolean' then
+    value='('..value..').cast("double")'
+  end
+  if condition then value=py.call('F.when',{condition,value}) end
+  if metric.kind=='sum' then
+    if ctx.native_temporal then value=calendar.convert(value,calendar.kind(metric.value),nil) end
+    -- As for the original one-total optimization, idiomatic SUM uses
+    -- Spark's distributed accumulation and checks the final result. Exact
+    -- prefix rounding and recovery after overflow require ordered mode.
+    return 'SAS.finite(F.coalesce('..py.call('F.sum',{value},56)..', F.lit(0.0)))'
+  end
+  local result=py.call('F.'..metric.kind,{value})
+  if ctx.native_temporal and calendar.kind(metric.value) then return result end
+  return 'SAS.finite('..result..')'
+end
+
+local function group_summary(plan,context,name)
+  local ctx=setmetatable({data_step=true,native_temporal=context.temporal_sources~=nil},{__index=context})
+  local scan,macros=plan.source,ctx.macro_parameters
+  local refs,outputs,fields={},{},{}
+  for _,c in ipairs(scan.columns) do refs[c.version_id]=column(c.source_name or c.name,macros) end
+  local function resolve(c) return refs[c.version_id] end
+  for i,c in ipairs(plan.columns) do
+    outputs[c.version_id]=c.name
+    fields[i]=column(c.name,macros)
+  end
+  local keys,grouped,stats={},{},{}
+  local project,distributed_sum=false,false
+  for i,key in ipairs(plan.keys) do
+    local value,alias=resolve(key),outputs[key.version_id]
+    grouped[key.version_id]=true
+    if key.type.kind=='character' then
+      -- Compare padded keys as in the boundary window, but keep the raw
+      -- spelling (including blanks or null) from the last input row.
+      keys[i]='F.rpad(F.coalesce('..value..', F.lit("")), '..key.type.length..', " ")'
+      project=true
+    elseif alias then
+      keys[i]=value==column(alias,macros) and value or value..'.alias('..py.identifier(macros,'columns',alias)..')'
+      if not plan.columns[i] or plan.columns[i].version_id~=key.version_id then project=true end
+    else
+      -- Hidden keys must not shadow a renamed aggregate in the final SELECT.
+      keys[i]='F.struct('..value..')'
+      project=true
+    end
+  end
+
+  -- Ignore order terms constant within the group. A nullable tie-breaker
+  -- needs a struct: min_by/max_by otherwise skip a null ordering value.
+  local function last_value(c)
+    local order
+    for _,term in ipairs(plan.order) do
+      if not grouped[term.version_id] then
+        if order or (term.type and term.type.kind~='numeric') then return end
+        order=term
+      end
+    end
+    if not order then order=plan.order[1] end
+    local value,key=resolve(c),resolve(order)
+    if not value or not key then return end
+    if not order.loop_index then key='F.struct('..key..')' end
+    return py.call(order.descending and 'F.min_by' or 'F.max_by',{value,key})
+  end
+  local function aggregate_ref(c)
+    local output=outputs[c.version_id]
+    if output and plan.metrics[c.version_id] then return column(output,macros) end
+  end
+  for i,c in ipairs(plan.columns) do
+    if plan.derived[c.version_id] then
+      local value=expr.emit(plan.derived[c.version_id],ctx,aggregate_ref)
+      if not value then return end
+      fields[i]=value..'.alias('..py.identifier(macros,'columns',c.name)..')'
+      project=true
+    elseif not grouped[c.version_id] or c.type.kind=='character' then
+      local metric=plan.metrics[c.version_id]
+      local value
+      if not metric or metric.kind=='last' then value=last_value(metric and metric.value or c)
+      else
+        value=summary_aggregate(metric,ctx,resolve)
+        if metric.kind=='sum' then distributed_sum=true end
+      end
+      if not value then return end
+      stats[#stats+1]=value..'.alias('..py.identifier(macros,'columns',c.name)..')'
+    end
+  end
+  if #stats==0 then return end
   local input=py.scan(ctx,scan,table_name(ctx,scan.dataset))
   if not input then return end
-  local key=refs[plan.key]
-  if key~=column(cols[1].name,ctx.macro_parameters) then key=key..'.alias('..lit(cols[1].name)..')' end
-  local stats={'SAS.finite(F.coalesce(F.sum('..refs[plan.amount]..'), F.lit(0.0))).alias('..lit(cols[2].name)..')'}
-  if plan.last then
-    local value,order=refs[plan.last],refs[plan.order.version_id]
-    if not value or not order then return end
-    local fn=plan.order.descending and 'F.min_by' or 'F.max_by'
-    stats[2]=py.call(fn,{value,order})..'.alias('..lit(cols[3].name)..')'
+  local frame=py.call(py.call(input..'.groupBy',keys)..'.agg',stats)
+  if project then frame=py.call(frame..'.select',fields) end
+  local lines={}
+  if distributed_sum then
+    lines[1]='# WARNING SAS-SUM-001 Distributed SUM can change rounding and overflow recovery.'
+    lines[2]='# Use --spark-arithmetic strict for ordered DATA-step sums.'
   end
-  local frame=py.call(input..'.groupBy('..key..').agg',stats)
-  return {py.write(ctx,frame,name,table_name(ctx,name))}
+  lines[#lines+1]=py.write(ctx,frame,name,table_name(ctx,name))
+  return lines
 end
 
 -- For independent nested DO loops, each OUTPUT snapshots a prefix of
@@ -434,7 +541,7 @@ local function loop_outputs(graph,context)
     node=node.input
   end
   if node.kind~='Scan' then return end
-  local ctx=setmetatable({data_step=true},{__index=context})
+  local ctx=setmetatable({data_step=true,native_temporal=context.temporal_sources~=nil},{__index=context})
   local refs,used,lines={},{},{}
   local function resolve(c) return refs[c.version_id] end
   for _,c in ipairs(node.columns) do
@@ -471,15 +578,18 @@ local function loop_outputs(graph,context)
         if op.bounds then
           local b=op.bounds
           target=b.index
+          if ctx.native_temporal and calendar.kind(target) then return end
           local args={}
           for j,k in ipairs{'start','stop','increment'} do
             args[j]=expr.emit(b[k],ctx,resolve)
+            if ctx.native_temporal then args[j]=calendar.convert(args[j],calendar.kind(b[k]),nil) end
             if not args[j] then return end
           end
           value=py.call('F.explode',{py.call('SAS.do_sequence',args)})
         else
           target=op.target
           value=expr.emit(op.expression,ctx,resolve)
+          if ctx.native_temporal then value=calendar.convert(value,calendar.kind(op.expression),calendar.kind(target),ctx) end
         end
         if not value or op.temporary or used[target.name:lower()] then return end
         used[target.name:lower()]=true
@@ -505,7 +615,7 @@ function M.emit(graph,context,tables)
     local lines=loop_outputs(graph,context)
     if lines then return lines end
   end
-  local summary=context.options.spark_native_inputs and ir.group_summary(graph)
+  local summary=context.options.spark_native_inputs and ir.group_summary(graph,context.options.spark_arithmetic)
   if summary then
     local lines=group_summary(summary,context,graph.roots[1].target.name)
     if lines then return lines end
@@ -516,6 +626,7 @@ function M.emit(graph,context,tables)
   local ctx=setmetatable({data_step=true,nonnull={},predicates={}},{__index=context})
   local lines,refs,seen,names,typed={},{},{},{},{}
   local source=plan.source
+  ctx.native_temporal=ctx.temporal_sources~=nil
   local native_source,unused_count
   local date_refs={}
   local rows='rows'
@@ -550,6 +661,7 @@ function M.emit(graph,context,tables)
         typed[c.version_id]=true
       else
         refs[c.version_id]=column(name,ctx.macro_parameters)
+        if ctx.native_temporal and calendar.kind(c) then typed[c.version_id]=true end
       end
       ctx.nonnull[c.version_id]=known[name:lower()] or (c.attributes and c.attributes.nonnull)
     end
@@ -557,11 +669,23 @@ function M.emit(graph,context,tables)
     local aligned=stack(source,ctx,refs)
     if not aligned then return end
     native_source={columns=source.schema,full_width=true}
+    if ctx.native_temporal then
+      for _,c in ipairs(source.schema) do
+        if calendar.kind(c) then typed[c.version_id]=true end
+      end
+    end
     if #graph.roots==1 then rows=aligned
     else lines[1]='rows = '..aligned end
   elseif source.kind=='OneRow' then
     lines[1]='rows = spark.range(1)'
   elseif source.kind~='MatchMerge' or not M.merge(source,ctx,lines,refs,plan.live) then return end
+  if ctx.native_temporal and source.kind=='MatchMerge' then
+    -- Preserve calendar fields even under explicit projections, including
+    -- when a later assignment copies a MERGE column to another name.
+    for _,field in ipairs(source.plan.fields) do
+      if calendar.kind(field.target) then typed[field.target.version_id]=true end
+    end
+  end
   if source.kind=='MatchMerge' and source.plan.sequential and ctx.options.spark_native_inputs then
     native_source={full_width=not source.plan.sequential.position,columns={}}
     for _,input in ipairs(source.plan.sequential.sources) do
@@ -577,7 +701,7 @@ function M.emit(graph,context,tables)
     -- also read it, so the generated code does not duplicate the expression.
     local e=step.expr
     if e.kind=='missing' or e.kind=='variable' and typed[e.version_id] then typed[step.id]=true end
-    if plan.live[step.id]==1 and e.kind=='conditional' and e.if_false.kind=='variable'
+    if not (ctx.native_temporal and calendar.kind(step)) and plan.live[step.id]==1 and e.kind=='conditional' and e.if_false.kind=='variable'
         and (e.if_true.kind=='literal' or e.if_true.kind=='missing') and not e.if_true.macro_parts then
       local test=e.test
       if test.kind=='conditional' and test.if_true.value==1 and test.if_false.value==0 then test=test.test end
@@ -604,6 +728,11 @@ function M.emit(graph,context,tables)
     local flag=step.name=='IF condition' and step.expr.kind=='conditional'
     local value=(flag and expr.predicate or expr.emit)(step.expr,ctx,resolve)
     if not value then return end
+    if ctx.native_temporal and not flag then
+      local target=calendar.kind(step)
+      value=calendar.convert(value,calendar.kind(e),target,ctx)
+      if target then typed[step.id]=true end
+    end
     if #graph.roots>1 and (step.expr.kind=='variable' or step.expr.function_id=='UPCASE' or
         step.expr.kind=='binary' and step.expr.type.kind=='numeric') then typed[step.id]=true end
     if (step.expr.kind=='conditional' or step.expr.kind=='case') and step.expr.type.kind=='character' and
@@ -646,7 +775,7 @@ function M.emit(graph,context,tables)
       if step.filter.kind=='literal' and step.filter.value==0 and not step.filter.macro_parts then
         filtered=rows..'.limit(0)'
       else
-        local test=expr.predicate(step.filter,ctx,resolve)
+        local test=expr.filter(step.filter,ctx,resolve)
         if not test then return end
         filtered=py.call(rows..'.filter',{test})
       end

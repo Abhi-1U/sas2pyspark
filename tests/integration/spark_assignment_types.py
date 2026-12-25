@@ -101,7 +101,10 @@ LOOP = """
 
 
 def compile_job(name, body, mode, lazy):
+    # Compare declared character widths across all three execution paths.
     config = LUA.replace("MODE", mode).replace("LAZY", str(lazy).lower())
+    if lazy:
+        config = config.replace("spark_lazy_work=true,", "spark_lazy_work=true,spark_work_format='sas',")
     source = f"data work.{name}; set src; {body} run;"
     code = subprocess.check_output(["lua", "-e", config], cwd=ROOT, input=source, text=True)
     assert "# WARNING SAS-TYPE-INFERENCE" in code, name

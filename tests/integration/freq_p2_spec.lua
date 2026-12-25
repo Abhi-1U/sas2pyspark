@@ -94,11 +94,17 @@ describe('Standalone PROC FREQ',function()
       assert.same({'grp','zone','category','COUNT','PERCENT','EXPECTED'},names(tables[1]))
       assert.same({'grp','N','NMISS','_PCHI_','DF_PCHI','P_PCHI'},names(tables[2]))
       assert.matches('regularizedGammaQ',code,1,true)
-      assert.equals(0,#diagnostics)
+      -- PERCENT covers all cells, even when the Pearson test has strata.
+      assert.matches('SUM(eligible) OVER ()',code,1,true)
+      assert.equals(1,#diagnostics)
+      assert.equals('SAS-WINDOW-001',diagnostics[1].code)
     end
     local code,_,messages=compile('proc freq data=src; tables zone*category / out=counts chisq;run;')
     assert.matches('queries.append(',code,1,true)
-    assert.equals('SAS-FREQ-CHISQ',messages[1].code)
+    local codes={}
+    for _,issue in ipairs(messages) do codes[#codes+1]=issue.code end
+    table.sort(codes)
+    assert.same({'SAS-FREQ-CHISQ','SAS-WINDOW-001'},codes)
   end)
 
   it('projects TABLES and OUTPUT columns after computing all statistics',function()

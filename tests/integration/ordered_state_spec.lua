@@ -119,7 +119,7 @@ describe('Spark ordered DATA step optimization guards',function()
         assert.matches('SAS.do_fold(',code,1,true)
         assert.matches('F.lit(None).cast("bigint")',code,1,true)
         assert.matches('(F.col("`id`")).cast("bigint")',code,1,true)
-        if stmt~='' then assert.matches('field_2:bigint',code,1,true) end
+        if stmt~='' then assert.matches('slot_n:bigint',code,1,true) end
       end
     end
   end)

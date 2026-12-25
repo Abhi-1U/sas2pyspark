@@ -133,7 +133,7 @@ define("SumStatement", {"target", "value"}, {target = "one", value = "one"}, {"p
 define("IfStatement", {"condition", "then_body"}, {condition = "one", then_body = "one", else_body = "one"}, {"if_span", "then_span", "else_span"})
 define("SubsettingIf", {"condition"}, {condition = "one"}, {"if_span"})
 define("DoBlock", {"statements"}, {statements = "many", iterator = "one", from = "one", to = "one", by = "one", condition = "one"}, {"mode", "while_until", "do_span", "end_span"})
-define("CountedDo", {"index", "start", "stop", "statements"}, {start = "one", stop = "one", increment = "one", statements = "many"})
+define("CountedDo", {"index", "start", "stop", "statements"}, {start = "one", stop = "one", increment = "one", condition = "one", statements = "many"}, {"test"})
 define("ConditionalDo", {"test", "condition", "statements"}, {condition = "one", statements = "many"})
 define("Continue")
 define("Leave")
@@ -318,7 +318,11 @@ function N.assert_node_shape(root)
     if node.tag == "FirstLastRef" and node.which ~= "FIRST" and node.which ~= "LAST" then
       return false, path .. ": which must be FIRST or LAST"
     end
-    if node.tag == "ConditionalDo" and node.test ~= "while" and node.test ~= "until" then
+    if node.tag == "CountedDo" and (node.test == nil) ~= (node.condition == nil) then
+      return false, path .. ": counted DO requires both test and condition when either is present"
+    end
+    if (node.tag == "ConditionalDo" or node.tag == "CountedDo" and node.test ~= nil) and
+        node.test ~= "while" and node.test ~= "until" then
       return false, path .. ": test must be while or until"
     end
     active[node] = true

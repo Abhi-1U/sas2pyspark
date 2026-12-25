@@ -69,10 +69,10 @@ def verify(spark, root):
         frames, _ = job(spark, inputs=inputs)
         assert frames["kept"].columns == ["id", "amount", "code", "label"]
         assert [(r.code, r.amount, r.label) for r in frames["filled"].orderBy("code").collect()] == [
-            ("a", 7, "one"), ("b", 0, "one"), ("c", 2, "null"), ("d", 4, "    ")]
+            ("a", 7, "one"), ("b", 0, "one"), ("c", 2, "null"), ("d", 4, None)]
         anti = frames["unmatched"]
         assert anti.columns == ["id", "amount", "code", "rate"]
-        assert [tuple(r) for r in anti.orderBy("rate").collect()] == [(2, None, "    ", 5), (2, None, "    ", 6)]
+        assert [tuple(r) for r in anti.orderBy("rate").collect()] == [(2, None, None, 5), (2, None, None, 6)]
         assert "LeftAnti" in anti._jdf.queryExecution().executedPlan().toString()
 
     dates = compile_job("""

@@ -34,6 +34,7 @@ local temporal = require('sas2pyspark.dialects.spark_temporal')
 local character = require('sas2pyspark.dialects.spark_character')
 local row_functions = require('sas2pyspark.dialects.spark_row_functions')
 local spark_formats = require('sas2pyspark.dialects.spark_formats')
+local spark_output = require('sas2pyspark.dialects.spark_output')
 local procedures = require('sas2pyspark.semantic.procedures')
 local inline_data = require('sas2pyspark.semantic.inline_data')
 local literals = require('sas2pyspark.lexer.literals')
@@ -78,6 +79,91 @@ local function with_informat(attributes,informat)
   result.informat=informat or nil
   return result
 end
+
+-- Calendar columns are numeric in the SAS type system. Annotate the type
+-- before resolving expressions so native Spark projections can distinguish
+-- days and seconds from counts, even after aliases discard the descriptor.
+local function calendar_type(typ,attributes,ctx)
+  if ctx.options.spark_temporal_mode~='native' or typ.kind~='numeric' or typ.semantic_kind then return typ end
+  local kind=spark_output.temporal_kind(nil,attributes or {},ctx.options.spark_fidelity)
+  if kind=='date' or kind=='datetime' then
+    return {kind='numeric',length=typ.length,semantic_kind=kind,representation='sas'}
+  end
+  return typ
+end
+
+-- Only physical input fields have a private binding here. Never attach a
+-- guessed unit to the shared numeric type used by literals and arithmetic.
+local function calendar_input(ctx,typ,kind,node)
+  local field=ctx.calendar_fields and ctx.calendar_fields[typ]
+  if not field or kind~='date' and kind~='datetime' then return end
+  if typ.semantic_kind and typ.semantic_kind~=kind then
+    reject(node,'SEM-TEMPORAL-CONFLICT',field.dataset..'.'..field.name..
+      ' is used as both a SAS date (days) and datetime (seconds). Use DATEPART or DHMS to convert explicitly.')
+  end
+  typ.semantic_kind,typ.representation=kind,'sas'
+  field.names.temporal=field.names.temporal or {}
+  field.names.temporal[field.name]=kind
+  for _,output in ipairs(field.projections or {}) do output.semantic_kind=kind end
+  field.projections=nil
+  -- A later YEAR/DATEPART call on a merged field can establish its unit
+  -- after the input descriptors have already been read. Resolve each
+  -- connected set once. Clear the links first to avoid cycles.
+  local peers=field.peers
+  if peers then
+    for other in pairs(peers) do ctx.calendar_fields[other].peers=nil end
+    for other in pairs(peers) do
+      if other~=typ then calendar_input(ctx,other,kind,node) end
+    end
+  end
+end
+
+-- Inputs sharing a SAS numeric slot must agree on its units before Spark
+-- compares or combines them. Only private source types may be annotated.
+local function calendar_peers(ctx,left,right,node)
+  if not ctx.calendar_fields or left.kind~='numeric' or right.kind~='numeric' then return end
+  local a,b=left.semantic_kind,right.semantic_kind
+  if a=='date' or a=='datetime' or b=='date' or b=='datetime' then
+    if a and b and a~=b then
+      reject(node,'SEM-TEMPORAL-CONFLICT','Cannot combine '..a..' and '..b..
+        ' values in one column. Use matching units or convert explicitly before combining inputs.')
+    end
+    if not a then calendar_input(ctx,left,b,node) end
+    if not b then calendar_input(ctx,right,a,node) end
+    return a or b
+  end
+  local x,y=ctx.calendar_fields[left],ctx.calendar_fields[right]
+  if a or b or not x or not y or x==y then return end
+  local peers=x.peers or {[left]=true}
+  x.peers=peers
+  if y.peers~=peers then
+    for other in pairs(y.peers or {[right]=true}) do
+      peers[other]=true
+      ctx.calendar_fields[other].peers=peers
+    end
+  end
+end
+
+-- When stacking a derived numeric column with an untyped physical input,
+-- preserve the input binding for units inferred downstream. Keep the
+-- shared type of the numeric producer unchanged.
+local function stacked_type(ctx,left,right,node)
+  local unit=calendar_peers(ctx,left,right,node)
+  if left.semantic_kind or ctx.calendar_fields[left] then return left end
+  if ctx.calendar_fields[right] then return right end
+  if unit then return {kind='numeric',length=left.length,semantic_kind=unit,representation='sas'} end
+  return left
+end
+
+-- Copies and extrema retain calendar units even when the source's only
+-- date marker is a FORMAT or INFORMAT. Other arithmetic still yields numbers.
+local function copied_type(typ,attributes,ctx)
+  if ctx.options.spark_lazy_work and attributes and typ.kind=='numeric' and not typ.semantic_kind
+      and spark_output.temporal_kind(nil,attributes,ctx.options.spark_fidelity)=='date' then
+    return {kind='numeric',length=typ.length,semantic_kind='date',representation='sas'}
+  end
+  return typ
+end
 local function dataset(node, ctx, allow_options)
   if not allow_options and #(node.options or node.dataset_options or {}) > 0 then
     reject(node,'SEM-DATASET-OPTION','Dataset options need a resolved input or output projection')
@@ -99,6 +185,12 @@ end
 -- previous frame stays available throughout a MERGE or a nested SQL query.
 local function lazy_work(ctx,key)
   return ctx.options.spark_lazy_work and key:match('^work%.')~=nil
+end
+-- Only a frame built by a preceding DATA step in this job can replace
+-- a permanent target. A catalog schema or a logical sort is not a producer.
+local function lazy_permanent(ctx,key)
+  local previous=ctx.outputs[key]
+  return previous and previous.lazy_producer~=nil
 end
 local function columns_for(name, node, ctx, optional)
   local key=symbols.dataset_key(name)
@@ -162,13 +254,31 @@ local function columns_for(name, node, ctx, optional)
     columns[i]={name=ctx.options.preserve_source_names and field.name or key, source_name=field.name,
       type={kind=kind,length=length,semantic_kind=semantic_kind,representation=semantic_kind and 'sas' or nil},
       attributes={label=field.label,format=field.format,informat=field.informat,length=length}}
+    columns[i].type=calendar_type(columns[i].type,columns[i].attributes,ctx)
     if ctx.options.native_columns and field.nullable==false then columns[i].attributes.nonnull=true end
   end
   -- Only provider reads cross the input boundary. Record the full schema
   -- before applying KEEP/DROP and before a later step can replace the table.
   if ctx.external_inputs then
-    local names={}
-    for i,col in ipairs(columns) do names[i]=col.source_name end
+    -- Repeated scans share one external DataFrame. A calendar use in a later
+    -- step must also reach the first step that binds it.
+    local input=ctx.calendar_inputs and ctx.calendar_inputs[key]
+    if ctx.calendar_inputs and not input then
+      input={names={},types={}}
+      ctx.calendar_inputs[key]=input
+    end
+    local names=input and input.names or {}
+    for i,col in ipairs(columns) do
+      names[i]=col.source_name
+      local kind=col.type.semantic_kind
+      if input and col.type.kind=='numeric' and (not kind or kind=='date' or kind=='datetime') then
+        local source=col.source_name
+        input.types[source]=input.types[source] or col.type
+        col.type=input.types[source]
+        ctx.calendar_fields[col.type]=ctx.calendar_fields[col.type] or {dataset=key,name=source,names=names}
+        calendar_input(ctx,col.type,kind,node)
+      end
+    end
     ctx.external_inputs[key]=names
   end
   return columns
@@ -223,6 +333,7 @@ local date_parts={YEAR=true,MONTH=true,DAY=true,QTR=true,WEEKDAY=true}
 local function temporal_call(n, name, args, ctx)
   local function date_argument(i)
     local arg=args[i]
+    calendar_input(ctx,arg.type,'date',n)
     if arg.type.kind=='character' and arg.type.semantic_kind~='digest' then
       -- Keep character columns intact. Only parse the date function's argument.
       local fmt={kind='literal',value='ANYDTDTE32.',type={kind='character',length=11},span=n.span}
@@ -239,7 +350,14 @@ local function temporal_call(n, name, args, ctx)
       if interval and interval.family=='date' then
         date_argument(2)
         if name=='INTCK' then date_argument(3) end
+      elseif interval and interval.family=='datetime' then
+        calendar_input(ctx,args[2].type,'datetime',n)
+        if name=='INTCK' then calendar_input(ctx,args[3].type,'datetime',n) end
       end
+    elseif (name=='DATEPART' or name=='TIMEPART') and args[1] then
+      calendar_input(ctx,args[1].type,'datetime',n)
+    elseif name=='DHMS' and args[1] then
+      calendar_input(ctx,args[1].type,'date',n)
     end
   end
   if name=='MDY' and ctx.options.dialect:lower()=='pyspark' then
@@ -256,7 +374,13 @@ local function temporal_call(n, name, args, ctx)
   end
   if ctx.options.dialect:lower()=='pyspark' and (name=='INTNX' or name=='INTCK') and
       (#args==3 or #args==4) and (args[1].kind~='literal' or args[4] and args[4].kind~='literal') then
-    return spark_runtime.resolve(n,'SAS_'..name..'_DYNAMIC',args,function(arg) return arg end,reject)
+    local result=spark_runtime.resolve(n,'SAS_'..name..'_DYNAMIC',args,function(arg) return arg end,reject)
+    -- Alignment can vary by row without changing a literal interval's unit.
+    if ctx.options.spark_temporal_mode=='native' and name=='INTNX' and args[1].kind=='literal' then
+      local spec=temporal.parse_interval(args[1],args[2])
+      if spec then result.type={kind='numeric',semantic_kind=spec.family,representation='sas'} end
+    end
+    return result
   end
   local signature, issues=temporal.resolve(name,args,n)
   if not signature then
@@ -387,7 +511,32 @@ local function concatenate(node,left,right)
     type={kind='character',length=width},semantics={replay_safe=true}}
 end
 
-local function binary(n, op, left, right, extended)
+-- Adding an offset to a calendar value preserves its units. Subtracting
+-- two calendar values gives a duration in SAS days or seconds.
+local function arithmetic_type(op,left,right,ctx)
+  if not (ctx and ctx.options.spark_temporal_mode=='native') then return numeric end
+  if op=='+' and not left.semantic_kind then left,right=right,left end
+  local kind=left.semantic_kind
+  if (op=='+' or op=='-') and (kind=='date' or kind=='datetime') and not right.semantic_kind then
+    return {kind='numeric',semantic_kind=kind,representation='sas'}
+  end
+  return numeric
+end
+
+local function calendar_choice(values,first)
+  local kind
+  for i=first,#values do
+    local value=values[i]
+    if value.kind~='missing' then
+      local candidate=value.type.semantic_kind
+      if candidate~='date' and candidate~='datetime' or kind and kind~=candidate then return end
+      kind=candidate
+    end
+  end
+  if kind then return {kind='numeric',semantic_kind=kind,representation='sas'} end
+end
+
+local function binary(n, op, left, right, extended, ctx)
   op=op:lower()
   if extended and op=='||' then return concatenate(n,left,right) end
   local prefix=extended and op:sub(-1)==':'
@@ -409,11 +558,22 @@ local function binary(n, op, left, right, extended)
   local kind=left.type.kind
   if kind==right.type.kind and (
       kind=='numeric' and (cmp or arithmetic[op] or extended and op=='**') or extended and kind=='character' and cmp) then
+    if cmp and ctx and ctx.calendar_fields and kind=='numeric' then
+      -- A direct comparison with a date or datetime literal establishes the
+      -- units of an unformatted input, including in a standalone WHERE.
+      local field,bound=left,right
+      if left.kind=='literal' then field,bound=right,left end
+      local attributes=field.attributes or {}
+      if bound.kind=='literal' and (field.kind=='variable' or field.kind=='identifier')
+          and not attributes.format and not attributes.informat then
+        calendar_input(ctx,field.type,bound.type.semantic_kind,n)
+      end
+    end
     if cmp then left,right=reference_operand(right,left),reference_operand(left,right) end
     return {kind='binary',span=n.span,left=left,right=right,operator=cmp or op,
       comparison_semantics=cmp and 'sas' or nil, operand_type=cmp and kind or nil,
       character_mode=kind=='character' and (prefix and 'prefix' or 'padded') or nil,
-      missing_arithmetic=not cmp and 'sas' or nil, type=cmp and boolean or numeric}
+      missing_arithmetic=not cmp and 'sas' or nil, type=cmp and boolean or arithmetic_type(op,left.type,right.type,ctx)}
   end
   reject(n,'SEM-EXPRESSION','Unsupported binary operator or operand types: '..op)
 end
@@ -501,6 +661,14 @@ local function runtime_scalar_function(node,name,arguments,resolve,ctx,in_sql)
   end
   local result=spark_runtime.resolve(node,name,arguments,resolve,reject)
   local args=result.args
+  if name=='QTR' or name=='WEEK' or name=='JULDATE' or name=='JULDATE7' then
+    calendar_input(ctx,args[1].type,'date',node)
+  elseif name=='DATDIF' or name=='YRDIF' then
+    calendar_input(ctx,args[1].type,'date',node)
+    calendar_input(ctx,args[2].type,'date',node)
+  elseif name=='IFN' and ctx.options.spark_temporal_mode=='native' then
+    result.type=calendar_choice(args,2) or result.type
+  end
   -- A SAS comparison is always true or false, even on missing operands.
   -- Numeric tests still need IFN/IFC's optional fourth (missing) branch.
   if (name=='IFN' or name=='IFC') and args[1].type.kind=='boolean' then
@@ -720,7 +888,7 @@ local function data_binary(n,left,right,ctx)
     if left.type.kind=='numeric' then right=convert(right,left.type)
     elseif right.type.kind=='numeric' then left=convert(left,right.type) end
   end
-  return binary(n,n.operator,left,right,spark(ctx))
+  return binary(n,n.operator,left,right,spark(ctx),ctx)
 end
 
 local function data_membership(n,resolve,ctx)
@@ -1331,6 +1499,7 @@ local function sort_statement(ast,ctx)
   end
   local plan={kind='ProcSort',span=ast.span,validated=true,support_level=1,
     source={name=source,alias='__sas_sort_input'},target={name=target},columns={},by={}}
+  if ctx.options.spark_fidelity=='idiomatic' then plan.input_width=#source_columns end
   if ctx.options.spark_fidelity=='idiomatic' and not ctx.options.spark_native_inputs then
     plan.input_types={}
     for _,field in ipairs(source_columns) do
@@ -1361,6 +1530,20 @@ local function sort_statement(ast,ctx)
     end
   elseif trusted and key and key.type.kind=='numeric' then
     sequence[1]={column={raw=key.source_name or key.name},qualifier=plan.source.alias,direction='ASC'}
+  elseif mode and not metadata.key then
+    -- A direct DATALINES frame has an exact physical input ordinal. Keep a
+    -- private copy only if a sort needs it, never as a SAS data column.
+    local producer=ctx.outputs[symbols.dataset_key(source)]
+    local inline=producer and producer.inline_order
+    if inline then
+      local name=inline.ordinal.name
+      while physical[name:lower()] do name=name..'_' end
+      local target=inline.target
+      target.properties=target.properties or {}
+      target.properties.inline_order={name=name,version_id=inline.ordinal.version_id}
+      plan.inline_order=name
+      sequence[1]={column={raw=name},qualifier=plan.source.alias,direction='ASC'}
+    end
   end
   local synthetic=metadata.synthetic_key or
     metadata.synthetic==true and type(metadata.key)=='string' and metadata.key
@@ -1368,16 +1551,15 @@ local function sort_statement(ast,ctx)
     if #sequence==0 and ctx.options.spark_fidelity=='idiomatic'
         and not (metadata.sequence or metadata.key) then
       plan.unordered_key=true
-      plan.input_width=#source_columns
       plan.tie_columns={}
       ctx.report({code='SEM-SORT-TIES',severity='warning',span=ast.span,
         message=mode=='record' and ('NODUPRECS on '..source..' has no observation sequence. Ordering ties by row values can change adjacency and duplicate counts.') or
           'NODUPKEY on '..source..' has no observation sequence. '..(duplicates and
           'Ranking by row values for DUPOUT' or 'Spark may keep any matching row')..
-          ' instead of the first SAS observation. Supply --observation-order for stable SAS selection.'})
+          ' instead of the first SAS observation. Recompile with --observation-order order.csv to specify the original sequence.'})
     elseif #sequence==0 then
       reject(ast,'SEM-ORDER-REQUIRED','Sort deduplication requires a verified input observation sequence for '..source..
-        ' (CLI: --observation-order)')
+        ' (compiler option --observation-order order.csv)')
     else
       plan.stable_sequence={order_by=sequence,unique=true,nonnull=true,represents_input_order=true}
       plan.dedup_first_in_input_order=true
@@ -1491,8 +1673,14 @@ local function sort_statement(ast,ctx)
           if covered then order.sequence=order.sorted_by;break end
         end
       end
-      ctx.report({code='SEM-SORT-LOGICAL',severity='info',span=ast.span,
-        message='In-place sort of '..source..' supplies BY order to this program without rewriting the Spark table'})
+      local keys={}
+      for i,term in ipairs(order.sorted_by) do
+        keys[i]=term.name..(term.descending and ' DESC' or ' ASC')
+      end
+      plan.order_note=('In-place PROC SORT on '..source..' supplies BY keys to later steps without physically sorting the table. '..
+        'For ordered results, read with ORDER BY '..table.concat(keys,', ')..'.'):gsub('[%c]',' ')
+      ctx.report({code='SEM-SORT-LOGICAL',severity=ctx.options.dialect=='pyspark' and 'warning' or 'info',span=ast.span,
+        message=plan.order_note})
       outputs[1].logical_sort=true
     end
   end
@@ -1823,6 +2011,7 @@ local function spark_data_step(ast,ctx,fold_retained)
   local writes,plans={}
   local targets,bindings,keys,positions,declared,initials={}, {}, {}, {}, {}, {}
   local sums,skip,merge_flags,formats,informats,retained={},{},{},{},{},{}
+  local loop_sums,loop_targets={},{}
   local labels,descriptors={},{}
   ctx.labels,ctx.step_formats,ctx.date_inputs=labels,formats,{}
   local step_arrays,hidden={},{}
@@ -1843,11 +2032,24 @@ local function spark_data_step(ast,ctx,fold_retained)
     return false
   end
   -- FORMAT and LABEL are compile-time metadata, even in an untaken arm.
-  local function metadata(st,in_loop)
-    if not in_loop and st.kind=='SumStatement' then
-      if sums[st.target.key] then reject(st,'SEM-SUM-WRITES','Expected one sum statement per accumulator') end
-      sums[st.target.key]={}
-    elseif not in_loop and st.kind=='Assignment' and not st.subscript and
+  local function metadata(st,outer_loop)
+    if st.kind=='SumStatement' then
+      local key=st.target.key
+      if sums[key] or not outer_loop and loop_sums[key] then
+        reject(st,'SEM-SUM-WRITES','Expected one sum statement per accumulator outside iterative DO')
+      end
+      if outer_loop then
+        -- All nested loops in this observation share one PDV. Prepare a
+        -- sum slot before the outer loop even when the body never runs.
+        loop_sums[key]=loop_sums[key] or {}
+        local targets=loop_targets[outer_loop] or {}
+        loop_targets[outer_loop]=targets
+        if not targets[key] then
+          targets[key]=true
+          targets[#targets+1]=st.target
+        end
+      else sums[key]={} end
+    elseif not outer_loop and st.kind=='Assignment' and not st.subscript and
         reads_target(st.value or st.expression,st.target.key) then
       self_updates[st.target.key]=st
     end
@@ -1865,24 +2067,27 @@ local function spark_data_step(ast,ctx,fold_retained)
         end
         labels[a.value.key]=label.value
       end
-    elseif st.kind=='AttributeStatement' and st.attribute=='FORMAT' then
+    elseif st.kind=='AttributeStatement' and (st.attribute=='FORMAT' or
+        st.attribute=='INFORMAT' and ctx.options.spark_temporal_mode=='native') then
+      local attributes=st.attribute=='FORMAT' and formats or informats
       local names={}
       for _,entry in ipairs(st.entries) do
         if entry.kind=='Identifier' then names[#names+1]=entry.value.key
         elseif entry.kind=='FormatSpec' and #names>0 then
-          for _,key in ipairs(names) do formats[key]=entry.value end
+          for _,key in ipairs(names) do attributes[key]=entry.value end
           names={}
         else reject(st,'SEM-FORMAT','Expected a variable list followed by a SAS format') end
       end
-      for _,key in ipairs(names) do formats[key]=false end
+      for _,key in ipairs(names) do attributes[key]=false end
     elseif st.kind=='IfStatement' then
-      metadata(st.then_branch,in_loop)
-      if st.else_branch then metadata(st.else_branch,in_loop) end
+      metadata(st.then_branch,outer_loop)
+      if st.else_branch then metadata(st.else_branch,outer_loop) end
     elseif st.kind=='SelectGroup' then
-      for _,clause in ipairs(st.clauses) do metadata(clause.action,in_loop) end
-      if st.otherwise then metadata(st.otherwise,in_loop) end
+      for _,clause in ipairs(st.clauses) do metadata(clause.action,outer_loop) end
+      if st.otherwise then metadata(st.otherwise,outer_loop) end
     elseif st.kind=='DoBlock' or st.kind=='CountedDo' or st.kind=='ConditionalDo' then
-      for _,item in ipairs(st.statements) do metadata(item,in_loop or st.kind~='DoBlock') end
+      if st.kind~='DoBlock' then outer_loop=outer_loop or st end
+      for _,item in ipairs(st.statements) do metadata(item,outer_loop) end
     end
   end
   for position,st in ipairs(ast.statements) do
@@ -1916,6 +2121,12 @@ local function spark_data_step(ast,ctx,fold_retained)
   end
   local function version(name,typ,attr,source)
     serial=serial+1
+    if ctx.options.spark_temporal_mode=='native' then
+      local key=name:lower()
+      local declared=calendar_type(typ,with_informat(with_format(attr,formats[key]),informats[key]),ctx)
+      if source and declared~=typ then calendar_input(ctx,typ,declared.semantic_kind,ast) end
+      typ=declared
+    end
     return {name=name,type=typ,attributes=attr,source_name=source,version_id='v'..serial}
   end
   local iteration,nobs,end_flag,reference_assignment
@@ -1961,6 +2172,7 @@ local function spark_data_step(ast,ctx,fold_retained)
   local function declare_missing(name,character,length,st)
     local typ={kind=character and 'character' or 'numeric',length=length}
     local col=version(spelling(name,ctx.options),typ,{length=length})
+    if ctx.calendar_fields then col.initial_missing=true end
     col.pending_sum=sums[name.key]~=nil
     bind(col,st)
     local declaration={attribute=st.attribute,initial=col}
@@ -2204,6 +2416,15 @@ local function spark_data_step(ast,ctx,fold_retained)
   end
   local single_set_schema,merge_order_schema
   local merge_carried={}
+  -- MERGE IN= markers describe membership of the entire BY group, even
+  -- after one input is exhausted. Track frozen IF decisions by version.
+  local merge_constants={}
+  local function group_constant(expr)
+    if expr.kind=='variable' then return merge_constants[expr.version_id] end
+    if expr.kind=='unary' then return group_constant(expr.operand) end
+    if expr.kind=='binary' then return group_constant(expr.left) and group_constant(expr.right) end
+    return expr.kind=='literal' or expr.kind=='missing'
+  end
   local function require_order(st,full_merge,sort_keys,queue)
     if step.inline then return step.inline.order end
     local first=step.inputs[1]
@@ -2245,17 +2466,26 @@ local function spark_data_step(ast,ctx,fold_retained)
       if single_set_schema then
         local input=first
         local meta=order_metadata(input.name,input,ctx)
-        if queue and ctx.options.spark_fidelity=='idiomatic' and not meta.sequence and not meta.key then
+        local fallback=queue and (queue~='counter' or #(meta.sorted_by or {})>0)
+        if fallback and ctx.options.spark_fidelity=='idiomatic' and not meta.sequence and not meta.key then
           -- A reproducible value order is reviewable, but cannot recover SAS row order.
           sort_keys={}
+          local sorted={}
           for _,term in ipairs(meta.sorted_by or {}) do
             sort_keys[#sort_keys+1]=type(term)=='table' and term or {name=term}
+            sorted[sort_keys[#sort_keys].name:lower()]=true
           end
           for _,col in ipairs(input.columns) do
-            sort_keys[#sort_keys+1]={name=col.source_name or col.name}
+            local name=col.source_name or col.name
+            if not sorted[name:lower()] then sort_keys[#sort_keys+1]={name=name} end
           end
-          local operation=queue=='end' and 'END=' or queue=='symputx' and 'CALL SYMPUTX' or 'LAG/DIF'
-          warn(st,'SAS-ORDER-003',operation..' on '..input.name..' uses declared sort keys followed by input values. Verify the business sequence before use.')
+          if queue=='counter' then
+            warn(st,'SAS-ORDER-003','Row counter on '..input.name..
+              ' breaks sort ties using input values. Tied rows may receive different numbers than in SAS.')
+          else
+            local operation=queue=='end' and 'END=' or queue=='symputx' and 'CALL SYMPUTX' or 'LAG/DIF'
+            warn(st,'SAS-ORDER-003',operation..' on '..input.name..' uses declared sort keys followed by input values. Verify the business sequence before use.')
+          end
         end
         local needed={}
         if meta.sequence or sort_keys then
@@ -2346,9 +2576,8 @@ local function spark_data_step(ast,ctx,fold_retained)
     end
     return loop_initials[key]
   end
-  local function reset_sum(st,guard,resolved)
+  local function reset_sum(st,guard,resolved,sum)
     local key=st.target.key
-    local sum=sums[key]
     local old=bindings[key]
     local declaration=declared[key]
     if sum.done or sum.reset or old and
@@ -2380,7 +2609,11 @@ local function spark_data_step(ast,ctx,fold_retained)
         if_false={kind='literal',value=0,type=numeric,span=st.span},type=numeric,span=st.span}
     end
     local col=version(old and old.name or spelling(st.target,ctx.options),numeric,old and old.attributes)
-    sum.operation={kind='ordered_sum',span=st.span,target=col,expr=expr,reset=sum.reset,order=require_order(st)}
+    -- Only an unconditional row number can use the idiomatic sort-tie
+    -- fallback. Keep the verified sequence requirement for running totals.
+    local counter=not sum.reset and expr.kind=='literal' and expr.type==numeric and expr.value==1 and not expr.macro_parts
+    sum.operation={kind='ordered_sum',span=st.span,target=col,expr=expr,reset=sum.reset,
+      order=require_order(st,false,nil,counter and 'counter')}
     bind(col,st)
     sum.done=true
     step.statements[#step.statements+1]=sum.operation
@@ -2503,9 +2736,18 @@ local function spark_data_step(ast,ctx,fold_retained)
     if hidden[key] then reject(st,'SEM-ARRAY','Assignment name conflicts with an internal array element') end
     if sums[key] then
       if otherwise or body then reject(st,'SEM-SUM-WRITES','Unsupported branch or loop write to sum accumulator '..st.target.raw) end
-      return reset_sum(st,guard,resolved)
+      return reset_sum(st,guard,resolved,sums[key])
     end
     local old=bindings[key]
+    local acc=loop_sums[key]
+    if acc and not body then
+      if acc.carried then
+        reject(st,'SEM-SUM-WRITES','A carried DO sum cannot be reassigned after its loop')
+      elseif guard and not otherwise and (not old or declared[key] and old==declared[key].initial) then
+        return reset_sum(st,guard,resolved,acc)
+      end
+      acc.reset=nil
+    end
     local value=st.value or st.expression
     if value and value.tag=='FunctionCall' and value.name.key=='sas_substr_assign' and not old then
       old=initialize_loop_column({name=spelling(st.target,ctx.options),type={kind='character',length=8}},st)
@@ -2536,9 +2778,9 @@ local function spark_data_step(ast,ctx,fold_retained)
       if carry.read and otherwise then
         reject(st,'SEM-MERGE-UPDATE','Unsupported conditional recurrence on MERGE field '..old.name)
       end
-      if not carry.read and (not guard or otherwise) then
-        -- An unconditional overwrite independent of the previous value
-        -- does not need to consult the retained PDV slot on later rows.
+      if not carry.read and (not guard or otherwise or group_constant(guard)) then
+        -- Each group either overwrites the field on every row or keeps
+        -- the original merge result throughout. No row needs a prior update.
         merge_carried[key],carry=nil,nil
       end
     end
@@ -2581,6 +2823,16 @@ local function spark_data_step(ast,ctx,fold_retained)
       end
     end
     expr=assignment_value(expr,st)
+    -- A retained slot may first receive a calendar value after its missing
+    -- initializer. All reads of that slot (including an earlier chain link)
+    -- share its private type. Never mutate the common numeric literal type.
+    local slot=retained[key] and retained[key].calendar_slot
+    if slot and not slot.semantic_kind then
+      local source=(extreme and accumulate or expr).type
+      if source.semantic_kind=='date' or source.semantic_kind=='datetime' then
+        slot.semantic_kind,slot.representation=source.semantic_kind,'sas'
+      end
+    end
     -- A preceding numeric FORMAT or INFORMAT fixes the type before the
     -- first assignment. In particular a blank THEN arm is numeric missing,
     -- even if the first nonmissing value appears only in a later ELSE DO.
@@ -2627,7 +2879,7 @@ local function spark_data_step(ast,ctx,fold_retained)
       if accumulate and guard and has_input then
         local skipped=extreme and sql_missing(numeric,st) or {kind='literal',value=0,type=numeric,span=st.span}
         accumulate={kind='conditional',test=guard,if_true=accumulate,if_false=skipped,
-          type=numeric,span=st.span}
+          type=ctx.calendar_fields and extreme and accumulate.type or numeric,span=st.span}
         guard=nil
       end
       if not step.inline and #step.inputs==0 then
@@ -2677,16 +2929,43 @@ local function spark_data_step(ast,ctx,fold_retained)
         local initial=old or initialize_loop_column({name=spelling(st.target,ctx.options),type=typ},st)
         no={kind='variable',name=initial.name,version_id=initial.version_id,type=initial.type,span=st.span}
       end
+      if ctx.options.spark_temporal_mode=='native' and not typ.semantic_kind then
+        local previous=not otherwise and old and old.initial_missing and {kind='missing'} or no
+        typ=calendar_choice({expr,previous},1) or typ
+      end
       expr={kind='conditional',test=guard,if_true=expr,if_false=no,type=typ,span=st.span}
     end
-    -- An unconditional copy from a date-formatted input carries its date
-    -- information in the input descriptor, not necessarily on expr.type.
-    if typ.kind=='numeric' and not (plans and plans[key] and plans[key].numeric==typ) then typ=expr.type end
+    if typ.kind=='numeric' and not (plans and plans[key] and plans[key].numeric==typ) then
+      typ=expr.type
+      if expr.kind=='variable' and expr.name and not old and not formats[key] and not informats[key] then
+        local source=expr.name:lower()
+        local attr=with_informat(with_format(expr.attributes,formats[source]),informats[source])
+        typ=copied_type(typ,attr,ctx)
+      end
+    end
     local col=version(old and old.name or spelling(st.target,ctx.options),typ,attributes)
+    if ctx.calendar_fields and expr.kind=='missing' then col.initial_missing=true end
     bind(col,st)
     local statements=body or step.statements
     statements[#statements+1]={kind='assign',span=st.span,target=col,expr=expr}
     return expr
+  end
+  local function loop_sum(st,guard,body)
+    local old=bindings[st.target.key]
+    local value=scalar(st.value,bindings,ctx)
+    if not old or old.type.kind~='numeric' or not truth(value) then
+      reject(st,'SEM-SUM-TYPE','An iterative sum requires a numeric accumulator and expression')
+    end
+    local prior={kind='variable',name=old.name,type=old.type,version_id=old.version_id,span=st.span}
+    local zero={kind='literal',value=0,type=numeric,span=st.span}
+    if value.type.kind=='boolean' then
+      value={kind='conditional',test=value,if_true={kind='literal',value=1,type=numeric,span=st.span},
+        if_false=zero,type=numeric,span=st.span}
+    end
+    -- Unlike ordinary addition a missing addend contributes zero. Use the
+    -- existing row-wise numeric implementation, including overflow checks.
+    local update=row_functions.resolve(st,'SUM',{prior,value,zero},function(arg) return arg end,reject)
+    assignment(st,guard,nil,body,update)
   end
   local function output(st,guard,body)
     for _,sum in pairs(sums) do
@@ -2716,6 +2995,11 @@ local function spark_data_step(ast,ctx,fold_retained)
     return {kind='unary',operator='not',operand=guard,type=boolean,span=guard.span}
   end
   local function subset(st,condition)
+    for _,sum in pairs(loop_sums) do
+      if sum.reset and not sum.carried then
+        reject(st,'SEM-SUM-RESET','Subsetting IF cannot intervene between an accumulator reset and its DO loop')
+      end
+    end
     for _,sum in pairs(sums) do
       if sum.reset and not sum.done then
         reject(st,'SEM-SUM-RESET','Subsetting IF cannot intervene between an accumulator reset and its sum statement')
@@ -2795,7 +3079,8 @@ local function spark_data_step(ast,ctx,fold_retained)
     end
     if st.kind=='Assignment' then statement_assignment(st,guard,body)
     elseif st.kind=='CallStatement' and st.routine.key=='missing' then call_missing(st,guard,body)
-    elseif not body and st.kind=='SumStatement' then sum_statement(st,guard)
+    elseif st.kind=='SumStatement' then
+      if body then loop_sum(st,guard,body) else sum_statement(st,guard) end
     elseif not body and st.kind=='DeleteStatement' and ctx.options.spark_fidelity=='idiomatic' then
       subset(st,not_condition(guard))
     elseif not body and st.kind=='StopStatement' then
@@ -2919,6 +3204,9 @@ local function spark_data_step(ast,ctx,fold_retained)
       end
       local statements=body or step.statements
       statements[#statements+1]={kind='assign',span=st.span,target=branch,expr=expr,temporary=true}
+      if step.merge and group_constant(guard) and (not parent or group_constant(parent)) then
+        merge_constants[branch.version_id]=true
+      end
       local taken={kind='variable',name=branch.name,version_id=branch.version_id,type=numeric,span=st.span}
       guarded_statement(yes,taken,body)
       if no then
@@ -2932,7 +3220,7 @@ local function spark_data_step(ast,ctx,fold_retained)
   end
   local function retain_slot(st,id,token)
     local value=token and (tonumber(token.value) or token.value=='.' and 0)
-    local sum=sums[id.key]
+    local sum=sums[id.key] or loop_sums[id.key]
     if sum then
       if token and (not value or math.abs(value)==math.huge) or sum.declared then
         reject(st,'SEM-SUM-INITIAL','Expected RETAIN accumulator with one optional numeric initial value')
@@ -2967,6 +3255,11 @@ local function spark_data_step(ast,ctx,fold_retained)
       end
       local col=version(spelling(id,ctx.options),typ)
       retained[key]={initial=initial}
+      if ctx.calendar_fields and col.type.kind=='numeric' and not col.type.semantic_kind
+          and not formats[key] and not informats[key] then
+        col.type={kind='numeric',length=col.type.length}
+        retained[key].calendar_slot=col.type
+      end
       col.retained=retained[key]
       bind(col,st)
       initials[#initials+1]={kind='assign',span=st.span,target=col,expr=initial,retain=true}
@@ -3026,6 +3319,30 @@ local function spark_data_step(ast,ctx,fold_retained)
   local active,outputs={},nil
   append_loop=function(st,guard,body)
     if not body then outputs={} end
+    local carried={}
+    for _,id in ipairs(loop_targets[st] or {}) do
+      local key=id.key
+      local acc,old=loop_sums[key],bindings[key]
+      if acc.carried then
+        reject(st,'SEM-SUM-WRITES','A carried sum must be updated in a single outer DO loop')
+      end
+      if not old or declared[key] and declared[key].initial==old then
+        if old and old.type.kind~='numeric' or descriptors[key] and descriptors[key].type.kind~='numeric' then
+          reject(st,'SEM-SUM-TYPE','A sum accumulator must be numeric')
+        end
+        local seed=version(old and old.name or spelling(id,ctx.options),numeric,old and old.attributes)
+        local initial={kind='literal',type=numeric,value=acc.initial or 0,span=st.span}
+        initials[#initials+1]={kind='assign',target=seed,expr=initial,span=st.span}
+        -- Reserve the output position at the sum statement, after the DO index.
+        bindings[key]=seed
+        if has_input then
+          acc.carried=true
+          carried[key]=acc
+        elseif acc.reset then
+          assignment({target=id,span=st.span},acc.reset.guard,nil,nil,acc.reset.value)
+        end
+      end
+    end
     local index=st.index and st.index.key
     local before={}
     for key,col in pairs(bindings) do before[key]=col end
@@ -3039,10 +3356,10 @@ local function spark_data_step(ast,ctx,fold_retained)
       end
       return e
     end
-    local loop={kind='counted_loop',span=st.span,guard=guard,body={},fields={},test=st.test}
+    local loop={kind='counted_loop',span=st.span,guard=guard,body={},fields={}}
     local changed,can_leave={}
     if index then
-      if sums[index] then reject(st,'SEM-SUM-WRITES','A sum accumulator cannot be a counted DO index') end
+      if sums[index] or loop_sums[index] then reject(st,'SEM-SUM-WRITES','A sum accumulator cannot be a counted DO index') end
       if active[index] then reject(st,'SEM-DO-INDEX','Nested counted DO requires a different active index') end
       active[index],changed[index]=true,true
       loop.start,loop.stop=bound(st.start),bound(st.stop)
@@ -3051,8 +3368,9 @@ local function spark_data_step(ast,ctx,fold_retained)
       if before[index] and before[index].type.kind~='numeric' then
         reject(st,'SEM-DO-INDEX','Counted DO index must be numeric')
       end
+      local index_type=ctx.calendar_fields and calendar_choice({loop.start,loop.stop},1) or numeric
       loop.index=version(before[index] and before[index].name or spelling(st.index,ctx.options),
-        numeric,before[index] and before[index].attributes)
+        index_type,before[index] and before[index].attributes)
       bind(loop.index,st)
     end
     local function analyze_body(statements)
@@ -3065,6 +3383,7 @@ local function spark_data_step(ast,ctx,fold_retained)
         elseif kind=='SelectGroup' then select_group(item,loop.body)
         elseif kind=='CallStatement' and item.routine.key=='missing' then call_missing(item,nil,loop.body)
         elseif kind=='Assignment' then assignment(item,nil,nil,loop.body)
+        elseif kind=='SumStatement' then loop_sum(item,nil,loop.body)
         elseif kind=='IfStatement' then conditional(item,loop.body)
         elseif kind=='OutputStatement' then output(item,nil,loop.body)
         elseif kind=='DoBlock' then analyze_body(item.statements)
@@ -3109,14 +3428,52 @@ local function spark_data_step(ast,ctx,fold_retained)
         initial=initial or initialize_loop_column(col,st)
         local final=version(col.name,col.type,col.attributes)
         bind(final,st)
-        loop.fields[#loop.fields+1]={initial=initial,final=final,index=key==index}
+        local field={initial=initial,final=final,index=key==index}
+        if carried[key] then
+          loop.order=loop.order or require_order(st)
+          field.carry,field.reset=true,carried[key].reset
+          warn(st,'SAS-RETAIN-FOLD','A sum in DO carries across observations and replays the ordered prefix. Check cost on large inputs.')
+        end
+        loop.fields[#loop.fields+1]=field
       end
     end
     if index then
       active[index]=nil
+      if st.condition then
+        -- Compile a range predicate as an exit from the existing counted
+        -- fold. WHILE tests the current index and incoming values. UNTIL
+        -- tests the state at END or CONTINUE, before incrementing the index.
+        local scope={}
+        for key,col in pairs(bindings) do scope[key]=col end
+        for _,field in ipairs(loop.fields) do
+          scope[field.final.name:lower()]=field.index and loop.index or field.initial
+        end
+        local function exit(guard)
+          local stop=test(st.condition,scope)
+          if st.test=='while' then stop=not_condition(stop)
+          elseif guard then stop=binary(st,'and',guard,stop,true) end
+          return {kind='leave',guard=stop,span=st.condition.span}
+        end
+        if st.test=='while' then
+          table.insert(loop.body,1,exit())
+        else
+          local actions={}
+          for _,op in ipairs(loop.body) do
+            if op.kind=='continue' then actions[#actions+1]=exit(op.guard)
+            elseif op.kind=='assign' and not op.temporary then scope[op.target.name:lower()]=op.target
+            elseif op.kind=='counted_loop' then
+              for _,field in ipairs(op.fields) do scope[field.final.name:lower()]=field.final end
+            end
+            actions[#actions+1]=op
+          end
+          actions[#actions+1]=exit()
+          loop.body=actions
+        end
+      end
     else
       -- Bind the predicate to the loop boundary, independent of the point
       -- at which CONTINUE (or END) returned the current iteration's state.
+      loop.test=st.test
       loop.condition=test(st.condition)
       if #loop.fields==0 then
         reject(st,'SEM-DO-STATE','DO WHILE and DO UNTIL require a loop-carried variable')
@@ -3169,10 +3526,11 @@ local function spark_data_step(ast,ctx,fold_retained)
       local name=dataset(ref,ctx,true)
       local key=symbols.dataset_key(name)
       if targets[key] then
-        if #ast.outputs~=1 or not lazy_work(ctx,key) then
+        local permanent=lazy_permanent(ctx,key)
+        if #ast.outputs~=1 or not (lazy_work(ctx,key) or permanent) then
           reject(ref,'SEM-OVERWRITE','In-place DATA step requires replacement')
         end
-        targets[key].properties={work_update=true}
+        targets[key].properties=permanent and {permanent_update=true} or {work_update=true}
       end
       local options={}
       for _,option in ipairs(ref.options) do
@@ -3209,6 +3567,7 @@ local function spark_data_step(ast,ctx,fold_retained)
         end
         local col=version(spelling(flag,ctx.options),numeric)
         merge_flags[key],bindings[key],markers[i]=true,col,col
+        merge_constants[col.version_id]=true
       end
     end
     local left_only,right_only=false,false
@@ -3251,9 +3610,31 @@ local function spark_data_step(ast,ctx,fold_retained)
     local overlaps,by_names,seen={},{},{}
     for _,key in ipairs(by.variables) do by_names[key.name.key]=true end
     for _,scope in ipairs(scopes) do
-      for key in pairs(scope) do
-        if seen[key] and not by_names[key] then overlaps[key]=true end
-        seen[key]=true
+      for key,col in pairs(scope) do
+        local prior=seen[key]
+        if prior and not by_names[key] then overlaps[key]=true end
+        if prior then calendar_peers(ctx,prior.type,col.type,st) end
+        if not prior or ctx.calendar_fields and (col.type.semantic_kind or ctx.calendar_fields[col.type]) then
+          seen[key]=col
+        end
+      end
+    end
+    if ctx.calendar_fields then
+      -- A derived WORK number can lack an external binding. Give only
+      -- this read the slot's established type, leaving its producer intact.
+      for _,scope in ipairs(scopes) do
+        for key,col in pairs(scope) do
+          local peer=seen[key].type
+          if col.type.kind=='numeric' and not col.type.semantic_kind and not ctx.calendar_fields[col.type] then
+            if ctx.calendar_fields[peer] then
+              -- A calendar function following MERGE can supply the unit
+              -- later. Share its input binding for the duration of this read.
+              col.type=peer
+            elseif peer.semantic_kind=='date' or peer.semantic_kind=='datetime' then
+              col.type={kind='numeric',length=col.type.length,semantic_kind=peer.semantic_kind,representation='sas'}
+            end
+          end
+        end
       end
     end
     local sequential=next(overlaps)~=nil and ctx.options.spark_fidelity=='idiomatic'
@@ -3384,7 +3765,7 @@ local function spark_data_step(ast,ctx,fold_retained)
               source.order[j]={name=col.source_name or col.name,type=col.type,descending=term.descending}
             end
           else
-            warn(by,'SAS-MERGE-003','Inputs without a verified sequence must have unique BY keys. Checked at execution. Supply --observation-order for repeated keys.')
+            warn(by,'SAS-MERGE-003','Inputs without a verified sequence must have unique BY keys. Checked at execution. For repeated keys, recompile the SAS source with compiler option --observation-order order.csv.')
           end
         end
       end
@@ -3566,10 +3947,11 @@ local function spark_data_step(ast,ctx,fold_retained)
           local lazy=lazy_work(ctx,input_key)
           local delta=ctx.options.spark_profile=='minio-delta' and name:lower()==input_key
             and target.name:lower()==input_key and input_key:match('^work%.') and #st.sources==1
-          if #ast.outputs~=1 or not (lazy or delta) then
-            reject(ref,'SEM-OVERWRITE','Use --spark-lazy-work for a single in-place WORK output or write a distinct dataset')
+          local permanent=#st.sources==1 and lazy_permanent(ctx,input_key)
+          if #ast.outputs~=1 or not (lazy or delta or permanent) then
+            reject(ref,'SEM-OVERWRITE','In-place SET requires a single WORK output or a permanent DATA step output already built by this job with --spark-lazy-work')
           end
-          target.properties={work_update=true}
+          target.properties=permanent and {permanent_update=true} or {work_update=true}
         end
         local options={}
         for _,option in ipairs(ref.options) do
@@ -3614,6 +3996,8 @@ local function spark_data_step(ast,ctx,fold_retained)
             step.input_schema[#step.input_schema+1]=pdv
           elseif pdv.type.kind~=col.type.kind then
             reject(ref,'SEM-SET','SET inputs disagree on type of '..col.name..' in '..name)
+          elseif ctx.calendar_fields and col.type.kind=='numeric' then
+            pdv.type=stacked_type(ctx,pdv.type,col.type,ref)
           end
           if col.type.kind=='character' and pdv.type.length~=col.type.length then
             if col.type.length>pdv.type.length then
@@ -3686,6 +4070,9 @@ local function spark_data_step(ast,ctx,fold_retained)
         elseif by.notsorted then require_order(by)
         elseif ctx.options.spark_fidelity~='idiomatic' or meta.sorted_by or not (meta.key or meta.sequence) then
           verify_by_sort(input,by,scope,ctx)
+          -- A verified BY sort and the sequence that breaks ties can be
+          -- supplied separately. Keep the sort proof for partition rewrites.
+          if ctx.options.spark_fidelity=='idiomatic' then step.by_plan.sorted=true end
         else
           warn(by,'SAS-BY-001','Verify that '..input.name..' is grouped in BY order. No sorted_by metadata was supplied.')
         end
@@ -3944,6 +4331,7 @@ local function spark_data_step(ast,ctx,fold_retained)
   local function format_column(col)
     local key=col.name:lower()
     col.attributes=with_informat(with_format(col.attributes,formats[key]),informats[key])
+    col.type=calendar_type(col.type,col.attributes,ctx)
     if labels[key] then
       local attr={}
       for k,v in pairs(col.attributes or {}) do attr[k]=v end
@@ -3996,7 +4384,7 @@ local function spark_data_step(ast,ctx,fold_retained)
     end
     if effective.keep and effective.drop then reject(ast,'SEM-PROJECTION','Combined KEEP and DROP is unsupported') end
     visible[#visible+1]={name=target.name,columns=projection(order,effective,target,ctx),
-      in_place=target.properties and target.properties.work_update}
+      in_place=target.properties and (target.properties.work_update or target.properties.permanent_update)}
   end
   -- A variable first assigned after an OUTPUT needs an initialized PDV value.
   -- The current SSA model requires it to exist at each reachable output.
@@ -4046,6 +4434,9 @@ local function spark_data_step(ast,ctx,fold_retained)
     for _,target in ipairs(step.output_targets) do
       if not emitted[target.name] then reject(ast,'SEM-OUTPUT','No explicit OUTPUT writes to '..target.name) end
     end
+  elseif step.inline and #step.statements==0 and #visible==1 and ctx.options.spark_lazy_work
+      and symbols.dataset_key(visible[1].name):match('^work%.') then
+    visible[1].inline_order={target=step.output_targets[1],ordinal=step.inline.columns[#step.inline.columns]}
   end
   if single_set_schema and not explicit then
     inherit_set_order(step.inputs[1],visible,ctx)
@@ -4320,6 +4711,9 @@ local function spark_sql_statement(st,ctx,noprint)
         for i,col in ipairs(cols) do
           local t=other[i].type
           if col.type.kind~=t.kind then reject(arm,'SEM-SQL-UNION','UNION requires compatible column types') end
+          if ctx.calendar_fields and t.kind=='numeric' then
+            col.type=stacked_type(ctx,col.type,t,arm)
+          end
           if t.kind=='character' and t.length>col.type.length then
             -- Keep the first arm's name and formats, but size the descriptor
             -- for both arms. Its attributes may be shared with the input.
@@ -4499,7 +4893,7 @@ local function spark_sql_statement(st,ctx,noprint)
         local op=n.operator:lower()
         local boolean_op=op=='and' or op=='or'
         local resolve=boolean_op and predicate or expr
-        return binary(n,op,resolve(n.lhs,allow_aggregate),resolve(n.rhs,allow_aggregate),true)
+        return binary(n,op,resolve(n.lhs,allow_aggregate),resolve(n.rhs,allow_aggregate),true,ctx)
       elseif kind=='UnaryExpression' then
         local op=n.operator:lower()
         local operand=(op=='not' and predicate or expr)(n.rhs,allow_aggregate)
@@ -4555,9 +4949,11 @@ local function spark_sql_statement(st,ctx,noprint)
       elseif kind=='CaseExpression' and #n.branches>0 then
         local result={kind='case',branches={},span=n.span}
         local base=n.base and expr(n.base,allow_aggregate)
+        local values=ctx.options.spark_temporal_mode=='native' and {}
         local function branch_value(node)
           if node.kind=='NullLiteral' then return nil end
           local value=numeric_flag(expr(node,allow_aggregate))
+          if values then values[#values+1]=value end
           if result.type and result.type.kind~=value.type.kind then reject(node,'SEM-SQL-CASE','CASE result types differ') end
           if not result.type or (value.type.length or 0)>(result.type.length or 0) then result.type=value.type end
           return value
@@ -4573,7 +4969,7 @@ local function spark_sql_statement(st,ctx,noprint)
         end
         if n.otherwise then result.else_expr=branch_value(n.otherwise)
         end
-        result.type=result.type or numeric
+        result.type=values and calendar_choice(values,1) or result.type or numeric
         for i,b in ipairs(result.branches) do
           if not b.then_expr then
             b.then_expr=sql_missing(result.type,n.branches[i].value,result.type.length)
@@ -4615,12 +5011,21 @@ local function spark_sql_statement(st,ctx,noprint)
           reject(item,'SEM-SQL-LENGTH','Expected a character column or numeric LENGTH=8')
         end
       end
-      aliases[key]={name=name,expr=value}
-      local id=value.identifier and value.identifier.identifier
       local attributes=with_format(value.attributes,item.format)
+      local typ=calendar_type(value.type,attributes,ctx)
+      if typ~=value.type then
+        -- Preserve the numeric operand and type only this conversion.
+        -- CALCULATED can consume the calendar alias in the same SELECT.
+        value={kind='cast',operand=value,target_type=numeric,type=typ,span=item.span}
+      end
+      local id=value.identifier and value.identifier.identifier
+      aliases[key]={name=name,expr=value}
       plan.columns[#plan.columns+1]={expr=value,alias=(not id or id.name~=name) and name or nil,
         attributes=attributes}
-      cols[#cols+1]={name=name,type=value.type,attributes=attributes}
+      if not item.format and value.kind=='aggregate' and (value.function_id=='MIN' or value.function_id=='MAX') then
+        typ=copied_type(typ,value.args[1].attributes,ctx)
+      end
+      cols[#cols+1]={name=name,type=typ,attributes=attributes}
     end
     projecting=true
     for _,item in ipairs(q.items) do
@@ -4809,6 +5214,10 @@ local function spark_sql_statement(st,ctx,noprint)
       end
       into_singleton=scalar
     end
+    local ordering
+    if idiomatic and has_aggregate and not ungrouped then
+      ordering=sql_stages.grouped_order(plan,cols)
+    end
     if filter_alias then
       local mapped
       projection_references,sources,mapped=sql_stages.before_filter(plan,cols,projection_references,
@@ -4819,6 +5228,7 @@ local function spark_sql_statement(st,ctx,noprint)
       summaries=rewritten
       for i,key in ipairs(group_expressions) do group_expressions[i]=mapped[key] or key end
     end
+    local global_remerge=has_aggregate and ungrouped and #plan.group_by==0
     if has_aggregate and ungrouped then
       local needs_stage=plan.having~=nil
       for _,o in ipairs(plan.order_by) do
@@ -4863,7 +5273,7 @@ local function spark_sql_statement(st,ctx,noprint)
         #q.group_by==0 and not q.having and not q.into then
       plan=sql_stages.clean_calculated(plan,cols,sources,projection_references)
     end
-    local ordering
+    if global_remerge then plan.global_remerge=true end
     if idiomatic and #(plan.joins or {})==#q.joins and not has_aggregate and #plan.group_by==0 then
       ordering=sql_order(plan,cols,relations,ctx)
     end
@@ -4887,6 +5297,20 @@ local function spark_sql_statement(st,ctx,noprint)
     return plan,cols,has_aggregate and not ungrouped and #q.group_by==0,ordering
   end
   local plan,cols,singleton,ordering=query(target and st.query or st)
+  if target and ctx.options.spark_write_order=='skip' then
+    -- Keep source names through CALCULATED/remerge rewrites. Only a successful
+    -- native table projection may skip this sort. SQL fallbacks retain it.
+    local q=st.query
+    if q.kind=='SetQuery' then q=q.unions[#q.unions].query end
+    local keys={}
+    for i,term in ipairs(q.order_by or {}) do
+      local n=term.expression
+      local id=n.kind=='ColumnReference' and n.parts[#n.parts] or n.kind=='CalculatedReference' and n.identifier
+      local key=id and id.name or ('expression at SAS line '..term.span.start_line)
+      keys[i]=key..' '..term.direction
+    end
+    if #keys>0 then plan.requested_order=table.concat(keys,', '):gsub('[%c]',' ') end
+  end
   local capture=st.into and st.into.runtime_binding
   local macro
   if capture then
@@ -4945,6 +5369,9 @@ end
 
 function M.analyze(ast,context)
   local ctx={options=context.options,removed={},outputs={},observation_orders={},formats={},runtime_bindings={}}
+  if ctx.options.spark_temporal_mode=='native' then
+    ctx.calendar_inputs,ctx.calendar_fields={},{}
+  end
   local model={kind='program',span=ast.span,steps={},output_schema={},lets=ast.lets,macro_stubs=ast.macro_stubs}
   local output_spans={}
   local facts={{kind='program',span=ast.span}}
@@ -4984,7 +5411,7 @@ function M.analyze(ast,context)
   end
   local function add(node,build)
     ctx.labels,ctx.step_formats,ctx.date_inputs=nil,nil,nil
-    ctx.external_inputs=ctx.options.spark_native_inputs and {} or nil
+    ctx.external_inputs=(ctx.options.spark_native_inputs or ctx.options.spark_temporal_mode=='native') and {} or nil
     ctx.step=node
     ctx.drop_warnings={}
     ctx.mpmath_warnings=nil
@@ -4996,7 +5423,7 @@ function M.analyze(ast,context)
     -- with its assignments represented as an ordered PDV transition.
     if not ok and build==spark_data_step and type(step)=='table' and step.code=='SEM-RETAIN-UPDATE' then
       for i=#diagnostics,before+1,-1 do diagnostics[i]=nil end
-      ctx.external_inputs=ctx.options.spark_native_inputs and {} or nil
+      ctx.external_inputs=(ctx.options.spark_native_inputs or ctx.options.spark_temporal_mode=='native') and {} or nil
       ctx.drop_warnings,ctx.mpmath_warnings,ctx.blocked_by={},nil,nil
       ok,step,target,cols,outputs=pcall(build,node,ctx,true)
       ctx.queue_call=nil
@@ -5049,12 +5476,18 @@ function M.analyze(ast,context)
       for position,col in ipairs(output.columns) do
         local stored={}
         for k,v in pairs(col) do stored[k]=v end
+        stored.type=calendar_type(col.type,col.attributes,ctx)
         stored.source_name=output.logical_sort and col.source_name or col.name
         resolved[position]=stored
         local attributes=col.attributes or {}
         columns[position]={name=col.name, type=col.type.kind, varnum=position,
           length=attributes.length or col.type.length or (col.type.kind=='numeric' and 8 or nil),
-          label=attributes.label, format=attributes.format, informat=attributes.informat, semantic_kind=col.type.semantic_kind}
+          label=attributes.label, format=attributes.format, informat=attributes.informat, semantic_kind=stored.type.semantic_kind}
+        local field=ctx.calendar_fields and ctx.calendar_fields[stored.type]
+        if field and not stored.type.semantic_kind then
+          field.projections=field.projections or {}
+          field.projections[#field.projections+1]=columns[position]
+        end
       end
       if recorded then
         step.output_schemas[#step.output_schemas+1]={name=output.name,columns=columns}
@@ -5062,6 +5495,22 @@ function M.analyze(ast,context)
       end
       output.columns=resolved
       output.order_invalidated=step.updates_output
+      if ctx.options.spark_lazy_work and not key:match('^work%.') then
+        local previous=ctx.outputs[key]
+        if output.logical_sort then
+          output.lazy_producer=previous and previous.lazy_producer
+        elseif step.output_targets and #step.output_targets==1 then
+          local producer=step.output_targets[1]
+          if producer.properties and producer.properties.permanent_update then
+            -- Bind intermediate schemas as DataFrames. Publishing them to
+            -- Delta would conflict with the final schema on the next run.
+            local prior=previous.lazy_producer
+            prior.properties=prior.properties or {}
+            prior.properties.defer_write=true
+          end
+          output.lazy_producer=producer
+        end
+      end
       ctx.removed[key]=nil
       ctx.outputs[key]=output
       if ctx.failed then ctx.failed[key]=nil end

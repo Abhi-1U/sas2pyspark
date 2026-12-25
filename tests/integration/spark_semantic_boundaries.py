@@ -98,7 +98,7 @@ def boundaries(spark, tmp):
         quit;
     """
     for native in ("true", "false"):
-        run = job(source, "opt.spark_native_inputs=" + native)
+        run = job(source, "opt.spark_work_format='sas';opt.spark_native_inputs=" + native)
         try:
             run(spark, inputs={"src": src, "keys": keys}, sas_target=float(key))
         except ValueError as error:

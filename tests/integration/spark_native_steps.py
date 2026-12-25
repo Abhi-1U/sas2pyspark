@@ -117,7 +117,7 @@ def verify(spark, job):
     assert values("yes", "seq") == [2, 4] and values("no", "seq") == [1, 3]
     assert sorted(r.line for r in queries[0].collect()) == [".", "1", "1", "2"]
     assert "row 1 b" in [r.line for r in queries[1].collect()]
-    assert values("merged", "label") == ["more", "miss", "one", "one", "    "]
+    assert values("merged", "label") == ["more", "miss", "one", "one", None]
     assert values("characters", "rank") == [2, 1]
     assert values("matched", "seq") == [1, 2, 3]
     assert values("kept", "seq") == [1, 2, 3, 4]

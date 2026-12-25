@@ -30,15 +30,176 @@ from pyspark.sql.types import ArrayType, DoubleType, StructField, StructType
 from ._columns import char_pad, number
 
 
+def sas_days(value):
+    return F.datediff(value, F.lit("1960-01-01")).cast("double")
+
+
+def spark_date(days):
+    return F.date_add(F.lit("1960-01-01").cast("date"), days.cast("int"))
+
+
+def shift_date(day, amount):
+    """Apply a bounded day offset, keeping the date column native."""
+    offset = F.when(amount.between(-1_000_000_000, 1_000_000_000), amount.cast("int"))
+    return F.date_add(day, offset)
+
+
+def shift_datetime_ntz(stamp, amount):
+    """Add SAS seconds on the local timeline, including nonexistent DST hours."""
+    seconds = F.when(amount.between(-999_999_999_999, 999_999_999_999), amount.cast("decimal(18,6)"))
+    return F.try_add(stamp.cast("timestamp_ntz"), F.make_interval(secs=seconds))
+
+
+def shift_datetime(stamp, amount):
+    """Add seconds in local wall-clock time, including fractional seconds."""
+    seconds = F.when(amount.between(-999_999_999_999, 999_999_999_999), amount.cast("decimal(18,6)"))
+    # Match MAKE_INTERVAL's rounding to microseconds before conversion.
+    # Spark folds the session-zone test, keeping DST arithmetic outside UTC.
+    micros = (seconds * 1_000_000).cast("long")
+    # DHMS supplies a DATE at midnight, while shifts take a TIMESTAMP.
+    utc = F.timestamp_micros(F.try_add(F.unix_micros(stamp.cast("timestamp")), micros))
+    local = F.try_add(stamp.cast("timestamp_ntz"), F.make_interval(secs=seconds)).cast("timestamp")
+    return F.when(F.current_timezone() == "UTC", utc).otherwise(local)
+
+
+def clock_seconds(stamp):
+    """Local seconds since midnight. Keep microseconds exact for subtraction."""
+    return F.hour(stamp) * 3600 + F.minute(stamp) * 60 + F.date_part(F.lit("SECOND"), stamp)
+
+
+def elapsed_seconds_ntz(left, right):
+    """Use calendar fields directly. Neither operand represents an instant."""
+    days = F.datediff(left, right).cast("long")
+    return (days * 86400 + (clock_seconds(left) - clock_seconds(right))).cast("double")
+
+
+def elapsed_seconds(left, right):
+    """SAS wall-clock difference, independent of the date used as the epoch."""
+    days = F.datediff(left, right).cast("long")
+    local = (days * 86400 + (clock_seconds(left) - clock_seconds(right))).cast("double")
+    # UTC has fixed-length days. Fall back to calendar subtraction for a
+    # timestamp span too large for a signed 64-bit microsecond difference.
+    delta = F.try_subtract(F.unix_micros(left.cast("timestamp")), F.unix_micros(right.cast("timestamp")))
+    return F.when((F.current_timezone() == "UTC") & delta.isNotNull(), delta / 1_000_000.).otherwise(local)
+
+
+def sas_seconds(value):
+    """SAS uses the local clock, including fractional seconds, even across DST."""
+    return (sas_days(value.cast("date")) * 86400.0 + F.hour(value) * 3600 + F.minute(value) * 60
+            + F.date_part(F.lit("SECOND"), value).cast("double"))
+
+
+def spark_timestamp(seconds):
+    """Add SAS seconds on the wall clock before resolving the session time zone."""
+    epoch = F.lit("1960-01-01 00:00:00").cast("timestamp_ntz")
+    return (epoch + F.make_interval(secs=seconds.cast("decimal(18,6)"))).cast("timestamp")
+
+
+def spark_timestamp_ntz(seconds):
+    """The SAS epoch is a wall-clock value, with no zone or offset."""
+    return shift_datetime_ntz(F.lit("1960-01-01 00:00:00"), seconds)
+
+
+def timestamp_date(stamp):
+    """Extract a calendar date. Spark folds the session zone test at planning time."""
+    # UTC has fixed length days. Floor whole seconds so even the last
+    # microsecond before a pre-epoch midnight belongs to the correct date.
+    days = F.floor(F.unix_seconds(stamp) / 86400.0).cast("int")
+    return F.when(F.current_timezone() == "UTC", F.date_from_unix_date(days)).otherwise(stamp.cast("date"))
+
+
+def shift_timestamp_months(stamp, months):
+    """INTNX SAME preserves the local time, including fractional seconds."""
+    day = timestamp_date(stamp)
+    delta = F.datediff(F.add_months(day, months), day).cast("long")
+    micros = F.try_multiply(delta, F.lit(86_400_000_000))
+    utc = F.timestamp_micros(F.try_add(F.unix_micros(stamp), micros))
+    local = F.try_add(stamp, F.make_interval(months=months))
+    return F.when(F.current_timezone() == "UTC", utc).otherwise(local)
+
+
+def date_frame(frame, *fields, numeric=False):
+    """Adapt declared date fields only when the physical type differs."""
+    selected = {f.lower() for f in fields}
+    updates = {}
+    for name, dtype in frame.dtypes:
+        if name.lower() not in selected or (not numeric and dtype == "date"):
+            continue
+        value = F.col("`" + name.replace("`", "``") + "`")
+        if dtype in ("date", "timestamp", "timestamp_ntz"):
+            day = value.cast("date")
+        elif dtype == "string":
+            text = F.trim(value)
+            day = F.coalesce(
+                F.when(text.rlike(r"^\d{4}-\d{1,2}-\d{1,2}([ T].*)?$"),
+                       F.try_to_timestamp(F.split(text, "[ T]")[0], F.lit("yyyy-M-d")).cast("date")),
+                F.when(text.rlike(r"^\d{8}$"), F.try_to_timestamp(text, F.lit("yyyyMMdd")).cast("date")),
+                F.when(text.rlike(r"^\d{1,2}[a-zA-Z]{3}\d{4}$"),
+                       F.try_to_timestamp(text, F.lit("dMMMyyyy")).cast("date")),
+                F.when(text.rlike(r"^[+-]?\d{1,7}([.]\d+)?$"), spark_date(text.cast("double"))))
+        elif numeric:
+            continue
+        else:
+            day = spark_date(value)
+        updates[name] = sas_days(day) if numeric else day
+    return frame.withColumns(updates) if updates else frame
+
+
+def datetime_frame(frame, *fields, numeric=False):
+    selected = {f.lower() for f in fields}
+    updates = {}
+    for name, dtype in frame.dtypes:
+        if name.lower() not in selected:
+            continue
+        value = F.col("`" + name.replace("`", "``") + "`")
+        if dtype == "timestamp":
+            if not numeric:
+                continue
+            stamp = value
+        elif dtype in ("date", "timestamp_ntz"):
+            stamp = value.cast("timestamp")
+        elif dtype == "string":
+            stamp = F.try_to_timestamp(value)
+        elif numeric:
+            continue
+        else:
+            stamp = spark_timestamp(value)
+        updates[name] = sas_seconds(stamp) if numeric else stamp
+    return frame.withColumns(updates) if updates else frame
+
+
+def datetime_ntz_frame(frame, *fields, numeric=False):
+    """Preserve local fields through native plans and numeric SQL fallbacks."""
+    selected = {f.lower() for f in fields}
+    updates = {}
+    for name, dtype in frame.dtypes:
+        if name.lower() not in selected or (not numeric and dtype == "timestamp_ntz"):
+            continue
+        quoted = "`" + name.replace("`", "``") + "`"
+        value = F.col(quoted)
+        if dtype == "string":
+            # try_to_timestamp follows spark.sql.timestampType and can resolve
+            # a nonexistent local hour before it ever reaches the NTZ column.
+            stamp = F.expr(f"try_cast({quoted} as timestamp_ntz)")
+        elif dtype in ("timestamp_ntz", "timestamp", "date"):
+            stamp = value.cast("timestamp_ntz")
+        elif numeric:
+            continue
+        else:
+            stamp = spark_timestamp_ntz(value)
+        updates[name] = sas_seconds(stamp) if numeric else stamp
+    return frame.withColumns(updates) if updates else frame
+
+
 def align_column_schema(frames, *, character=None, numeric=(), dates=(), datetimes=(), binary=(), resize=None,
-                        positional=False, longs=()):
+                        positional=False, longs=(), native_temporal=False, timestamp_type="timestamp"):
     """Stack inputs, preserving duplicates. SET matches by name and SQL UNION ALL
     matches by position using the first SELECT's names.
 
     Binary columns retain their exact bytes and use typed NULL for absent fields.
     Character widths are in bytes. Only inputs listed in resize (by zero-based
-    position) need width conversion. Spark dates and timestamps use SAS units
-    in the resulting DOUBLE columns. Already aligned frames need no projection.
+    position) need width conversion. Native mode preserves DATE and TIMESTAMP,
+    including typed nulls. Already aligned frames need no projection.
     """
     frames = list(frames)
     if not frames:
@@ -80,6 +241,8 @@ def align_column_schema(frames, *, character=None, numeric=(), dates=(), datetim
         for key, (name, kind) in order.items():
             field = fields.get(key)
             target = kind if kind in ("string", "binary", "long") else "double"
+            if native_temporal and kind in ("date", "datetime"):
+                target = "date" if kind == "date" else timestamp_type
             if field is None:
                 missing = F.lit(" " * character[name]) if kind == "string" else F.lit(None).cast(target)
                 changes[key] = missing.alias(name)
@@ -90,6 +253,14 @@ def align_column_schema(frames, *, character=None, numeric=(), dates=(), datetim
             value = ref(field.name)
             if name in widths and kind == "string":
                 value = char_pad(value, character[name])
+            elif target in ("date", "timestamp", "timestamp_ntz"):
+                if actual in ("date", "timestamp", "timestamp_ntz", "string"):
+                    value = value.cast(target)
+                elif target == "date":
+                    value = F.date_add(F.lit("1960-01-01").cast("date"), value.cast("int"))
+                else:
+                    epoch = F.lit("1960-01-01 00:00:00").cast("timestamp_ntz")
+                    value = (epoch + F.make_interval(secs=value.cast("decimal(18,6)"))).cast(target)
             elif kind == "date" and actual == "date":
                 value = F.datediff(value, F.lit("1960-01-01")).cast("double")
             elif kind == "datetime" and actual in ("timestamp", "timestamp_ntz"):
@@ -122,6 +293,184 @@ def _summary_pairs(value, mass):
     """One entry per contributing row, including when FREQ is very large."""
     item = F.struct(value.cast("double").alias("x"), mass.cast("double").alias("w"))
     return F.collect_list(F.when(value.isNotNull() & (mass > 0), item))
+
+
+def _window_estimates(frame):
+    """Return the optimized plan, row count and byte estimate without a Spark action."""
+    try:
+        plan = frame._jdf.queryExecution().optimizedPlan()
+        stats = plan.stats()
+        rows = stats.rowCount()
+        size = int(str(stats.sizeInBytes()))
+        # Spark uses Long.MaxValue for sources with no statistics. Plan
+        # projections can scale that sentinel up or down by a width ratio.
+        return plan, int(str(rows.get())) if rows.isDefined() else 0, size if size < 2**60 else 0
+    except (AttributeError, NotImplementedError):
+        return None, 0, 0
+
+
+def _large_window(rows, size):
+    # Cached frames can be highly compressed even for large populations.
+    return rows >= 2_000_000 or size >= 64 * 1024**2
+
+
+def _use_distributed(frame, strategy):
+    """Choose without a count action. Unknown estimates keep lazy WORK lazy."""
+    if strategy != "auto":
+        if strategy not in ("distributed", "single"):
+            raise ValueError("Unknown global window strategy: " + strategy)
+        return strategy == "distributed"
+    _, rows, size = _window_estimates(frame)
+    return _large_window(rows, size)
+
+
+def rank_strategies(frame, values):
+    """Choose an exact rank implementation per VAR in one ungrouped PROC RANK."""
+    plan, rows, size = _window_estimates(frame)
+    if not _large_window(rows, size):
+        return dict.fromkeys(values, "single")
+    # Do not trade a large shuffle for an unbounded single-executor sort.
+    max_rows = 8_000_000
+    if rows >= max_rows or size >= 256 * 1024**2:
+        return dict.fromkeys(values, "distributed")
+
+    def choose(distinct, total):
+        # Missing keys don't enter the lookup, but the single window sorts
+        # every row. Compare the lookup size to the entire input.
+        if total < max_rows and distinct >= 0.8 * total:
+            return "single"
+        return "distributed"
+
+    modes = {}
+    if rows:
+        # Bind statistics to output attributes, not to rendered expressions.
+        stats = plan.stats().attributeStats()
+        if not stats.isEmpty():
+            output = plan.output()
+            positions = {name.lower(): i for i, name in enumerate(frame.columns)}
+            for name in values:
+                index = positions.get(name.lower())
+                if index is None:
+                    continue
+                stat = stats.get(output.apply(index))
+                if stat.isDefined() and stat.get().distinctCount().isDefined():
+                    modes[name] = choose(int(str(stat.get().distinctCount().get())), rows)
+
+    # One parallel aggregate for all unknown columns. Normalize NaN and
+    # calendar values exactly as for ranking. Only the estimates reach Python.
+    missing = [name for name in values if name not in modes]
+    if missing:
+        estimates = frame.agg(F.count("*"), *(
+            F.approx_count_distinct(values[name]) for name in missing)).first()
+        for i, name in enumerate(missing, 1):
+            modes[name] = choose(estimates[i], estimates[0])
+    return modes
+
+
+def _range_prefix(frame, target, order, *, weight=None, population=None):
+    """Exact ordered prefix over ranges. Only one total per range reaches Python."""
+    from pyspark.sql import DataFrame
+
+    spark = frame.sparkSession
+    configured = spark.conf.get("spark.sql.shuffle.partitions")
+    count = int(configured) if configured.isdigit() else spark.sparkContext.defaultParallelism
+    used = {name.lower() for name in frame.columns} | {target.lower()}
+    bucket = "__sas_range"
+    while bucket in used:
+        bucket += "_"
+    ranged = frame.repartitionByRange(count, *order).withColumn(bucket, F.spark_partition_id())
+    # Independent range exchanges can sample different boundaries. Both
+    # reads must use the same shuffle, even with exchange reuse disabled.
+    # Keep internal rows in the JVM, with no Python row serialization or
+    # persistent cache. Catalyst must not push filters into the shared range.
+    jdf = ranged._jdf
+    shared = DataFrame(spark._jsparkSession.internalCreateDataFrame(
+        jdf.queryExecution().toRdd(), jdf.schema(), False), spark)
+    mass = F.count(F.lit(1)) if weight is None else F.sum(weight)
+    totals = shared.groupBy(bucket).agg(mass.alias("mass")).collect()
+    # A range sampler may create fewer ranges than requested. Avoid a huge
+    # expression when a nearly constant rank has only a handful of keys.
+    sizes = [0] * (1 + max((part for part, _ in totals), default=0))
+    for part, size in totals:
+        sizes[part] = size
+    if population:
+        shared = shared.withColumn(population, F.lit(sum(sizes)).cast("long"))
+    offsets = [0]
+    for size in sizes[:-1]:
+        offsets.append(offsets[-1] + size)
+    preceding = F.array(*[F.lit(n).cast("long") for n in offsets])[F.col(bucket)]
+    window = Window.partitionBy(bucket).orderBy(*order).rowsBetween(
+        Window.unboundedPreceding, Window.currentRow)
+    return shared.withColumn(target, preceding + mass.over(window)).drop(bucket)
+
+
+def with_row_counter(frame, target, order, strategy="auto"):
+    """A zero-based seed and unconditional unit increment yield ranks 1..N."""
+    if _use_distributed(frame, strategy):
+        numbered = _range_prefix(frame, target, order)
+        return numbered.withColumn(target, numbered[target].cast("double"))
+    window = Window.orderBy(*order).rowsBetween(Window.unboundedPreceding, Window.currentRow)
+    return frame.withColumn(target, F.count(F.lit(1)).over(window).cast("double"))
+
+
+def with_global_rank(frame, target, value, *, ties="MEAN", method=None, groups=None,
+                     descending=False, strategy="auto", source=None):
+    """Exact PROC RANK for a normalized numeric or calendar column without BY."""
+    def ordered(column):
+        return column.desc_nulls_last() if descending else column.asc_nulls_last()
+
+    def score(low, high, population):
+        if ties == "MEAN":
+            position = (low + high) / 2.0
+        else:
+            position = low if ties == "LOW" else high
+        if method == "GROUPS":
+            return F.floor(F.try_divide(position * float(groups), population + 1.0))
+        if method == "NPLUS1":
+            return F.try_divide(position, population + 1.0)
+        if method == "PERCENT":
+            return F.try_divide(position * 100.0, population)
+        if method == "FRACTION":
+            return F.try_divide(position, population)
+        return position
+
+    base = source if source is not None else frame
+    if not _use_distributed(base, strategy):
+        group = Window.partitionBy()
+        order = group.orderBy(ordered(value))
+        present = value.isNotNull()
+        if ties == "DENSE":
+            rank = F.when(present, F.dense_rank().over(order))
+            if not method:
+                return frame.withColumn(target, rank.cast("double"))
+            # Stage the nonmissing ranks before computing their maximum.
+            ranked = frame.withColumn(target, rank)
+            high = F.col(target)
+            result = score(high, high, F.max(high).over(group))
+            return ranked.withColumn(target, result.cast("double"))
+        high = F.count(value).over(order.rangeBetween(Window.unboundedPreceding, Window.currentRow))
+        result = score(F.rank().over(order), high, F.count(value).over(group) if method else None)
+        return frame.withColumn(target, F.when(present, result).cast("double"))
+
+    # Collapse equal values before the range exchange so peers always get
+    # the same rank. Dense ranks count distinct values, all others count rows.
+    used = {name.lower() for name in frame.columns}
+    key = "__sas_rank_value"
+    while key in used or key == target.lower():
+        key += "_"
+    keys = base.select(value.alias(key)).filter(F.col(key).isNotNull())
+    if ties == "DENSE":
+        buckets = keys.distinct().withColumn("weight", F.lit(1).cast("long"))
+    else:
+        buckets = keys.groupBy(key).agg(F.count("*").alias("weight"))
+    ranked = _range_prefix(buckets, "high", [ordered(F.col(key))], weight=F.col("weight"),
+                           population="population" if method else None)
+    high = F.col("high")
+    low = high - F.col("weight") + 1
+    result = score(low, high, F.col("population") if method else None)
+    lookup = ranked.select(key, result.cast("double").alias(target))
+    # Excluded missing keys must survive the join with a missing rank.
+    return frame.withColumn(key, value).join(lookup, key, "left").drop(key)
 
 
 def summary_percentile(value, mass, percent):
@@ -303,6 +652,52 @@ def do_rows(start, stop, increment, initial, advance, index):
         return F.struct(*pack(carried), F.concat(state["rows"], F.array(snapshot)).alias("rows"))
 
     return F.aggregate(items, seed, iterate)["rows"]
+
+
+def do_calendar_fold(start, span, increment, initial, advance, index, *, shift, can_leave=False):
+    """Count offsets from the starting calendar value and emit a typed index."""
+    def step(state, offset):
+        current = shift(start, offset)
+        updated = advance(state.withField(index, current), current)
+        if can_leave:
+            return updated.withField("state." + index, offset)
+        return updated.withField(index, offset)
+
+    result = do_fold(F.lit(0.0), span, increment, initial, step, index, can_leave=can_leave)
+    # Preserve the starting value on zero trips and the current index on LEAVE.
+    return F.transform(F.array(result), lambda row: row.withField(index, shift(start, row[index])))[0]
+
+
+def with_calendar_state(frame, target, value, order, initial, *, reset=None,
+                        reset_value=None, seed_name=None, segment_name=None,
+                        shift=None, extreme=None, round_step=None, missing_as_zero=False,
+                        zero_value=None, partition_by=()):
+    """Keep a retained day or timestamp in the window, summing only elapsed units."""
+    window = Window.partitionBy(*partition_by).orderBy(*order)
+    prefix = window.rowsBetween(Window.unboundedPreceding, Window.currentRow)
+    if reset is not None:
+        seed = F.coalesce(reset_value, zero_value) if missing_as_zero else reset_value
+        # Struct distinguishes an explicit reset to missing from no reset.
+        frame = frame.withColumn(seed_name, F.when(reset, F.struct(seed.alias("value"))))
+        frame = frame.withColumn(segment_name, F.count(F.col(seed_name)).over(prefix))
+        groups = Window.partitionBy(*partition_by, F.col(segment_name))
+        initial = F.coalesce(F.max(F.col(seed_name)).over(groups), F.struct(initial.alias("value")))["value"]
+        prefix = groups.orderBy(*order).rowsBetween(Window.unboundedPreceding, Window.currentRow)
+
+    if extreme == "max":
+        result = F.greatest(initial, F.max(value).over(prefix))
+    elif extreme == "min":
+        result = F.least(initial, F.min(value).over(prefix))
+    elif round_step is not None:
+        values = F.collect_list(F.struct(value.alias("value"))).over(prefix)
+        result = F.aggregate(values, initial, lambda total, row: round_step(total, row["value"]))
+    else:
+        offset = F.coalesce(value, F.lit(0.0)) if missing_as_zero else value
+        result = shift(initial, F.sum(offset).over(prefix))
+        if not missing_as_zero:
+            result = F.when(F.count_if(value.isNull()).over(prefix) == 0, result)
+    frame = frame.withColumn(target, result)
+    return frame.drop(seed_name, segment_name) if reset is not None else frame
 
 
 def with_running_state(frame, target, value, order, initial, *, reset=None,

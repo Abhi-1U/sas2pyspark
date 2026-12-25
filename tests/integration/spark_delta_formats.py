@@ -196,6 +196,9 @@ def verify_checkout_month(spark):
         field = "type='character',length=32" if character else "type='numeric'"
         schema = '["work.test"]={{name="id",type="numeric"},{name="checkout_date",' + field + '}}'
         options = f"spark_fidelity='{mode}',spark_lazy_work={str(lazy).lower()},"
+        if lazy:
+            # Preserve original input bytes, including blank strings.
+            options += "spark_work_format='sas',"
         config = LUA.replace("schema_provider={", options + "schema_provider={" + schema + ",")
         scope = {}
         exec(subprocess.check_output(["lua", "-e", config], cwd=ROOT, input=source, text=True), scope)

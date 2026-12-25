@@ -189,7 +189,7 @@ describe('PySpark fidelity',function()
     for _,fragment in ipairs{'df_orders = io.read("orders")','df_priced = df_orders.withColumn',
         'df_formatted = (', 'df_priced.alias("a")', 'SAS.put(SAS.intnx("qtr"',
         'queries.append(df_formatted)','df_reports_sales = df_formatted','io.write(df_reports_sales, "reports.sales")',
-        'return {"formatted": df_formatted, "priced": df_priced}, queries','--inputs','--outputs'} do
+        'return {"formatted": io.output_frame(df_formatted), "priced": df_priced}, queries','--inputs','--outputs'} do
       assert.matches(fragment,job,1,true)
     end
     for _,fragment in ipairs{'frames[', 'DataFrameStore', 'spark.table(', 'saveAsTable(', 'CREATE TABLE', 'sas.write(', '.persist()'} do
@@ -205,13 +205,103 @@ describe('PySpark fidelity',function()
       proc sort data=work.x out=work.sorted; by id; run;
       proc means data=work.sorted noprint; var amount; output out=summary sum=total; run;
     ]],'idiomatic',{spark_lazy_work=true})
-    assert.matches('df_sorted = df_x.select(',job,1,true)
+    assert.matches('df_sorted = df_x\n',job,1,true)
     assert.matches('rows = df_sorted',job,1,true)
     assert.matches('summary = rows.agg(',job,1,true)
     assert.matches('df_summary = result',job,1,true)
     assert.is_nil(job:find('spark.sql(',1,true))
     assert.is_nil(job:find('sas.write(',1,true))
     assert.is_nil(job:find('spark.table(',1,true))
+  end)
+
+  it('keeps long WORK pipelines inline by default and allows named transformations on request',function()
+    local source=[[
+      data seed; amount=1; run;
+      data high low; set orders; if amount>5 then output high; else output low; run;
+      data combined; set high low; run;
+      proc sql; select * from combined; quit;
+      data reports.output; set combined; run;
+    ]]
+    local flat=generate(source,'idiomatic',{spark_lazy_work=true})
+    assert.is_nil(flat:find('def build_',1,true))
+    assert.matches('df_high = shared.filter(',flat,1,true)
+    assert.matches('queries.append(df_combined)',flat,1,true)
+    local job=generate(source,'idiomatic',{spark_lazy_work=true,spark_step_functions=true})
+    local functions,run=job:match('^(.-)\ndef run%((.*)$')
+    assert.matches('def build_seed(spark):',functions,1,true)
+    assert.matches('def build_high_and_low(df_orders):',functions,1,true)
+    assert.matches('# SAS line 2: DATA step -> high, low',functions,1,true)
+    assert.matches('return df_high, df_low',functions,1,true)
+    assert.is_nil(functions:find('io.write(',1,true))
+    assert.matches('df_high, df_low = build_high_and_low(df_orders)',run,1,true)
+    assert.matches('df_combined = build_combined(df_high, df_low)',run,1,true)
+    assert.matches('queries.append(df_combined)',run,1,true)
+    assert.matches('io.write(df_reports_output, "reports.output")',run,1,true)
+    assert.is_nil(run:find('shared.filter(',1,true))
+  end)
+
+  it('preserves explicit macro arguments and versions across repeated WORK updates',function()
+    local job=generate([[
+      %let unit=0.01;
+      %let period=mdy(3,31,2025);
+      data a; set orders; y=round(amount,&unit); run;
+      data b; set a; d=&period; run;
+      data b; set b; x=y+1; run;
+      data b; set b; x=x*2; run;
+    ]],'idiomatic',{spark_lazy_work=true,retain_macros=true,standalone=true,spark_step_functions=true})
+    assert.is_nil(job:find('from sas_runtime',1,true))
+    assert.matches('def build_a(df_orders, sql_parameters):',job,1,true)
+    assert.matches('def build_b_v1(df_a, sas_period):',job,1,true)
+    assert.matches('def update_b_v2(df_b_v1):',job,1,true)
+    assert.matches('def update_b(df_b_v2):',job,1,true)
+    assert.matches([[df_a = build_a(df_orders, sql_parameters)
+    df_b_v1 = build_b_v1(df_a, sas_period)
+    df_b_v2 = update_b_v2(df_b_v1)
+    df_b = update_b(df_b_v2)]],job,1,true)
+  end)
+
+  it('binds each input once for self joins and keeps literal text out of dependencies',function()
+    local job=generate([[
+      data a; set orders; label="df_phantom spark.sql"; run;
+      proc sql;
+        create table b as select x.*, y.amount as other from a x left join a y on x.id=y.id;
+        create table c as select * from b;
+        create table d as select * from c;
+      quit;
+    ]],'idiomatic',{spark_lazy_work=true,spark_step_functions=true})
+    assert.matches('def build_a(df_orders):',job,1,true)
+    assert.matches('def build_b(df_a):',job,1,true)
+    assert.matches('df_b = build_b(df_a)',job,1,true)
+  end)
+
+  it('leaves small and captured macro pipelines inline',function()
+    local steps=[[
+      data a; set orders; price=amount*2; run;
+      data b; set a; run;
+      data c; set b; run;
+    ]]
+    local small=generate(steps,'idiomatic',{spark_lazy_work=true})
+    assert.is_nil(small:find('def build_a(',1,true))
+    local capture=generate(steps..[[
+      proc sql noprint; select max(id) into :n from c; quit;
+      data d; set c; if id=&n; run;
+    ]],'idiomatic',{spark_lazy_work=true})
+    assert.is_nil(capture:find('def build_a(',1,true))
+    assert.matches('macro_numbers[1]',capture,1,true)
+  end)
+
+  it('passes the Spark session to SQL fallback steps while leaving aliases inline',function()
+    local job=generate([[
+      data a; set orders; run;
+      proc contents data=a out=cols(keep=name varnum) noprint; run;
+      proc compare base=orders compare=a out=diffs outbase outcomp; id id; run;
+      data b; set cols; run;
+    ]],'idiomatic',{spark_lazy_work=true,spark_step_functions=true})
+    assert.is_nil(job:find('def build_a(',1,true))
+    assert.matches('def build_cols(spark, df_a):',job,1,true)
+    assert.matches('df_diffs = spark.sql(',job,1,true)
+    assert.matches('df_cols = build_cols(spark, df_a)',job,1,true)
+    assert.matches('df_diffs = build_diffs(spark, df_a, df_orders)',job,1,true)
   end)
 
   it('reuses one input and separates colliding library and WORK variable names',function()
@@ -453,7 +543,7 @@ describe('Idiomatic SAS input and BY handling',function()
       key='amount',source='metadata',stable=true,unique=true}})
     assert.is_true(verified.ok)
     assert.equals(1,#verified.diagnostics)
-    diagnostic(verified,'SEM-SORT-LOGICAL','info')
+    diagnostic(verified,'SEM-SORT-LOGICAL','warning')
     diagnostic(compile(sort..flags,{spark_fidelity='strict'}),'SEM-ORDER-REQUIRED','error')
     diagnostic(compile(flags),'SEM-BY-SORT','error')
     diagnostic(compile(sort..flags:gsub('first%.id','first.amount',1)),'SEM-BY-REF','error')
@@ -1026,6 +1116,52 @@ describe('Idiomatic observation order and control flow',function()
     for _,d in ipairs(result.diagnostics) do if d.code==code then return d end end
   end
   local dedup='proc sort data=orders out=kept nodupkey dupout=removed; by id; run;'
+  local inline_orders=[[
+data orders;
+  input amount id;
+datalines;
+5012 201
+5001 202
+5003 201
+;
+run;
+]]
+  it('uses the private DATALINES ordinal for both NODUPKEY and DUPOUT',function()
+    local result=build(inline_orders..dedup,{spark_lazy_work=true,standalone=true,fail_on_incomplete=true})
+    local code=success(result)
+    assert.is_true(result.sql.requires_python)
+    for _,table in ipairs(result.sql.output_manifest.tables) do
+      assert.equals(2,#table.columns)
+    end
+    assert.is_nil(has(result,'SEM-SORT-TIES'))
+    assert.is_nil(code:find('SAS-ORDER-001',1,true))
+    assert.matches('(5012.0, 201.0, 1.0)',code,1,true)
+    assert.matches('(5003.0, 201.0, 3.0)',code,1,true)
+    assert.matches('df_orders = _ordered_df_orders.drop("__sas_inline_order")',code,1,true)
+    assert.matches('F.col("`__sas_inline_order`").asc_nulls_first()',code,1,true)
+    assert.matches('ranked_rows = _ordered_df_orders.withColumn(',code,1,true)
+    assert.equals(2,select(2,code:gsub('%.drop%("__sas_sort_window", "__sas_inline_order"%)','')))
+    assert.is_nil(code:find('sas_runtime',1,true))
+  end)
+  it('keeps the private order out of ordinary frames and respects supplied order',function()
+    local plain=success(build(inline_orders,{spark_lazy_work=true}))
+    assert.is_nil(plain:find('__sas_inline_order',1,true))
+    local code=success(build(inline_orders..dedup,{spark_lazy_work=true,
+      observation_order={['work.orders']={key='amount',stable=true,unique=true,source='metadata'}}}))
+    assert.matches('F.col("`amount`").asc_nulls_first()',code,1,true)
+    assert.is_nil(code:find('__sas_inline_order',1,true))
+  end)
+  it('passes a collision-free private order through named WORK transformations',function()
+    local rows=inline_orders:gsub('input amount','input __sas_inline_order')
+    local code=success(build(rows..dedup..[[
+      data x; set orders; run;
+      data y; set kept; run;
+    ]],{spark_lazy_work=true,spark_step_functions=true}))
+    assert.matches('df_orders, _ordered_df_orders = build_orders(spark)',code,1,true)
+    assert.matches('df_kept, df_removed = build_kept_and_removed(_ordered_df_orders)',code,1,true)
+    assert.matches('F.col("`__sas_inline_order_`").asc_nulls_first()',code,1,true)
+    assert.matches('df_orders = _ordered_df_orders.drop("__sas_inline_order_")',code,1,true)
+  end)
   it('warns without a sequence and shares the ranking across DUPOUT projections',function()
     local result=build(dedup,{spark_lazy_work=true})
     local code=success(result)
@@ -1224,6 +1360,57 @@ describe('Idiomatic observation order and control flow',function()
     for _,opts in ipairs{{spark_lazy_work=true},{spark_profile='minio-delta'}} do
       assert.is_truthy(has(build('data mart.x; set mart.x; run;',opts),'SEM-OVERWRITE'))
       assert.is_truthy(has(build('data orders copy; set orders; run;',opts),'SEM-OVERWRITE'))
+    end
+  end)
+  it('publishes only the final permanent schema across MERGE, SET and a logical sort',function()
+    local result=build([[
+      data mart.detail; set orders; run;
+      data snapshot; set mart.detail; run;
+      data mart.detail;
+        merge mart.detail(in=a) lookup(in=b);
+        by code;
+        if a;
+        if not b then do; label='unknown'; end;
+      run;
+      data mart.detail; set mart.detail; paid=coalesce(amount,0); run;
+      proc sort data=mart.detail; by descending paid id; run;
+      data mart.detail; set mart.detail; seq_no+1; run;
+    ]],{spark_lazy_work=true,spark_native_inputs=true,standalone=true,fail_on_incomplete=true})
+    local code=success(result)
+    assert.equals(1,select(2,code:gsub('io%.write%(','')))
+    assert.matches('io.write(df_mart_detail, "mart.detail")',code,assert(code:find('seq_no',1,true)),true)
+    assert.is_nil(code:find('io.read("mart.detail")',1,true))
+    assert.is_nil(code:find('import sas_runtime',1,true))
+    local manifest=result.sql.output_manifest.tables
+    assert.equals(2,#manifest)
+    assert.equals('seq_no',manifest[1].columns[6].name)
+    assert.equals(3,#manifest[2].columns)
+  end)
+  it('keeps in-place updates scoped to fixed, single-output DATA steps within a lazy job',function()
+    local create='data mart.detail; set orders; run; '
+    local update='data mart.detail; set mart.detail; amount=0; run;'
+    local schema={['mart.detail']=inputs['work.orders'],['work.orders']=inputs['work.orders'],
+      ['work.lookup']=inputs['work.lookup']}
+    assert.is_truthy(has(build(create..update,{spark_profile='minio-delta'}),'SEM-OVERWRITE'))
+    for _,source in ipairs{
+      create..'data mart.detail backup; set mart.detail; run;',
+      create..'data mart.detail; set mart.detail orders; run;',
+      create..'data mart.detail; set orders; run;',
+      '%let member=detail; data mart.&member.; set orders; run; '..update,
+      create..'%let member=detail; data mart.&member.; set mart.&member.; run;',
+      'proc sort data=mart.detail; by id; run; '..update,
+      'data mart.detail; merge mart.detail lookup; by code; run;'
+    } do
+      local result=compiler.transpile(source,{dialect='pyspark',spark_lazy_work=true,
+        schema_provider=schema,retain_macros=true})
+      assert.is_truthy(has(result,'SEM-OVERWRITE'),source)
+    end
+  end)
+  it('requires order if a MERGE default can vary within the BY group',function()
+    local start='data result; merge orders(in=a) lookup(in=b); by code; if a; '
+    for _,guard in ipairs{'if amount>1 then', 'if not b then if amount>1 then'} do
+      local result=build(start..guard.." do; label='changed'; end; run;",{spark_lazy_work=true})
+      assert.is_truthy(has(result,'SEM-ORDER-REQUIRED'))
     end
   end)
   it('preserves YYMMN dates and supports formatted output in both modes',function()
@@ -2282,8 +2469,10 @@ describe('Lazy WORK replacement and ordered match MERGE',function()
     assert.is_true(result.ok)
     local code=result.sql.python
     assert.is_true(result.sql.requires_python)
-    assert.matches('input_1 = df_master.select(',code,1,true)
-    assert.matches('df_txn = %(%s+df_txn%s+%.select',code)
+    assert.matches('df_master_v1 = df_customers',code,1,true)
+    assert.matches('input_master = df_master_v1.select(',code,1,true)
+    assert.matches('df_txn_v1 = df_transactions',code,1,true)
+    assert.matches('df_txn = %(%s+df_txn_v1%s+%.select',code)
     assert.is_nil(code:find('io.write(',1,true))
     assert.equals(2,#result.sql.output_manifest.tables)
     assert.equals('updated',result.semantic.output_schema['work.master'][3].name)
@@ -2339,9 +2528,9 @@ describe('Sequential match MERGE',function()
     assert.is_true(result.ok)
     local job=result.sql.python
     assert.matches('F.row_number().over(sequence)',job,1,true)
-    assert.matches('rows.join(input_2, ["by_key", "position"], "full")',job,1,true)
+    assert.matches('rows.join(input_b, ["by_key", "position"], "full")',job,1,true)
     assert.matches('SAS.char_pad(F.col("STATUS"), 3)',job,1,true)
-    assert.matches('F.coalesce(F.col("read_2_STATUS"), F.col("read_1_status"))["value"]',job,1,true)
+    assert.matches('F.coalesce(F.col("read_b_status"), F.col("read_a_status"))["value"]',job,1,true)
     assert.is_nil(job:find('spark.sql(',1,true))
     assert.is_nil(job:find('SAS.assert_unique',1,true))
   end)

@@ -24,6 +24,8 @@
 local py=require('sas2pyspark.transpilers.python')
 local expressions=require('sas2pyspark.transpilers.dataframe_expressions')
 local is_text=require('sas2pyspark.dialects.spark_output').is_text
+local calendar=require('sas2pyspark.transpilers.native_temporal')
+local calendars=require('sas2pyspark.transpilers.temporal_frames')
 local M={}
 
 local function identifier(node)
@@ -83,7 +85,10 @@ function M.emit(query,ctx,table_schema,options)
 
   local emit,combine
   local function source(from,joined)
-    if not from then return frame('source','spark.range(1).drop("id")') end
+    if not from then
+      if ctx.builder then ctx.builder.arguments.spark=true end
+      return frame('source','spark.range(1).drop("id")')
+    end
     local result
     if from.name then
       local parts={}
@@ -110,7 +115,11 @@ function M.emit(query,ctx,table_schema,options)
       end
       result=union and table_expr or frame('source',table_expr)
     elseif from.query then
-      if from.query.kind=='set_operation' then
+      if from.summary_stage then
+        -- A compiler-generated GROUP BY feeds this projection directly.
+        -- Its references are unqualified, unlike a user's derived table.
+        return emit(from.query,nil,true)
+      elseif from.query.kind=='set_operation' then
         result=combine(from.query)
       else
         result=emit(from.query)
@@ -130,7 +139,7 @@ function M.emit(query,ctx,table_schema,options)
       local name,qualifier=identifier(node)
       if name then
         reserved[name:lower()]=true
-        if not node.column_id and not qualifier and aliases[name:lower()] then
+        if not node.column_id and not node.output_name and not qualifier and aliases[name:lower()] then
           dependencies[aliases[name:lower()]]=true
         end
       end
@@ -141,7 +150,7 @@ function M.emit(query,ctx,table_schema,options)
     end
   end
 
-  emit=function(q,arm)
+  emit=function(q,arm,summary_stage)
     if q.kind~='select' or (q.having and ctx.options.spark_fidelity~='idiomatic') or q.remerge or q.limit or q.macro_capture then return end
     local joined=#(q.joins or {})>0
     local current=source(q.from,joined)
@@ -150,7 +159,7 @@ function M.emit(query,ctx,table_schema,options)
     local function resolve(node)
       local name,qualifier=identifier(node)
       if not name then return end
-      if not node.column_id and not qualifier then name=calculated[name:lower()] or name end
+      if not node.column_id and not node.output_name and not qualifier then name=calculated[name:lower()] or name end
       return column(name,qualifier)
     end
     for _,join in ipairs(q.joins or {}) do
@@ -167,7 +176,7 @@ function M.emit(query,ctx,table_schema,options)
       end
     end
     if q.where then
-      local pred=expressions.predicate(q.where,ctx,resolve)
+      local pred=expressions.filter(q.where,ctx,resolve)
       if not pred then return end
       current=frame('filtered',method(current,'filter',{pred}))
     elseif options.list_filter and q==query then
@@ -250,31 +259,54 @@ function M.emit(query,ctx,table_schema,options)
     -- Spark returns keys in GROUP BY order followed by the aggregates.
     -- When that already matches SELECT, only update the formatted keys.
     local function direct_summary()
-      if #groups==0 or q~=query or not table_schema or not ctx.options.native_columns
-          or not ctx.options.spark_native_inputs or options.list_filter or #q.columns<=#groups then
+      if #groups==0 or options.list_filter or #q.columns<=#groups then return false end
+      if not summary_stage and (q~=query or not table_schema or not ctx.options.native_columns
+          or not ctx.options.spark_native_inputs) then
         return false
       end
       for i,field in ipairs(q.columns) do
-        local node,output=field.expr,table_schema.columns[i]
-        if not output or output.name~=names[i] then return false end
+        local node=field.expr
+        local output=not summary_stage and table_schema.columns[i]
+        if not summary_stage and (not output or output.name~=names[i]) then return false end
         if groups[i] then
           if grouped_key(node)~=names[i] or identifier(q.group_by[i])~=names[i] then return false end
-        elseif node.kind~='aggregate' or output.spark_type~='DOUBLE' then
+        elseif node.kind~='aggregate' then
           return false
-        elseif node.function_id~='COUNT' and not (node.args[1] and node.args[1].kind=='identifier') then
+        elseif output then
           -- Computed arguments can change Spark's inferred result type.
-          return false
+          if output.spark_type~='DOUBLE' then return false end
+          if node.function_id~='COUNT' and not (node.args[1] and node.args[1].kind=='identifier') then return false end
         end
       end
       return true
     end
     local skip_sort=q==query and table_schema and ctx.options.spark_write_order=='skip'
     local needs_order=not skip_sort and #(q.order_by or {})>0
-    local direct=not q.having and direct_summary()
+    -- Append derived metrics only if every input is retained in place.
+    -- Counts are cast in agg(), and SAS.finite returns doubles for SUM/AVG.
+    -- Keep the ordinary projection for hidden keys, type changes or renames.
+    local function summary_prefix()
+      if q~=query or not table_schema or not ctx.options.spark_native_inputs or
+          not q.from or not q.from.summary_stage or next(dependencies) or options.list_filter then return end
+      local inputs=q.from.query.columns
+      for i,input in ipairs(inputs) do
+        local output,field=table_schema.columns[i],q.columns[i]
+        if not output or not field or output.name~=names[i] or names[i]~=input.alias or
+            field.expr.kind~='identifier' or identifier(field.expr)~=input.alias then return end
+        local node=input.expr
+        if node.kind=='aggregate' then
+          local fn=node.function_id
+          if output.spark_type~='DOUBLE' or (fn~='COUNT' and fn~='NMISS' and fn~='SUM' and fn~='AVG') then return end
+        elseif node.kind~='identifier' or not node.column_id then return end
+      end
+      return #inputs
+    end
+    local prefix=summary_prefix()
+    local direct=not q.having and (prefix~=nil or direct_summary())
     if direct and needs_order then
       for _,key in ipairs(q.order_by) do
         local name=identifier(key.expr)
-        if not name or not aliases[name:lower()] then direct=false;break end
+        if not name or not aliases[name:lower()] then direct=false;prefix=nil;break end
       end
     end
     -- Global HAVING is a predicate over the single summary row.
@@ -285,7 +317,7 @@ function M.emit(query,ctx,table_schema,options)
       having=private_name('__sas_having')
     end
     local fields,stats,updates,summaries={},{},{},{}
-    local skip_until=0
+    local skip_until=prefix or 0
     for i,field in ipairs(q.columns) do
       if i<=skip_until then goto continue end
       local node=field.expr
@@ -339,7 +371,14 @@ function M.emit(query,ctx,table_schema,options)
         end
         if direct then goto continue end
       end
-      if native and node.kind=='identifier' and node.column_id then
+      if prefix then
+        local output=table_schema.columns[i]
+        if not output or output.name~=names[i] then return end
+        if not (ctx.native_temporal and calendar.kind(node)) then
+          value=value..'.cast('..py.literal(output.spark_type:lower())..')'
+        end
+        updates[#updates+1]={field_name(output.name),value}
+      elseif native and node.kind=='identifier' and node.column_id then
         if identifier(node)~=names[i] then value=value..'.alias('..field_name(names[i])..')' end
         fields[#fields+1]=value
       elseif q==query and fuse then
@@ -356,7 +395,9 @@ function M.emit(query,ctx,table_schema,options)
         end
         local typed=node.kind=='cast' or native and (node.function_id=='INPUT' or node.function_id=='PUT' or
           node.kind=='case' and output.spark_type=='STRING')
-        if not typed then value=value..'.cast('..py.literal(output.spark_type:lower())..')' end
+        if not typed and not (ctx.native_temporal and calendar.kind(node)) then
+          value=value..'.cast('..py.literal(output.spark_type:lower())..')'
+        end
         fields[#fields+1]=value..'.alias('..table.concat(alias,', ')..')'
       elseif ctx.options.native_columns and node.kind=='identifier' and (key_name or identifier(node))==names[i] then
         fields[#fields+1]=value
@@ -446,8 +487,15 @@ function M.emit(query,ctx,table_schema,options)
       current=frame('summary',method(method(current,'groupBy',groups),'agg',stats))
       if condition then current=frame('filtered',method(current,'filter',{condition})) end
     end
-    if direct then
-      for _,args in ipairs(updates) do current=frame('formatted',method(current,'withColumn',args)) end
+    if prefix and #updates>1 then
+      -- These metrics depend only on grouped inputs, so a single
+      -- projection can add all of them in their SELECT order.
+      local entries={}
+      for i,args in ipairs(updates) do entries[i]=args[1]..': '..args[2]:gsub('\n','\n    ') end
+      local mapping='{\n    '..table.concat(entries,',\n    ')..',\n}'
+      current=frame('derived',method(current,'withColumns',{mapping}))
+    elseif direct then
+      for _,args in ipairs(updates) do current=frame(prefix and 'derived' or 'formatted',method(current,'withColumn',args)) end
     elseif #fields~=1 or fields[1]~=py.literal('*') then
       current=frame('selected',method(current,'select',fields))
     end
@@ -493,7 +541,7 @@ function M.emit(query,ctx,table_schema,options)
     local columns=root==query and table_schema and table_schema.columns
     local function align()
       return require('sas2pyspark.transpilers.idiomatic').align_columns(
-        frames,columns,{positional=true,identifier=field_name})
+        frames,columns,{positional=true,identifier=field_name,native_temporal=ctx.native_temporal,ntz=calendars.ntz(ctx)})
     end
     local function append(q)
       if q.kind=='set_operation' then
@@ -546,7 +594,10 @@ function M.emit(query,ctx,table_schema,options)
       if not names[i] then return end
       local node=query.columns[i].expr
       if not native or node.kind~='identifier' or not node.column_id then
-        local value=column(names[i])..'.cast('..py.literal(output.spark_type)..')'
+        local value=column(names[i])
+        if not (ctx.native_temporal and calendar.kind(node)) then
+          value=value..'.cast('..py.literal(output.spark_type)..')'
+        end
         if native then
           fields[#fields+1]=field_name(output.name)..': '..value
         else

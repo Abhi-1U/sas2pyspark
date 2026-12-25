@@ -45,6 +45,9 @@ local py_literal = python.literal
 local spark_layout = require('sas2pyspark.transpilers.spark_layout')
 local spark_output = require('sas2pyspark.dialects.spark_output')
 local datalines_csv = require('sas2pyspark.transpilers.datalines_csv')
+local calendar = require('sas2pyspark.transpilers.native_temporal')
+local calendars = require('sas2pyspark.transpilers.temporal_frames')
+local row_counter = require('sas2pyspark.ir.idiomatic').row_counter
 
 local function diagnostic(code, message, span, severity)
   return {code=code, severity=severity or 'error', message=message,
@@ -641,11 +644,7 @@ local function match_merge(p,n)
     (plan.right_only and ' WHERE '..l..'.'..present..' IS NULL' or ''),columns,nil,'merge_inputs')
 end
 
-local retained_chain
-local function ordered_state(p,n,base,plan,order)
-  local d=p.dialect
-  if d.name~='pyspark' then return p:err('DIA-STATE-001','Ordered DATA-step state requires Spark SQL',n) end
-  base=p:materialize(base)
+local function ordered_keys(p,n,base,order)
   local terms,partition_keys={},{}
   for i,key in ipairs(order.keys) do
     local sql=p:ref(base,key.version_id,n)
@@ -661,6 +660,16 @@ local function ordered_state(p,n,base,plan,order)
   end
   local ordered='ORDER BY '..table.concat(terms,', ')
   if #partition_keys>0 then ordered='PARTITION BY '..table.concat(partition_keys,', ')..' '..ordered end
+  return ordered
+end
+
+local retained_chain
+local function ordered_state(p,n,base,plan,order)
+  local d=p.dialect
+  if d.name~='pyspark' then return p:err('DIA-STATE-001','Ordered DATA-step state requires Spark SQL',n) end
+  base=p:materialize(base)
+  local ordered=ordered_keys(p,n,base,order)
+  if not ordered then return end
   if plan.kind=='by_prefix' then
     local normalized={}
     for i,col in ipairs(plan.prefix) do
@@ -701,7 +710,7 @@ local function ordered_state(p,n,base,plan,order)
       columns[i]={version_id=col.version_id,name=col.name,type=col.type,sql=alias..'.v'..i}
     end
     return p:carry(stage,columns,nil,order)
-  elseif plan.kind=='iteration_number' then
+  elseif row_counter(plan) then
     local sql='CAST(COUNT(*) OVER ('..ordered..frame..') AS DOUBLE)'
     return p:carry(base,{{name=target.name,type=target.type,version_id=target.version_id,sql=sql}},nil,order)
   elseif plan.kind=='end_of_input' then
@@ -907,6 +916,14 @@ retained_chain=function(p,n,base)
   end
   for i,op in ipairs(plan.assignments) do
     if not walk_expression(op.expression,function(e)
+      -- Native timestamp intervals use a fixed session zone and a Spark
+      -- Column calculation. Validate their operands separately as usual.
+      local interval=e.resolved_signature and e.resolved_signature.interval
+      if p.ctx.options.spark_temporal_mode=='native' and interval and interval.family=='datetime'
+          and (e.function_id=='INTNX' or e.function_id=='INTCK') then
+        p.ctx.requires_column_fold=true
+        return true
+      end
       return repeatable_expression(e) and (e.kind~='call' or not runtime.specs[e.function_id] or runtime.inline_call(e))
     end) then
       return p:err('SPARK-RETAIN-UDF','Move non-repeatable or Python UDF calls outside the RETAIN recurrence',op.expression)
@@ -925,7 +942,7 @@ retained_chain=function(p,n,base)
 end
 
 local function independent_loop(loop, outer)
-  if loop.guard or loop.condition then return false end
+  if loop.guard or loop.condition or loop.order then return false end
   local function safe(expression, forbidden)
     return walk_expression(expression,function(e)
       return repeatable_expression(e) and not (e.version_id and forbidden[version(e.version_id)])
@@ -1175,6 +1192,27 @@ local function double_field(typ)
   return typ.kind=='numeric' and loop_type(typ)=='DOUBLE'
 end
 
+-- Replay only the columns the loop reads. The row struct keeps even a
+-- completely missing observation in the ordered history.
+local function loop_inputs(plan,bindings)
+  local ids,seen={},{}
+  local function visit(node)
+    if type(node)~='table' or seen[node] then return end
+    seen[node]=true
+    local id=version(node.version_id)
+    if id and bindings[id] and not seen[id] then
+      seen[id]=true
+      ids[#ids+1]=id
+    end
+    for key,child in pairs(node) do
+      if key~='origin' and key~='type' and key~='span' and key~='order' then visit(child) end
+    end
+  end
+  visit(plan)
+  table.sort(ids)
+  return ids
+end
+
 local function counted_loop_expression(p,n,base)
   local d,plan=p.dialect,n.plan
   local runtime=require('sas2pyspark.dialects.spark_runtime')
@@ -1404,7 +1442,49 @@ local function counted_loop_expression(p,n,base)
     end
     return result
   end
-  return fold(plan,initial,{bindings=base.bindings}),snapshot_keys
+  if not plan.order then return fold(plan,initial,{bindings=base.bindings}),snapshot_keys end
+  -- A retained sum is the only state that crosses observation boundaries.
+  -- Reinitialize indices, other fields and OUTPUT arrays on every row.
+  local previous,row=p:unique('prior_loop'),p:unique('loop_row')
+  local scope={bindings=base.bindings,references={}}
+  local names,inputs={},{}
+  for i,id in ipairs(loop_inputs(plan,base.bindings)) do
+    names[i],inputs[i]='c'..i,quoted(base.bindings[id])
+    scope.references[id]=ref(names[i],row)
+  end
+  local seed,reset=shallow(initial),false
+  for i,f in ipairs(plan.fields) do
+    if f.carry then
+      seed[i]=field(previous,keys[i])
+      if f.reset then
+        reset=true
+        local test,value=p:predicate(f.reset.guard,scope,n),p:expr(f.reset.value,scope,n)
+        if not test or not value then return end
+        seed[i]='CASE WHEN '..test..' THEN '..p:cast(value,f.final.type,n)..' ELSE '..seed[i]..' END'
+      end
+    else
+      local source=scope.references[version(f.initial.version_id)]
+      seed[i]=p:cast(field(row,source.identifier.name),f.final.type,n)
+    end
+  end
+  -- A bound can itself read an accumulator. It sees any reset performed
+  -- on this observation before the first iteration starts.
+  local incoming=reset and p:unique('reset_loop') or previous
+  for i,f in ipairs(plan.fields) do
+    if f.carry then scope.references[version(f.initial.version_id)]=ref(keys[i],incoming) end
+  end
+  local order=ordered_keys(p,n,base,plan.order)
+  local state
+  if reset then
+    local values={}
+    for i,key in ipairs(keys) do values[i]=field(incoming,key) end
+    state=bind(struct(keys,seed),incoming,fold(plan,values,scope))
+  else state=fold(plan,seed,scope) end
+  if not order or not state then return end
+  local rows='COLLECT_LIST('..struct(names,inputs)..') OVER ('..order..
+    ' ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)'
+  return 'AGGREGATE('..rows..', '..struct(keys,initial)..', ('..quoted(previous)..', '..quoted(row)..
+    ') -> '..state..')',snapshot_keys
 end
 
 local function counted_loop(p,n,base)
@@ -2258,8 +2338,52 @@ function M.dataframe(graph, ctx, tables)
   local clean=ctx.options.spark_code_style=='clean'
   local delta=ctx.options.spark_profile=='minio-delta'
   p.native_names=ctx.options.spark_fidelity=='idiomatic'
-  local required=p.native_names and not outputs and not branches and require('sas2pyspark.ir.idiomatic').required(project)
   local column_builder=(delta or ctx.options.native_columns) and clean and require('sas2pyspark.transpilers.dataframe_expressions')
+  local native_calendar=ctx.temporal_sources and p.native_names and column_builder~=nil
+  if native_calendar then ctx=setmetatable({native_temporal=true},{__index=ctx}) end
+  local function unit(node)
+    if native_calendar then return calendar.kind(node) end
+  end
+  local function dtype(node)
+    local kind=unit(node)
+    return kind=='date' and 'date' or kind=='datetime' and calendars.timestamp_type(ctx) or loop_type(node.type):lower()
+  end
+  local function assigned(value,expr,target)
+    if not native_calendar or not value then return value end
+    local kind=unit(target)
+    if kind and expr.kind=='missing' then return 'F.lit(None).cast("'..dtype(target)..'")' end
+    if kind and expr.kind=='literal' and expr.value==0 and not expr.macro_parts then
+      return 'F.lit("1960-01-01").cast("'..dtype(target)..'")'
+    end
+    return calendar.convert(value,unit(expr),kind,ctx)
+  end
+  local function typed(value,expr,target)
+    value=assigned(value,expr,target)
+    if unit(target) then return value end
+    return '('..value..').cast("'..dtype(target)..'")'
+  end
+  local windows=p.native_names and column_builder and not branches and not loop_sites and
+    require('sas2pyspark.ir.group_windows').plan(source,graph.roots,native_calendar)
+  local required=p.native_names and not branches and (windows or not outputs) and
+    require('sas2pyspark.ir.idiomatic').required(project,windows)
+  local inline_order=root.target.properties and root.target.properties.inline_order
+  if inline_order and required then required[inline_order.version_id]=true end
+  if windows then
+    -- Reserve the natural output label for one version. Never overwrite an
+    -- input column, including a privately read tie breaker or renamed field.
+    local taken={}
+    for _,c in ipairs(windows.scan.columns) do taken[lower(c.source_name or c.name)]=true end
+    for _,emit in ipairs(graph.roots) do
+      for _,c in ipairs(emit.input.columns) do
+        local key=lower(c.name)
+        -- Runtime helpers use F.col(target), where dots mean struct access.
+        if c.name:match('^[%a_][%w_]*$') and not taken[key] and not p.version_alias[c.version_id] then
+          p.version_alias[c.version_id]=c.name
+          taken[key]=true
+        end
+      end
+    end
+  end
   local unsupported=false
   local lines={}
   local function add(line) lines[#lines+1]=line end
@@ -2343,64 +2467,172 @@ function M.dataframe(graph, ctx, tables)
     end
     return call('SAS.'..name:lower(),args)
   end
-  local function window_state(n,state)
-    local plan=n.plan
-    local function resolve(node)
-      local alias=state.bindings[version(node.version_id)]
-      if alias then return 'F.col('..py_literal(quote(d,alias))..')' end
+  local named_windows={}
+  -- Track the window actually used after BY rewrites and liveness pruning.
+  -- The SQL and DataFrame attempts can produce different window plans.
+  local usage=ctx.window_usage or {}
+  local function window_key(column,resolve)
+    local expr=resolve(column)
+    if not expr then return end
+    if column.type and column.type.kind=='character' then
+      return 'F.rpad(F.coalesce('..expr..', F.lit("")), '..column.type.length..', " ")'
     end
-    local function value(node) return column_builder.emit(node,ctx,resolve) end
-    local function key(column)
-      local expr=resolve(column)
-      if not expr then return end
-      if column.type and column.type.kind=='character' then
-        return 'F.rpad(F.coalesce('..expr..', F.lit("")), '..column.type.length..', " ")'
-      end
-      return expr
-    end
+    return expr
+  end
+  local function window_keys(keys,depth,resolve)
     local order,partition={},{}
-    for i,column in ipairs(plan.order.keys) do
-      local expr=key(column)
+    for i,column in ipairs(keys) do
+      local expr=window_key(column,resolve)
       if not expr then return end
-      if i<=(plan.order.partition_prefix or 0) then
+      if i<=depth then
         partition[i]=expr
       else
         order[#order+1]=expr..(column.descending and '.desc_nulls_last()' or '.asc_nulls_first()')
       end
     end
+    return order,partition
+  end
+  local function ordered_fold(order,inputs,initial,advance,body)
+    add('def '..advance..'(previous, row):\n    '..table.concat(body,'\n'):gsub('\n','\n    '))
+    local prefix=call('Window.orderBy',order)..'.rowsBetween(Window.unboundedPreceding, Window.currentRow)'
+    local rows=call('F.collect_list',{call('F.struct',inputs)})..'.over('..prefix..')'
+    return call('F.aggregate',{rows,call('F.struct',initial),advance})
+  end
+  -- A retained recurrence replays complete observations in order. Keep a
+  -- struct even for all-null rows so collect_list cannot remove a SAS step.
+  local function calendar_chain(plan,state,order)
+    local refs,initial,inputs,body,result={},{},{},{},{}
+    for i,id in ipairs(plan.inputs) do
+      local source=state.bindings[version(id)]
+      if not source then return end
+      inputs[i]=col(source)..'.alias("c'..i..'")'
+      refs[version(id)]='row["c'..i..'"]'
+    end
+    if #inputs==0 then inputs[1]='F.lit(1).alias("observation")' end
+    for i,op in ipairs(plan.assignments) do
+      local seed=op.seed and state.bindings[version(op.seed)]
+      if op.seed and not seed then return end
+      if seed then refs[version(op.seed)]='previous["v'..i..'"]' end
+      initial[i]=(seed and col(seed) or 'F.lit(None)')..'.cast("'..dtype(op.target)..'").alias("v'..i..'")'
+    end
+    local function resolve(node) return refs[version(node.version_id)] end
+    for i,op in ipairs(plan.assignments) do
+      local value=column_builder.emit(op.expression,ctx,resolve)
+      if not value then return end
+      local name='v'..i
+      body[#body+1]=name..' = '..typed(value,op.expression,op.target)
+      refs[version(op.target.version_id)]=name
+      result[i]=name..'.alias("'..name..'")'
+    end
+    body[#body+1]='return '..call('F.struct',result)
+    local advance='advance_retained_'..(sequence+1)
+    return ordered_fold(order,inputs,initial,advance,body)
+  end
+  local function window_state(n,state)
+    local plan=windows and windows.plans[n] or n.plan
+    if required and (n.kind=='QueueState' or row_counter(plan)) and not required[plan.target.version_id] then return state end
+    local prior=windows and plan.target and windows.aliases[plan.target.version_id]
+    if prior then
+      state.bindings[plan.target.version_id]=state.bindings[prior]
+      return state
+    end
+    local function resolve(node)
+      local alias=state.bindings[version(node.version_id)]
+      if alias then return 'F.col('..py_literal(quote(d,alias))..')' end
+    end
+    local function value(node) return column_builder.emit(node,ctx,resolve) end
+    local order,partition=window_keys(plan.order.keys,plan.order.partition_prefix or 0,resolve)
+    if not order then return end
     local function assign(target,expr)
       local alias=p:alias(target.version_id,target.name)
       transform('window',call(current..'.withColumn',{py_literal(alias),expr}))
       state.bindings[target.version_id]=alias
     end
     local ordering=table.concat(order,', ')
+    -- Boundary tests and running aggregates use the same ordering, but
+    -- lag/lead require the unframed spec. Name both only when used.
+    local function grouped_window(depth,history)
+      local spec=named_windows[depth]
+      if not spec then
+        local parts={}
+        for i=1,depth do
+          parts[i]=windows.by.prefix[i].name:lower():gsub('[^%w_]','_')
+        end
+        local columns=require('sas2pyspark.ir.group_windows').order(windows.by,depth)
+        local rest,keys=window_keys(columns,depth,resolve)
+        spec={name=p:unique('by_'..table.concat(parts,'_'))}
+        add(spec.name..' = '..call(call('Window.partitionBy',keys)..'.orderBy',rest))
+        named_windows[depth]=spec
+      end
+      if not history then return spec.name end
+      if not spec.history then
+        spec.history=p:unique(spec.name..'_to_date')
+        add(spec.history..' = '..spec.name..'.rowsBetween(Window.unboundedPreceding, Window.currentRow)')
+      end
+      return spec.history
+    end
+    if plan.kind=='group_first' or plan.kind=='group_min' or plan.kind=='group_max' or
+        plan.kind=='group_count' or plan.kind=='group_indicator' or plan.kind=='group_missing' then
+      local amount=value(plan.expression)
+      if not amount then return end
+      local history=grouped_window(#partition,true)
+      local agg
+      if plan.kind=='group_first' or plan.kind=='group_min' or plan.kind=='group_max' then
+        amount=assigned(amount,plan.expression,plan.target)
+      end
+      if plan.kind=='group_first' then agg='F.first('..amount..', ignorenulls=False)'
+      elseif plan.kind=='group_count' then agg='F.count(F.lit(1))'
+      elseif plan.kind=='group_missing' then agg='F.count_if('..amount..'.isNull())'
+      elseif plan.kind=='group_indicator' then agg='F.sum('..amount..')'
+      else
+        agg='F.'..plan.kind:sub(7)..'('..amount..(unit(plan.target) and ')' or '.cast("double"))')
+      end
+      local expr=agg..'.over('..history..')'
+      if plan.kind=='group_count' or plan.kind=='group_missing' then expr=expr..'.cast("double")'
+      elseif not unit(plan.target) and (plan.kind=='group_min' or plan.kind=='group_max') then expr='SAS.finite('..expr..')' end
+      assign(plan.target,expr)
+      return state
+    end
     if plan.kind=='by_prefix' then
       local keys,flags,aligned={},{},true
       for i,column in ipairs(plan.prefix) do
         if not plan.order.keys[i] or plan.order.keys[i].version_id~=column.version_id then aligned=false end
-        keys[i]=key(column)
+        keys[i]=window_key(column,resolve)
         if not keys[i] then return end
       end
       for i,flag in ipairs(plan.flags) do
         local partition=table.concat(keys,', ',1,flag.depth)
         local neighbor=flag.direction=='previous' and 'lag' or 'lead'
-        if aligned then
+        if windows and not required[flag.target.version_id] then
+          -- The only use of this boundary was a reset absorbed by partitionBy.
+        elseif windows and flag.depth<#windows.keys then
+          flags[i]='F.'..neighbor..'(F.lit(1)).over('..grouped_window(flag.depth)..').isNull()'
+        elseif aligned then
           flags[i]='F.'..neighbor..'(F.lit(1)).over(Window.partitionBy('..partition..').orderBy('..ordering..')).isNull()'
         else
           -- A sequence alone can contain disjoint runs of the same BY key.
+          usage.single=usage.single or span(n) or true
           local tuple='F.struct('..partition..')'
           flags[i]='~F.'..neighbor..'('..tuple..').over(Window.orderBy('..ordering..')).eqNullSafe('..tuple..')'
         end
       end
       for i,flag in ipairs(plan.flags) do
-        assign(flag.target,'F.when('..flags[i]..', 1.0).otherwise(0.0)')
+        if flags[i] then assign(flag.target,'F.when('..flags[i]..', 1.0).otherwise(0.0)') end
       end
       return state
-    elseif plan.kind=='retained_chain' then
-      local sql=retained_chain(p,n,state)
-      if not sql then return end
+    end
+    local counter=row_counter(plan)
+    local strategy=counter and p.native_names and (ctx.options.spark_window_strategy or 'auto') or 'single'
+    if #partition==0 and not (plan.kind=='queue' and plan.guard) then
+      usage[strategy]=usage[strategy] or span(n) or true
+    end
+    if plan.kind=='retained_chain' then
+      local sql,native
+      if native_calendar then native=calendar_chain(plan,state,order)
+      else sql=retained_chain(p,n,state) end
+      if not (native or sql) then return end
       local alias=p:unique('retained_state')
-      with_column(alias,sql)
+      with_column(alias,sql,native)
       for i,op in ipairs(plan.assignments) do
         bind_column(state,op.target,nil,true,col(alias)..'["v'..i..'"]')
       end
@@ -2418,19 +2650,41 @@ function M.dataframe(graph, ctx, tables)
         if not guard then return end
         window=window..'.partitionBy('..guard..')'
       end
-      local prior='F.lag('..expr..', '..math.tointeger(plan.depth)..', '..default..').over('..window..'.orderBy('..ordering..'))'
-      assign(plan.target,plan.difference and '('..expr..' - '..prior..')' or prior)
+      local spec
+      if windows and #partition>0 then spec=grouped_window(#partition)
+      elseif windows and plan.guard then
+        -- Conditional queues advance across BY groups. Give this ordering
+        -- its own name so it cannot be mistaken for the group window.
+        spec=p:unique('queue_order')
+        add(spec..' = '..call(window..'.orderBy',order))
+      else spec=window..'.orderBy('..ordering..')' end
+      local prior='F.lag('..expr..', '..math.tointeger(plan.depth)..', '..default..').over('..spec..')'
+      if plan.difference then
+        local kind=unit(plan.expression)
+        assign(plan.target,kind and calendar.difference(kind,expr,prior,ctx) or '('..expr..' - '..prior..')')
+      else
+        assign(plan.target,assigned(prior,plan.expression,plan.target))
+      end
       return state
     elseif plan.kind=='end_of_input' then
       assign(plan.target,'F.lead(F.lit(1)).over(Window.orderBy('..ordering..')).isNull().cast("double")')
       return state
-    elseif plan.kind=='iteration_number' then
-      assign(plan.target,'F.count(F.lit(1)).over(Window.orderBy('..ordering..
-        ').rowsBetween(Window.unboundedPreceding, Window.currentRow)).cast("double")')
+    elseif counter then
+      if #partition==0 and strategy~='single' then
+        local alias=p:alias(plan.target.version_id,plan.target.name)
+        local args={current,py_literal(alias),'['..ordering..']','strategy='..py_literal(strategy)}
+        transform('numbered',call('SAS.with_row_counter',args))
+        state.bindings[plan.target.version_id]=alias
+      else
+        local window=#partition>0 and call('Window.partitionBy',partition) or 'Window'
+        assign(plan.target,'F.count(F.lit(1)).over('..window..'.orderBy('..ordering..
+          ').rowsBetween(Window.unboundedPreceding, Window.currentRow)).cast("double")')
+      end
       return state
     elseif p.native_names and plan.kind=='retain' then
       local guard=column_builder.predicate(plan.guard,ctx,resolve)
-      local initial,updated=value(plan.initial),value(plan.expression)
+      local initial=assigned(value(plan.initial),plan.initial,plan.target)
+      local updated=assigned(value(plan.expression),plan.expression,plan.target)
       if not guard or not initial or not updated then return end
       local window=#partition>0 and 'Window.partitionBy('..table.concat(partition,', ')..')' or 'Window'
       -- Ignore absent updates while preserving an update to a missing value.
@@ -2440,41 +2694,123 @@ function M.dataframe(graph, ctx, tables)
       return state
     elseif plan.kind=='running_sum' or plan.kind=='retain_sum' or plan.kind=='retain_fold' or
         plan.kind=='retain_min' or plan.kind=='retain_max' then
-      local initial=plan.kind=='running_sum' and 'F.lit('..tostring(plan.initial)..')' or value(plan.initial)
+      local sum=plan.kind=='running_sum'
+      local initial=sum and 'F.lit('..tostring(plan.initial)..')' or value(plan.initial)
       local amount=value(plan.expression)
       if not initial or not amount then return end
+      local kind=unit(plan.target)
+      local extreme=plan.kind=='retain_min' or plan.kind=='retain_max'
+      if native_calendar then
+        initial=assigned(initial,sum and {kind='literal',value=plan.initial} or plan.initial,plan.target)
+        amount=assigned(amount,plan.expression,extreme and plan.target or nil)
+      end
+      if plan.group_seed then
+        local seed=value(plan.group_seed)
+        if not seed then return end
+        if sum then seed='F.coalesce('..seed..', F.lit("1960-01-01").cast("'..dtype(plan.target)..'"))' end
+        initial='F.first('..seed..', ignorenulls=False).over('..grouped_window(#partition,true)..')'
+      end
       local alias=p:alias(plan.target.version_id,plan.target.name)
       local args={current,py_literal(alias),amount,'['..ordering..']',initial}
       if #partition>0 then args[#args+1]='partition_by=['..table.concat(partition,', ')..']' end
       if plan.reset then
         local guard=column_builder.predicate(plan.reset.guard,ctx,resolve)
-        local seed=value(plan.reset.value)
+        local seed=assigned(value(plan.reset.value),plan.reset.value,plan.target)
         if not guard or not seed then return end
         args[#args+1]='reset='..guard
         args[#args+1]='reset_value='..seed
         args[#args+1]='seed_name='..py_literal(p:unique('reset_seed'))
         args[#args+1]='segment_name='..py_literal(p:unique('reset_segment'))
+        if sum and kind then args[#args+1]='zero_value=F.lit("1960-01-01").cast("'..dtype(plan.target)..'")' end
       end
       if plan.kind=='running_sum' then args[#args+1]='missing_as_zero=True' end
-      if plan.kind=='retain_min' or plan.kind=='retain_max' then args[#args+1]='extreme='..py_literal(plan.kind:sub(8)) end
+      if extreme then args[#args+1]='extreme='..py_literal(plan.kind:sub(8)) end
       if plan.kind=='retain_fold' then
         local unit=value(plan.round_unit_expr)
         if not unit then return end
-        args[#args+1]='rounding='..unit
+        if kind then
+          -- ROUND applies to the SAS value itself, rather than just its
+          -- increment. Isolate this numeric operation inside the typed fold.
+          local step='SAS.round('..calendar.convert('total',kind,nil)..' + delta, '..unit..')'
+          args[#args+1]='round_step=lambda total, delta: '..calendar.convert(step,nil,kind,ctx)
+        else args[#args+1]='rounding='..unit end
+      elseif kind and not extreme then
+        args[#args+1]='shift='..calendar.shifter(kind,ctx)
       end
-      transform('accumulated',call('SAS.with_running_state',args))
+      transform('accumulated',call(kind and 'SAS.with_calendar_state' or 'SAS.with_running_state',args))
       state.bindings[plan.target.version_id]=alias
       return state
     end
   end
+  -- A counted DO with one final OUTPUT and no loop-carried reads needs
+  -- only its indices. Project typed assignments after exploding those
+  -- indices, avoiding a growing array of complete snapshots per input.
+  local function calendar_rows(plan,rows,state)
+    if not native_calendar or ctx.options.spark_loop_strategy=='fold' then return end
+    local kind=unit(plan.index)
+    local temporal=kind
+    for _,entry in ipairs(plan.fields) do temporal=temporal or unit(entry.final) end
+    if not temporal then return end
+    local direct=expansion(plan,rows,rows.columns)
+    if not direct then return end
+    local refs,assignments,bounds={},{},{}
+    local function resolve(node)
+      local id=version(node.version_id)
+      local alias=refs[id] or state.bindings[id]
+      if alias then return col(alias) end
+    end
+    for i,key in ipairs(bound_keys) do
+      bounds[i]=assigned(column_builder.emit(plan[key],ctx,resolve),plan[key],i<3 and plan.index or nil)
+      if not bounds[i] then return end
+    end
+    local index=p:alias(plan.index.version_id,plan.index.name)
+    refs[version(plan.index.version_id)]=index
+    for i=2,#direct.steps-1 do
+      local op=direct.steps[i]
+      if direct.live[i] then
+        local value=column_builder.emit(op.expression,ctx,resolve)
+        if not value then return end
+        local alias=p:alias(op.target.version_id,op.target.name)
+        refs[version(op.target.version_id)]=alias
+        assignments[#assignments+1]={alias=alias,value=typed(value,op.expression,op.target)}
+      end
+    end
+    local item,start=index,bounds[1]
+    if kind then
+      -- Use offsets just as in do_calendar_fold. Datetime differences
+      -- and additions follow the local clock even across DST changes.
+      item=p:unique('do_offset')
+      bounds[1],bounds[2]='F.lit(0.0)',calendar.difference(kind,bounds[2],start,ctx)
+    end
+    with_column(item,nil,call('F.explode',{call('SAS.do_sequence',bounds)}))
+    if kind then with_column(index,nil,calendar.shift(kind,start,col(item),ctx)) end
+    for _,a in ipairs(assignments) do with_column(a.alias,nil,a.value) end
+    for _,entry in ipairs(direct.snapshot) do
+      state.bindings[entry.column.version_id]=refs[version(entry.source)]
+    end
+    return state
+  end
+  -- Keep repeated loop indices distinct within this DATA step.
+  local loop_names={}
+  local function loop_name(stem) return python.private_name(loop_names,stem) end
+  local function advance_name(plan)
+    local label=plan.index and plan.index.name or plan.test..'_loop'
+    return loop_name('advance_'..label)
+  end
+  local function loop_value(names,op)
+    return python.private_name(names,(op.temporary and 'temp_' or 'next_')..op.target.name)
+  end
   local function counted_rows(loop,rows,state)
     local plan=loop.plan
-    if not column_builder or plan.guard or plan.condition or #plan.body==0 then return end
+    if not column_builder or plan.guard or plan.condition or plan.order or #plan.body==0 then return end
     if rows then
       local output=plan.body[#plan.body]
       if plan.output_count~=1 or output.site~=rows.site or output.guard then return end
+      if calendar_rows(plan,rows,state) then return state end
     elseif not p.native_names or plan.output_count~=0 then return end
     local refs,values,keys,initial,slots={},{},{},{},{}
+    local slot_names,locals={},{}
+    local item=p.native_names and python.private_name(locals,'current_'..plan.index.name) or 'item'
     local index
     local function resolve(node)
       local id=version(node.version_id)
@@ -2482,21 +2818,22 @@ function M.dataframe(graph, ctx, tables)
       local alias=state.bindings[id]
       if alias then return 'F.col('..py_literal(quote(d,alias))..')' end
     end
-    local start=column_builder.emit(plan.start,ctx,resolve)
-    local stop=column_builder.emit(plan.stop,ctx,resolve)
-    local increment=column_builder.emit(plan.increment,ctx,resolve)
+    local start=assigned(column_builder.emit(plan.start,ctx,resolve),plan.start)
+    local stop=assigned(column_builder.emit(plan.stop,ctx,resolve),plan.stop)
+    local increment=assigned(column_builder.emit(plan.increment,ctx,resolve),plan.increment)
     if not start or not stop or not increment then return end
     for i,entry in ipairs(plan.fields) do
-      if not double_field(entry.final.type) then return end
+      if not double_field(entry.final.type) or unit(entry.final) then return end
       local alias=resolve(entry.initial)
       if not alias then return end
-      local key=lower(entry.final.name):gsub('[^a-z0-9_]','_')..'_'..i
+      local key=p.native_names and python.private_name(slot_names,'slot_'..entry.final.name)
+        or lower(entry.final.name):gsub('[^a-z0-9_]','_')..'_'..i
       keys[i],slots[lower(entry.final.name)]=key,i
       initial[i]=py_literal(key)..': '..alias
       values[i]='state['..py_literal(key)..']'
       if entry.index then
         index=key
-        values[i]='item'
+        values[i]=item
       else
         refs[version(entry.initial.version_id)]=values[i]
       end
@@ -2510,14 +2847,15 @@ function M.dataframe(graph, ctx, tables)
       state.bindings[target.version_id]=name
       return state
     end
-    refs[version(plan.index.version_id)]='item'
+    refs[version(plan.index.version_id)]=item
     local body={}
     for i=1,#plan.body-(rows and 1 or 0) do
       local op=plan.body[i]
-      if not op.target or not op.expression or not double_field(op.target.type) then return end
-      local expr=column_builder.emit(op.expression,ctx,resolve)
+      if not op.target or not op.expression or not double_field(op.target.type) or unit(op.target) then return end
+      local expr=assigned(column_builder.emit(op.expression,ctx,resolve),op.expression,op.target)
       if not expr then return end
-      local name='next_'..lower(op.target.name):gsub('[^a-z0-9_]','_')..'_'..i
+      local name=p.native_names and loop_value(locals,op)
+        or 'next_'..lower(op.target.name):gsub('[^a-z0-9_]','_')..'_'..i
       body[#body+1]=name..' = ('..expr..').cast("double")'
       refs[version(op.target.version_id)]=name
       if not op.temporary then
@@ -2528,9 +2866,9 @@ function M.dataframe(graph, ctx, tables)
     end
     local entries={}
     for j,key in ipairs(keys) do entries[j]=py_literal(key)..': '..values[j] end
-    local advance='advance_'..tostring(sequence+1)
+    local advance=p.native_names and advance_name(plan) or 'advance_'..tostring(sequence+1)
     body[#body+1]='return {'..table.concat(entries,', ')..'}'
-    add('def '..advance..'(state, item):\n    '..table.concat(body,'\n'):gsub('\n','\n    '))
+    add('def '..advance..'(state, '..item..'):\n    '..table.concat(body,'\n'):gsub('\n','\n    '))
     local args={'start='..start,'stop='..stop,'increment='..increment,
       'initial={\n    '..table.concat(initial,',\n    ')..',\n}', 'advance='..advance,'index='..py_literal(index)}
     if not rows then
@@ -2558,32 +2896,40 @@ function M.dataframe(graph, ctx, tables)
       if name then return col(name) end
     end
     local function field(value,key) return value..'['..py_literal(key)..']' end
-    local function dtype(typ) return loop_type(typ):lower() end
-    local function typed(value,typ) return '('..value..').cast("'..dtype(typ)..'")' end
+    -- Slot names must work both in Spark DDL and in withField(). The
+    -- prefix separates user fields (even "site" and "snapshots") from
+    -- bookkeeping fields and avoids SQL keywords and numeric identifiers.
+    local slot_names={}
     for i,entry in ipairs(plan.fields) do
-      local key='field_'..i
+      local key=python.private_name(slot_names,'slot_'..entry.final.name)
       local value=lookup(entry.initial)
       if not value then return end
       keys[i],slots[lower(entry.final.name)]=key,key
-      initial[i]=typed(value,entry.final.type)..'.alias('..py_literal(key)..')'
-      schema[i]=key..':'..dtype(entry.final.type)
+      initial[i]=typed(value,entry.initial,entry.final)..'.alias('..py_literal(key)..')'
+      schema[i]=key..':'..dtype(entry.final)
     end
     if plan.output_count>0 then
       initial[#initial+1]='F.array().cast("array<struct<site:int,'..table.concat(schema,',')..'>>").alias("snapshots")'
     end
 
+    -- A nested callback can close over an outer index or intermediate
+    -- expression. Share names across the nesting tree, not unrelated folds.
+    local locals={}
     local function fold(body_plan,seed,parent,definitions,name)
       local args={}
       local key
+      local index_unit=unit(body_plan.index)
       if not body_plan.condition then
         for i,bound in ipairs(bound_keys) do
-          args[i]=column_builder.emit(body_plan[bound],ctx,parent)
+          args[i]=assigned(column_builder.emit(body_plan[bound],ctx,parent),body_plan[bound],i<3 and body_plan.index or nil)
           if not args[i] then return end
         end
+        if index_unit then args[2]=calendar.difference(index_unit,args[2],args[1],ctx) end
         key=slots[lower(body_plan.index.name)]
         if not key then return end
       end
-      local old,item=name..'_state',name..'_item'
+      local old=python.private_name(locals,'state')
+      local item=key and python.private_name(locals,'current_'..body_plan.index.name)
       local body,refs,skips={'updated = '..old},{},{}
       local function returned(leave)
         if not body_plan.can_leave then return 'updated' end
@@ -2597,12 +2943,12 @@ function M.dataframe(graph, ctx, tables)
         if not entry.index then refs[version(entry.initial.version_id)]=field(old,slot) end
       end
       if key then refs[version(body_plan.index.version_id)]=item end
-      for i,op in ipairs(body_plan.body) do
+      for _,op in ipairs(body_plan.body) do
         if op.skip then
           if not op.guard then unconditional_leave=op.leave;break end
           local guard=column_builder.predicate(op.guard,ctx,resolve)
           if not guard then return end
-          local skipped=name..(op.leave and '_leave_' or op.unmatched and '_unmatched_' or '_continue_')..i
+          local skipped=python.private_name(locals,op.leave and 'leave_if' or op.unmatched and 'unmatched_if' or 'continue_if')
           local value=op.unmatched and 'F.raise_error(F.lit("SAS SELECT has no matching WHEN and no OTHERWISE"))'
             or returned(op.leave)
           body[#body+1]=skipped..' = F.when('..guard..', '..value..')'
@@ -2621,9 +2967,10 @@ function M.dataframe(graph, ctx, tables)
           end
           body[#body+1]='updated = F.transform(F.array(updated), lambda snapshot: snapshot.withField("snapshots", '..append..'))[0]'
         elseif op.loop then
-          local value=fold(op.loop,'updated',resolve,body,name..'_'..i)
+          local nested_name=advance_name(op.loop)
+          local value=fold(op.loop,'updated',resolve,body,nested_name)
           if not value then return end
-          local nested=name..'_nested_'..i
+          local nested=loop_name(nested_name..'_result')
           body[#body+1]=nested..' = '..value
           body[#body+1]='updated = '..nested
           for _,entry in ipairs(op.loop.fields) do
@@ -2632,9 +2979,9 @@ function M.dataframe(graph, ctx, tables)
         else
           local value=column_builder.emit(op.expression,ctx,resolve)
           if not value then return end
-          local variable=name..'_value_'..i
+          local variable=loop_value(locals,op)
           refs[version(op.target.version_id)]=variable
-          body[#body+1]=variable..' = '..typed(value,op.target.type)
+          body[#body+1]=variable..' = '..typed(value,op.expression,op.target)
           if not op.temporary then
             local slot=slots[lower(op.target.name)]
             if not slot then return end
@@ -2656,14 +3003,15 @@ function M.dataframe(graph, ctx, tables)
           return boundary[version(node.version_id)] or parent(node)
         end)
         if not predicate then return end
-        local check=name..'_condition'
+        local check=loop_name(name..'_condition')
         definitions[#definitions+1]='def '..check..'('..old..'):\n    return '..predicate:gsub('\n','\n    ')
         result=call('SAS.do_conditional',{seed,name,check,'until='..(body_plan.test=='until' and 'True' or 'False'),
           body_plan.can_leave and 'can_leave=True' or nil})
       else
         args[4],args[5],args[6]=seed,name,py_literal(key)
         if body_plan.can_leave then args[7]='can_leave=True' end
-        result=call('SAS.do_fold',args)
+        if index_unit then args[#args+1]='shift='..calendar.shifter(index_unit,ctx) end
+        result=call(index_unit and 'SAS.do_calendar_fold' or 'SAS.do_fold',args)
       end
       if body_plan.guard then
         local test=column_builder.predicate(body_plan.guard,ctx,parent)
@@ -2672,10 +3020,41 @@ function M.dataframe(graph, ctx, tables)
       end
       return result
     end
-    local definitions={}
-    local value=fold(plan,call('F.struct',initial),lookup,definitions,'advance_'..(sequence+1))
+    local definitions,seed,resolve={},initial,lookup
+    local order,inputs
+    if plan.order then
+      order=window_keys(plan.order.keys,0,lookup)
+      if not order then return end
+      local refs={}
+      inputs,seed={},shallow(initial)
+      for i,id in ipairs(loop_inputs(plan,state.bindings)) do
+        inputs[i]=col(state.bindings[id])..'.alias("c'..i..'")'
+        refs[id]='row["c'..i..'"]'
+      end
+      resolve=function(node) return refs[version(node.version_id)] end
+      for i,entry in ipairs(plan.fields) do
+        local value=resolve(entry.initial)
+        if entry.carry then
+          value=field('previous',keys[i])
+          if entry.reset then
+            local test=column_builder.predicate(entry.reset.guard,ctx,resolve)
+            local reset=column_builder.emit(entry.reset.value,ctx,resolve)
+            if not test or not reset then return end
+            value='F.when('..test..', '..typed(reset,entry.reset.value,entry.final)..').otherwise('..value..')'
+          end
+          refs[version(entry.initial.version_id)]=value
+        end
+        seed[i]=typed(value,entry.initial,entry.final)..'.alias('..py_literal(keys[i])..')'
+      end
+    end
+    local value=fold(plan,call('F.struct',seed),resolve,definitions,advance_name(plan))
     if not value then return end
-    for _,definition in ipairs(definitions) do add(definition) end
+    if plan.order then
+      definitions[#definitions+1]='return '..value
+      value=ordered_fold(order,inputs,initial,loop_name('advance_row'),definitions)
+    else
+      for _,definition in ipairs(definitions) do add(definition) end
+    end
     local result=p:unique('do_result')
     transform('loop',call(current..'.withColumn',{py_literal(result),value}))
     return result,keys
@@ -2709,6 +3088,15 @@ function M.dataframe(graph, ctx, tables)
     return names,projection,bindings
   end
   local native_inputs={}
+  local function input_values(frame,n,bindings)
+    if not native_calendar then return frame end
+    local fields={}
+    for _,field in ipairs(n.columns) do
+      local name=bindings[field.version_id]
+      if name and unit(field) then fields[name]=unit(field) end
+    end
+    return calendars.adapt(frame,fields,false,calendars.ntz(ctx))
+  end
   local function relation(n,expected)
     if p.native_names and n.kind=='ReferenceId' then
       local state=relation(n.input)
@@ -2771,9 +3159,10 @@ function M.dataframe(graph, ctx, tables)
         options[#options+1]=entry[1]..'='..py_literal(entry[2])
       end
       local reader='spark.read.schema('..py_literal(artifact.schema)..')'
-      transform('csv',call(reader..'.options',options)..'.csv('..py_literal(artifact.path)..')')
       local bindings={}
       for i,c in ipairs(n.columns) do bindings[c.version_id]=artifact.names[i] end
+      local frame=call(reader..'.options',options)..'.csv('..py_literal(artifact.path)..')'
+      transform('csv',input_values(frame,n,bindings))
       return {bindings=bindings}
     elseif n.kind=='Values' and (deployment or p.native_names) then
       local fields,bindings,rows={},{},{}
@@ -2798,8 +3187,9 @@ function M.dataframe(graph, ctx, tables)
         end
         rows[i]='    ('..table.concat(cells,', ')..(#cells==1 and ',' or '')..')'
       end
-      transform('rows',call('spark.createDataFrame',{#rows==0 and '[]' or '[\n'..table.concat(rows,',\n')..',\n]',
-        'schema='..py_literal(table.concat(fields,', '))}))
+      local frame=call('spark.createDataFrame',{#rows==0 and '[]' or '[\n'..table.concat(rows,',\n')..',\n]',
+        'schema='..py_literal(table.concat(fields,', '))})
+      transform('rows',input_values(frame,n,bindings))
       return {bindings=bindings}
     elseif n.kind=='OneRow' then
       transform('seed','spark.range(1)')
@@ -2811,6 +3201,7 @@ function M.dataframe(graph, ctx, tables)
       if not state then return end
       flush(state)
       if counted_rows(loop,snapshots and n or nil,state) then return state end
+      if loop.plan.order then usage.single=usage.single or span(loop) or true end
       local folded,fields=dataframe_fold(loop,state)
       if folded then
         if branches and branches[loop] then
@@ -2897,10 +3288,20 @@ function M.dataframe(graph, ctx, tables)
     elseif n.kind=='Compute' then
       for _,a in ipairs(n.assignments) do
         if required and not required[a.version_id] then goto continue end
-        local e=a.expression
+        if windows and windows.aliases[a.version_id] then
+          state.bindings[a.version_id]=state.bindings[windows.aliases[a.version_id]]
+          goto continue
+        end
+        if windows and windows.plans[a] then
+          flush(state)
+          if not window_state(a,state) then return end
+          goto continue
+        end
+        local e=windows and windows.expressions[a] or a.expression
         local batch=(e.kind=='literal' and not e.macro_parts) or e.kind=='variable' or e.kind=='missing'
         if state.pending and (not batch or state.pending_versions[e.version_id]) then flush(state) end
         local runtime=(p.native_names or not (clean and batch)) and runtime_expression(e,state,n)
+        runtime=assigned(runtime,e,a)
         if runtime and batch then
           bind_column(state,a,nil,true,runtime)
         elseif runtime then
@@ -2908,7 +3309,7 @@ function M.dataframe(graph, ctx, tables)
           transform('derived',call(current..'.withColumn',{py_literal(alias),runtime}))
           state.bindings[a.version_id]=alias
         else
-          local expr=p:expr(a.expression,state,n)
+          local expr=p:expr(e,state,n)
           if not expr then return end
           bind_column(state,a,expr,batch)
         end
@@ -2932,6 +3333,7 @@ function M.dataframe(graph, ctx, tables)
         if p.native_names then
           local expr=runtime_expression(c.expression,state,n)
           if not expr then return end
+          expr=assigned(expr,c.expression,expected and expected[i] or c)
           fields[i]=expr..'.alias('..py_literal(alias)..')'
         else
           local expr=c.expression.kind=='missing' and p:missing(c.expression,c.type,n) or
@@ -2965,7 +3367,7 @@ function M.dataframe(graph, ctx, tables)
         local value=key and col(snapshot)..'['..py_literal(key)..']' or state.bindings[id] and col(state.bindings[id])
         if not value then return end
         local output=site.schema.columns[i]
-        fields[i]=value..'.cast('..py_literal(output.spark_type:lower())..
+        fields[i]=value..'.cast('..py_literal(unit(c) and dtype(c) or output.spark_type:lower())..
           ').alias('..python.identifier(ctx.macro_parameters,'columns',output.name)..')'
       end
       local name=emit.target.name
@@ -2997,7 +3399,7 @@ function M.dataframe(graph, ctx, tables)
     local name=state.bindings[version(c.version_id)]
     if not name then return end
     local value=col(name)
-    if not native_inputs[c.version_id] then value=value..'.cast('..py_literal(output.spark_type:lower())..')' end
+    if not native_inputs[c.version_id] and not unit(c) then value=value..'.cast('..py_literal(output.spark_type:lower())..')' end
     return value..'.alias('..python.identifier(ctx.macro_parameters,'columns',output.name)..')'
   end
   if branches then
@@ -3099,12 +3501,16 @@ function M.dataframe(graph, ctx, tables)
       fields[i]=spark_output.field(d,expr,output)
     end
   end
+  if inline_order then
+    local name=assert(state.bindings[inline_order.version_id])
+    fields[#fields+1]=col(name)..'.alias('..py_literal(inline_order.name)..')'
+  end
   select(fields,p.native_names)
   if unsupported then return end
   if root.target.properties and root.target.properties.put_record then
     add('queries.append('..current..')')
   elseif deployment then
-    add(python.write(ctx,current,root.target.name,table_name(d,root.target.name)))
+    add(python.write(ctx,current,root.target.name,table_name(d,root.target.name),inline_order))
   else
     add('df.write.format('..py_literal(ctx.options.spark_table_provider or 'parquet')..
     ').mode("error").saveAsTable('..python.identifier(ctx.macro_parameters,'tables',root.target.name,table_name(d,root.target.name))..')')

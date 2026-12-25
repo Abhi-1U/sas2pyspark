@@ -293,6 +293,18 @@ class LocalReferences(ast.NodeTransformer):
         return ast.Nonlocal(node.names)
 
 
+def column_helper(job, owner, name):
+    """Keep the full CATX API for indirect calls, missing markers and **kwargs."""
+    if name == "catx":
+        direct = {call.func for call in ast.walk(job) if isinstance(call, ast.Call)
+                  and all(kw.arg not in (None, "missing") for kw in call.keywords)}
+        uses = (n for n in ast.walk(job) if isinstance(n, ast.Attribute) and n.attr == name
+                and isinstance(n.value, ast.Name) and n.value.id == owner)
+        if all(ref in direct for ref in uses):
+            return "_catx_columns"
+    return name
+
+
 def inline(source):
     job = ast.parse(source)
     lines = source.splitlines(keepends=True)
@@ -311,7 +323,7 @@ def inline(source):
             if local not in used:
                 continue
             if statement.module == "sas_runtime" and alias.name in {"functions", "mutations"}:
-                members = [key + "=" + selector.export(alias.name, key)
+                members = [key + "=" + selector.export(alias.name, column_helper(job, local, key))
                            for key in sorted(attributes(job, local))]
                 bindings[local] = "SimpleNamespace(" + ", ".join(members) + ")"
             else:

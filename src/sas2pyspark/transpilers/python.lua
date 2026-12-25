@@ -23,7 +23,19 @@
 --- Render an ordered mixture of DataFrame operations and Spark SQL statements.
 local spark_layout=require('sas2pyspark.transpilers.spark_layout')
 local schema_key=require('sas2pyspark.semantic.symbols').dataset_key
+local calendars=require('sas2pyspark.transpilers.temporal_frames')
 local M = {}
+
+-- Private Python identifiers and Spark struct fields derived from SAS labels.
+-- Callers supply a fixed prefix for keywords and a scope shared by every
+-- reference to the same temporary. Distinct labels can normalize identically.
+function M.private_name(used,stem)
+  local base=stem:lower():gsub('[^a-z0-9_]','_')
+  local candidate,i=base,1
+  while used[candidate] do i=i+1;candidate=base..'_'..i end
+  used[candidate]=true
+  return candidate
+end
 
 function M.literal(value,readable)
   local escapes=readable and {['\n']='\\n',['\r']='\\r',['\t']='\\t'} or {}
@@ -100,12 +112,46 @@ local function dataset_key(name)
   return name:lower():gsub('^work%.','')
 end
 
-local function variable(state,key)
-  local base='df_'..key:gsub('[^%w_]','_')
+local function frame_name(key)
+  return 'df_'..key:gsub('[^%w_]','_')
+end
+
+local function variable(state,key,suffix)
+  local base=frame_name(key)..(suffix or '')
   local var,i=base,1
-  while state.used[var] do i=i+1;var=base..'_'..i end
+  while state.used[var] or (suffix and state.reserved[var]) do i=i+1;var=base..'_'..i end
   state.used[var]=true
   return var
+end
+
+-- Allocate intermediate names only for repeated, statically bound datasets.
+-- The final frame keeps its public spelling. A real target such as sales_v1
+-- has priority over a generated version of sales, even if it appears later.
+function M.plan_versions(state,ir)
+  local versions,reserved,opaque={},{},{}
+  if ir.macro_stubs then return end
+  for _,graph in ipairs(ir.subgraphs) do
+    local root=graph.roots[1]
+    local op=root and (root.input or root)
+    local p=op and op.kind=='Procedure' and op.plan
+    if p and (p.kind=='mutation' or p.kind=='append') then
+      -- Catalog changes and append targets have their own snapshot and
+      -- transaction handling. Keep their established binding lifetimes.
+      if p.target then opaque[dataset_key(p.target)]=true end
+      if p.to then opaque[dataset_key(p.to)]=true end
+    end
+    local names=ir.lets and ir.lets.steps[graph.origin.span.let_step]
+    for _,output in ipairs(graph.output_schemas or {}) do
+      local key=dataset_key(output.name)
+      reserved[frame_name(key)]=true
+      if names and names.tables[output.name:lower()] then opaque[key]=true end
+      local v=versions[key] or {count=0,current=0}
+      v.count=v.count+1
+      versions[key]=v
+    end
+  end
+  for key in pairs(opaque) do versions[key]=nil end
+  state.versions,state.reserved=versions,reserved
 end
 
 -- Keep trusted physical types, but never expose unmodeled fields through
@@ -150,7 +196,9 @@ function M.bind_inputs(macros,relations,tables,schemas)
       local argument=dynamic and M.identifier(macros,'tables',name) or M.literal(key)
       var=state.inputs[argument]
       if not var then
-        var=variable(state,key)
+        -- A first-step SET of an external table may itself be an update.
+        -- Reserve the public local for the output in that case too.
+        var=variable(state,key,state.versions and state.versions[key] and '_input')
         state.inputs[argument]=var
         state.reads[#state.reads+1]=var..' = '..declared_input('io.read('..argument..')',name,schemas)
       end
@@ -158,18 +206,92 @@ function M.bind_inputs(macros,relations,tables,schemas)
     state.sources[key]=var
     relations[relation]=var
   end
+  -- Resolve all reads first, then publish the new bindings together. Keep
+  -- the step's targets for SQL fallbacks emitted after this planning pass.
+  local bindings={}
   for _,output in ipairs(tables or {}) do
     local key=dataset_key(table.concat(output.name_parts,'.'))
-    state.outputs[key]=state.outputs[key] or variable(state,key)
+    local version=state.versions and state.versions[key]
+    if version then
+      version.current=version.current+1
+      local suffix=version.current<version.count and '_v'..version.current or nil
+      state.outputs[key]=variable(state,key,suffix)
+    else
+      state.outputs[key]=state.outputs[key] or variable(state,key)
+    end
+    bindings[key]=state.outputs[key]
   end
+  return bindings
 end
 
-function M.input(ctx,name,quoted)
-  if ctx.options.spark_lazy_work then
-    return assert(ctx.macro_parameters.lazy_work.sources[dataset_key(name)],'Missing input '..name)
+-- A lazy step can be a standalone transformation when all its results are
+-- local DataFrames. Snapshot the bindings now: later steps may replace them.
+function M.work_builder(macros,tables,inputs)
+  for _,templates in pairs(macros.names or {}) do
+    for _,template in pairs(templates) do
+      if template then return end
+    end
   end
-  local frame='spark.table('..M.identifier(ctx.macro_parameters,'tables',name,quoted)..')'
-  return declared_input(frame,name,ctx.external_inputs,name:match('[^.]+$'))
+  local outputs={}
+  for i,output in ipairs(tables) do
+    local name=table.concat(output.name_parts,'.'):lower()
+    local key=dataset_key(name)
+    if key:find('.',1,true) then return end
+    outputs[i]=assert(macros.lazy_work.outputs[key])
+  end
+  if #outputs==0 then return end
+  local frames={}
+  for _,var in pairs(inputs) do frames[var]=true end
+  local first=dataset_key(table.concat(tables[1].name_parts,'.'))
+  return {outputs=outputs,frames=frames,arguments={},update=macros.lazy_work.sources[first]~=nil}
+end
+
+-- Use the allocator's collision-free frame names, including when a WORK
+-- name and a library table normalize to the same Python identifier.
+local function build_work(lazy,lines)
+  local builder=lines.builder
+  local target=builder.outputs[1]
+  local prefix=builder.update and 'update_' or 'build_'
+  local stem=prefix..target:sub(4)
+  if #builder.outputs==2 then stem=stem..'_and_'..builder.outputs[2]:sub(4) end
+  local name,i=stem,1
+  while lazy.used[name] do i=i+1;name=stem..'_'..i end
+  lazy.used[name]=true
+  local args,params={},{}
+  for var in pairs(builder.frames) do args[#args+1]=var end
+  for var in pairs(builder.arguments) do
+    if var~='spark' then params[#params+1]=var end
+  end
+  table.sort(args)
+  table.sort(params)
+  if #args==0 or builder.arguments.spark then table.insert(args,1,'spark') end
+  for _,var in ipairs(params) do args[#args+1]=var end
+  local results=table.concat(builder.outputs,', ')
+  if builder.ordered_output then results=results..', '..builder.ordered_output end
+  local definition=M.call('def '..name,args)..':\n'..
+    indent(table.concat(lines,'\n'),4)..'\n    return '..results
+  local invocation={results..' = '..M.call(name,args,88-#results),builder_call=true}
+  if builder.notebook_label then table.insert(invocation,1,builder.notebook_label) end
+  return definition,invocation
+end
+
+function M.input(ctx,name,quoted,inline_order)
+  local frame
+  if ctx.options.spark_lazy_work then
+    frame=assert(ctx.macro_parameters.lazy_work.sources[dataset_key(name)],'Missing input '..name)
+    if inline_order then
+      if ctx.builder then ctx.builder.frames[frame]=nil end
+      frame='_ordered_'..frame
+      if ctx.builder then ctx.builder.frames[frame]=true end
+    end
+  else
+    frame='spark.table('..M.identifier(ctx.macro_parameters,'tables',name,quoted)..')'
+    frame=declared_input(frame,name,ctx.external_inputs,name:match('[^.]+$'))
+  end
+  if ctx.temporal_sources and (not ctx.native_temporal or ctx.external_inputs and ctx.external_inputs[schema_key(name)]) then
+    frame=calendars.adapt(frame,ctx.temporal_sources[schema_key(name)],not ctx.native_temporal,calendars.ntz(ctx))
+  end
+  return frame
 end
 
 -- Resolve physical Spark types once on the driver, before SAS date arithmetic.
@@ -219,9 +341,17 @@ function M.scan(ctx,scan,quoted,options)
     for _,c in ipairs(scan.columns) do reserved[(c.source_name or c.name):lower()]=true end
   end
   local output=require('sas2pyspark.dialects.spark_output')
+  local units=ctx.temporal_sources and ctx.temporal_sources[schema_key(scan.dataset)]
+  local introduced={}
   for _,c in ipairs(scan.columns) do
     local kind=output.temporal_kind(c.type.semantic_kind,c.attributes or {},ctx.options.spark_fidelity)
-    if c.type.kind=='numeric' and (c.date_input or kind=='date' and not options.align_dates) then
+    local source=c.source_name or c.name
+    local adapted=units and units[source]
+    if ctx.native_temporal and (kind=='date' or kind=='datetime') and not adapted then
+      -- A FORMAT on a later SET can establish the unit for an untyped WORK field.
+      introduced[source]=kind
+    elseif c.type.kind=='numeric' and not adapted
+        and (c.date_input or kind=='date' and not options.align_dates) then
       local name=M.literal(c.source_name or c.name)
       if options.date_refs then
         -- Bind each conversion once so nested date functions don't repeatedly
@@ -238,6 +368,7 @@ function M.scan(ctx,scan,quoted,options)
     ctx.python_helpers.date_inputs=date_inputs
     frame=M.call('_sas_date_inputs',dates)
   end
+  if next(introduced) then frame=calendars.adapt(frame,introduced,false,calendars.ntz(ctx)) end
   local slice=scan.slice
   if slice then
     local expressions=require('sas2pyspark.transpilers.dataframe_expressions')
@@ -250,7 +381,7 @@ function M.scan(ctx,scan,quoted,options)
     elseif slice.condition then
       local refs={}
       for _,c in ipairs(scan.columns) do refs[c.version_id]=col(c.source_name or c.name) end
-      local test=expressions.predicate(slice.condition,ctx,function(c) return refs[c.version_id] end)
+      local test=expressions.filter(slice.condition,ctx,function(c) return refs[c.version_id] end)
       if not test then return end
       frame=M.call(frame..'.filter',{test})
     end
@@ -273,20 +404,43 @@ end
 -- Spark returns a signed Long. An integer offset keeps the key integral.
 M.reference_id='(F.monotonically_increasing_id() + 1)'
 
-function M.output_call(profile,frame,name,macros,work_update)
+-- Each write uses its own descriptor, even if a later step redefines the table.
+local function date_arguments(args,tables,key)
+  for _,output in ipairs(tables or {}) do
+    if dataset_key(table.concat(output.name_parts,'.'))==key then
+      for _,field in ipairs(output.columns) do
+        local temporal=field.sas.temporal
+        if temporal and temporal.kind=='date' then args[#args+1]=M.literal(field.name) end
+      end
+      break
+    end
+  end
+  return args
+end
+
+function M.output_call(profile,frame,name,macros,work_update,tables,defer_write,bindings)
   local args={frame,M.identifier(macros,'tables',name)}
   if macros and macros.lazy_work then
     local state=macros.lazy_work
     local key=dataset_key(name)
-    local var=assert(state.outputs[key],'Missing output '..name)
+    local var=assert((bindings or state.outputs)[key],'Missing output '..name)
     local assignment=var..' = '..frame
+    if state.persist and state.persist[schema_key(name)] then
+      -- Spark may reuse a cache owned by a caller with an equivalent plan.
+      -- Only register cleanup if this invocation created the cache.
+      state.cache_scope=true
+      assignment=assignment..'\nif '..var..'.storageLevel == StorageLevel.NONE:\n'..
+        '    '..var..'.persist()\n    _sas_cache.callback('..var..'.unpersist)'
+    end
+    if defer_write then return assignment end
     local dynamic=macros.names and macros.names.tables[name:lower()]
     if not dynamic and not key:find('.',1,true) then
-      state.work[key]=var
+      -- A delayed SQL step may have been superseded or dropped already.
+      if state.outputs[key]==var then state.work[key]=var end
       return assignment
     end
     if dynamic then state.dynamic=true end
-    return assignment..'\n'..M.call('io.write',{var,args[2]})
+    return assignment..'\n'..M.call('io.write',date_arguments({var,args[2]},tables,key))
   end
   if profile=='minio-delta' then
     args[3]='mode="replace"'
@@ -297,10 +451,21 @@ function M.output_call(profile,frame,name,macros,work_update)
   return M.call('write_output',args)
 end
 
-function M.write(ctx,frame,name,quoted)
+function M.write(ctx,frame,name,quoted,inline_order)
   local profile=ctx.options.spark_profile
+  if ctx.temporal_sources and not ctx.native_temporal then
+    frame=calendars.output(frame,ctx.output_tables,name,calendars.ntz(ctx))
+  end
+  -- A straight copy of an existing frame is clearer as one assignment.
+  if ctx.builder and #ctx.builder.outputs==1 then ctx.builder.alias=ctx.builder.frames[frame] end
   if profile=='minio-delta' or profile=='minio-hive' then
-    return M.output_call(profile,frame,name,ctx.macro_parameters,ctx.work_update)
+    if inline_order then
+      local ordered='_ordered_'..assert(ctx.macro_parameters.lazy_work.outputs[dataset_key(name)])
+      if ctx.builder then ctx.builder.ordered_output=ordered end
+      local public=ordered..'.drop('..M.literal(inline_order.name)..')'
+      return ordered..' = '..frame..'\n'..M.output_call(profile,public,name,ctx.macro_parameters,ctx.work_update,ctx.output_tables)
+    end
+    return M.output_call(profile,frame,name,ctx.macro_parameters,ctx.work_update,ctx.output_tables,ctx.defer_write)
   end
   return frame..'.write.format('..M.literal(ctx.options.spark_table_provider or 'parquet')..
     ').mode("error").saveAsTable('..M.identifier(ctx.macro_parameters,'tables',name,quoted)..')'
@@ -310,6 +475,7 @@ function M.append(ctx,frame,name,quoted,schema,create,external)
   local macros=ctx.macro_parameters
   local lazy=macros and macros.lazy_work
   local key=dataset_key(name)
+  if ctx.temporal_sources then frame=calendars.adapt(frame,calendars.fields(schema),false,calendars.ntz(ctx)) end
   if lazy and not key:find('.',1,true) then
     if external then
       return M.output_call('minio-delta',M.call('io.append_work',{M.literal(key),frame}),name,macros)
@@ -319,7 +485,9 @@ function M.append(ctx,frame,name,quoted,schema,create,external)
     local columns={}
     for i,output in ipairs(schema.columns) do
       local quoted=ctx.dialect.quote_identifier(output.name)
-      columns[i]='F.col('..M.literal(quoted)..').cast('..M.literal(output.spark_type:lower())..
+      local unit=ctx.temporal_sources and output.sas.temporal
+      local dtype=unit and ({date='date',datetime=calendars.timestamp_type(ctx)})[unit.kind] or output.spark_type:lower()
+      columns[i]='F.col('..M.literal(quoted)..').cast('..M.literal(dtype)..
         ').alias('..M.literal(output.name)..')'
     end
     return M.output_call('minio-delta',M.call(M.call(base..'.select',columns)..'.unionByName',{frame}),name,macros)
@@ -328,7 +496,9 @@ function M.append(ctx,frame,name,quoted,schema,create,external)
   if ctx.options.spark_profile=='minio-delta' then
     macros.append_runtime=true
     local transaction='append_run_id + ":'..ctx.stage_step..'"'
-    local args={frame,target, 'txn_id='..transaction}
+    local args={frame,target}
+    if lazy then date_arguments(args,{schema},key) end
+    args[#args+1]='txn_id='..transaction
     if lazy then
       return assert(lazy.outputs[key])..' = '..M.call('io.append',args)
     end
@@ -374,6 +544,25 @@ local function date_expression(item,active,global)
     if typ=='str' then value='str('..value..')' end
   end
   return value
+end
+
+-- Present consistent Spark text to callers. Day numbers are preserved in WORK.
+local function work_results(lazy)
+  local text,results={},{}
+  for _,output in ipairs(lazy.trim_work or {}) do
+    local key=dataset_key(table.concat(output.name_parts,'.'))
+    for _,field in ipairs(output.columns) do
+      if field.spark_type=='STRING' then text[key]=true; break end
+    end
+  end
+  for key,var in pairs(lazy.work) do
+    results[#results+1]=M.literal(key)..': '..(text[key] and 'io.output_frame('..var..')' or var)
+  end
+  table.sort(results)
+  if lazy.dynamic then
+    results[#results+1]=lazy.trim_work and '**{k: io.output_frame(v) for k, v in io.work.items()}' or '**io.work'
+  end
+  return results
 end
 
 function M.emit(steps,clean,runtime,profile,macros,helpers,functions,patterns,temporary_views,native_columns,has_export,has_mutations,standalone_warnings)
@@ -599,6 +788,15 @@ def create_session() -> SparkSession:
     lines[3]='def run('..args..'):'
   end
   if clean and deployment then lines[3]='# %% SAS job\n'..lines[3] end
+  if lazy then
+    local builders={}
+    for i,step in ipairs(steps) do
+      if step.builder then builders[#builders+1],steps[i]=build_work(lazy,step) end
+    end
+    if #builders>0 then
+      table.insert(lines,3,'\n'..table.concat(builders,'\n\n\n')..'\n\n')
+    end
+  end
   if macros and macros.fixed_text then
     table.insert(lines,3,[=[def fit_sas_text(text: str, width: int) -> str:
     """Truncate at a complete UTF-8 character and pad to the SAS byte width."""
@@ -657,17 +855,21 @@ def create_session() -> SparkSession:
     for _,read in ipairs(lazy.reads) do lines[#lines+1]=indent(read,4) end
     lines[#lines+1]=''
   end
+  local depth=4
+  if lazy and lazy.cache_scope then
+    table.insert(lines,1,'from contextlib import ExitStack\nfrom pyspark import StorageLevel')
+    lines[#lines+1]='    with ExitStack() as _sas_cache:'
+    depth=8
+  end
   for i,step in ipairs(steps) do
-    if clean and i>1 then lines[#lines+1]='' end
-    for _,line in ipairs(step) do lines[#lines+1]=indent(line,4) end
+    if step.builder_call and i==1 and lines[#lines]~='' then lines[#lines+1]='' end
+    if clean and i>1 and not (step.builder_call and steps[i-1].builder_call) then lines[#lines+1]='' end
+    for _,line in ipairs(step) do lines[#lines+1]=indent(line,depth) end
   end
   if lazy then
-    local results={}
-    for key,var in pairs(lazy.work) do results[#results+1]=M.literal(key)..': '..var end
-    table.sort(results)
-    if lazy.dynamic then results[#results+1]='**io.work' end
+    local results=work_results(lazy)
     local items=table.concat(results,', ')
-    if #items>70 then items='\n        '..table.concat(results,',\n        ')..',\n    ' end
+    if #items>70 then items='\n'..indent(table.concat(results,',\n')..',',8)..'\n    ' end
     lines[#lines+1]='    return {'..items..'}, queries'
   else
     lines[#lines+1]='    return queries'
@@ -679,7 +881,11 @@ def create_session() -> SparkSession:
     if #parameters>0 or lazy or append then
       table.insert(lines,1,'import argparse')
       if lazy then table.insert(lines,1,'import json') end
-      lines[#lines+1]='    parser = argparse.ArgumentParser(description="Run the generated SAS job")'
+      local note=''
+      if table.concat(lines,'\n'):find('--observation-order',1,true) then
+        note=', epilog="Observation order is fixed during conversion. Pass --observation-order order.csv to the sas2pyspark compiler and regenerate this job."'
+      end
+      lines[#lines+1]='    parser = argparse.ArgumentParser(description="Run the generated SAS job"'..note..')'
       if lazy then
         lines[#lines+1]='    parser.add_argument("--inputs", type=json.loads, help="JSON mapping of SAS inputs to Delta tables")'
         lines[#lines+1]='    parser.add_argument("--outputs", type=json.loads, help="JSON mapping of permanent outputs to Delta tables")'

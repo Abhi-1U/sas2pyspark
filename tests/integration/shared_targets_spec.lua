@@ -569,7 +569,7 @@ data work.schedule;
     output;
   end;
 run;
-]],{spark_profile='minio-delta'})
+]],{spark_profile='minio-delta',spark_step_functions=true})
     assert.is_true(result.ok)
     local rendered=result.sql.python
     assert.matches('def build_work_schedule_1():',rendered,1,true)
@@ -581,7 +581,7 @@ run;
   end)
 
   it('retains a named SQL fallback for character PROC SQL COALESCE',function()
-    local result=compile("proc sql; select coalesce(' ', 'A') as letter; quit;",{spark_profile='minio-delta'})
+    local result=compile("proc sql; select coalesce(' ', 'A') as letter; quit;",{spark_profile='minio-delta',spark_step_functions=true})
     assert.is_true(result.ok)
     assert.matches('def build_step_1():',result.sql.python,1,true)
     assert.matches('# Spark SQL fallback for this SAS plan.',result.sql.python,1,true)

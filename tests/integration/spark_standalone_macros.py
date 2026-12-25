@@ -113,8 +113,10 @@ def prepare(directory):
              "--spark-row-number", "unique", "--spark-schema", "analytics", "--collapse-special-missing",
              "--observation-order", directory / "order.csv", "--output", target], check=True)
         source = target.read_text()
-        ast.parse(source)
-        assert "sas_runtime" not in source and "NotImplementedError" not in source
+        tree = ast.parse(source)
+        assert "sas_runtime" not in source
+        assert not any(isinstance(node, ast.Raise) and "NotImplementedError" in ast.unparse(node)
+                       for node in ast.walk(tree))
     return directory / "job.py"
 
 
@@ -143,7 +145,8 @@ def verify(spark, job=None):
             assert not expected, name
             assert work["chosen"].count() == 0
             first = work["got"].first()
-            assert first.x == 3 and not first.text.strip(), first
+            # Returned WORK frames map all-blank SAS strings to Spark null.
+            assert first.x == 3 and first.text is None, first
     print("PASS standalone macro functions, nested includes, SYMPUTX, lists, ranges and empty inputs")
 
 

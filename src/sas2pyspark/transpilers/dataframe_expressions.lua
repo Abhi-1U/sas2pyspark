@@ -25,6 +25,8 @@ local python=require('sas2pyspark.transpilers.python')
 local macro_parameters=require('sas2pyspark.transpilers.macro_parameters')
 local digests=require('sas2pyspark.dialects.spark_character').digests
 local is_text=require('sas2pyspark.dialects.spark_output').is_text
+local formats=require('sas2pyspark.dialects.format_registry')
+local calendar=require('sas2pyspark.transpilers.native_temporal')
 local M={}
 
 local column_helpers={
@@ -47,6 +49,18 @@ local literal=python.literal
 local function numeric_literal(value,typ)
   if typ and typ.semantic_kind=='reference_id' then return tostring(math.tointeger(value)) end
   local number=('%.17g'):format(value)
+  -- Preserve the exact DOUBLE. Avoid spelling e.g. 1.15 with seventeen
+  -- digits when a shorter decimal parses to the very same IEEE value.
+  if #number>15 and number:find('%.') then
+    local bits=string.pack('d',value)
+    for precision=1,16 do
+      local shorter=('%.'..precision..'g'):format(value)
+      if #shorter<#number and string.pack('d',tonumber(shorter))==bits then
+        number=shorter
+        break
+      end
+    end
+  end
   return number:find('[.eE]') and number or number..'.0'
 end
 
@@ -87,10 +101,11 @@ local function predicate(node,ctx,resolve)
   end
 end
 
-local function args_of(nodes,ctx,resolve)
+local function args_of(nodes,ctx,resolve,render)
   local args={}
+  render=render or emit
   for i,node in ipairs(nodes) do
-    args[i]=emit(node,ctx,resolve)
+    args[i]=render(node,ctx,resolve)
     if not args[i] then return end
   end
   return args
@@ -99,6 +114,7 @@ end
 local function parameter_value(ctx,node)
   local key=macro_parameters.register(ctx.macro_parameters,node,ctx.dialect)
   if ctx.parameter_names then ctx.parameter_names[key]=true;return key end
+  if ctx.builder then ctx.builder.arguments.sql_parameters=true end
   return 'sql_parameters['..literal(key)..']'
 end
 
@@ -260,7 +276,7 @@ local function membership(node,ctx,resolve)
   return node.negated and '(~'..test..')' or test
 end
 
-emit=function(node,ctx,resolve)
+local function raw(node,ctx,resolve)
   if not node then return end
   if ctx.grouped_value then
     local value=ctx.grouped_value(node)
@@ -504,8 +520,16 @@ emit=function(node,ctx,resolve)
       return python.call('F.concat_ws',args)
     elseif ctx.options.spark_fidelity=='idiomatic' and spec and spec.family and
         (id=='INPUT' or id=='PUT' and spec.family~='HEX' and spec.family~='$HEX') then
+      local dates=formats[spec.family] and formats[spec.family].dates
+      if ctx.native_temporal and id=='PUT' and dates and dates[spec.width] and calendar.kind(node.args[1])=='date' then
+        local day=M.emit(node.args[1],ctx,resolve)
+        if day then return python.call('SAS.put_native_date',{day,literal(dates[spec.width]),tostring(spec.width)}) end
+      end
       local value=emit(node.args[1],ctx,resolve)
       if not value then return end
+      if ctx.options.standalone and id=='PUT' and dates and dates[spec.width] then
+        return python.call('SAS.put_date',{value,literal(dates[spec.width]),tostring(spec.width)})
+      end
       local fmt=spec.family..spec.width..'.'..(spec.decimals>0 and spec.decimals or '')
       local args={value,literal(fmt)}
       if spec.datestyle and spec.datestyle~='MDY' then args[#args+1]='datestyle='..literal(spec.datestyle) end
@@ -600,6 +624,7 @@ emit=function(node,ctx,resolve)
       if first and first[1].component=='month' and not ctx.parameter_names then
         local name='sas_'..first[1].name
         macro_parameters.register(ctx.macro_parameters,node.args[1],ctx.dialect)
+        if ctx.builder then ctx.builder.arguments[name]=true end
         return python.call('SAS.mdy',{name..'.month',name..'.day',name..'.year'})
       end
       local args=args_of(node.args,ctx,resolve)
@@ -657,7 +682,8 @@ emit=function(node,ctx,resolve)
     if ctx.options.spark_fidelity~='idiomatic' and
         (node.partition_by or node.distinct or node.sas_character_count or node.function_id=='NMISS' or
          fn=='stddev_samp' or fn=='var_samp' or fn=='median') then return end
-    local value=node.star and 'F.lit(1)' or emit(node.args[1],ctx,resolve)
+    local direct=ctx.native_temporal and (fn=='min' or fn=='max' or fn=='count')
+    local value=node.star and 'F.lit(1)' or (direct and M.emit or emit)(node.args[1],ctx,resolve)
     if not value then return end
     if node.sas_character_count then
       local trimmed='F.rtrim('..value..')'
@@ -666,8 +692,9 @@ emit=function(node,ctx,resolve)
     if node.function_id=='NMISS' then value='F.when(('..value..').isNull(), 1)' end
     local over=''
     if node.partition_by then
-      local keys=args_of(node.partition_by,ctx,resolve)
+      local keys=args_of(node.partition_by,ctx,resolve,M.emit)
       if not keys then return end
+      if #keys==0 and ctx.window_usage then ctx.window_usage.single=true end
       for i,key in ipairs(node.partition_by) do
         if is_text(key.type) then keys[i]=text_key(keys[i]) end
       end
@@ -699,5 +726,24 @@ emit=function(node,ctx,resolve)
   end
 end
 
-M.emit,M.predicate,M.text_key=emit,predicate,text_key
+local function value(node,ctx,resolve)
+  if not node or not ctx.native_temporal then return raw(node,ctx,resolve) end
+  return calendar.emit(node,ctx,resolve,raw,value,predicate)
+end
+
+-- The legacy expression renderer expects numeric operands. Let the native
+-- renderer handle an entire subtree before converting its result, if needed.
+emit=function(node,ctx,resolve)
+  if not ctx.native_temporal then return raw(node,ctx,resolve) end
+  return calendar.convert(value(node,ctx,resolve),calendar.kind(node),nil)
+end
+
+function M.filter(node,ctx,resolve)
+  if ctx.native_temporal and node.kind=='binary' and node.type.kind=='boolean' then
+    return calendar.emit(node,ctx,resolve,raw,value,predicate,M.filter)
+  end
+  return predicate(node,ctx,resolve)
+end
+
+M.emit,M.predicate,M.text_key=value,predicate,text_key
 return M

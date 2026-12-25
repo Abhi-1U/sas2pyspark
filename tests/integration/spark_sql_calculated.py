@@ -47,6 +47,11 @@ proc sql;
    from src group by s;
  create table derived as select id, sum(x) as a, calculated a+calculated a as b,
     calculated b+calculated b as four from src group by id having calculated b>0 order by four;
+ create table audit as select s, count(x) as n, sum(x) as net,
+    sum(case when x<0 then 1 else 0 end) as debits, calculated net/calculated n as per_row
+    from src group by s having calculated n>0 order by net desc;
+ create table renamed as select id as account, sum(x) as id, calculated id as copy
+    from src group by src.id order by count(*) desc, account;
  create table sample as select *, rand('uniform') as u, calculated u+1 as v
    from draws where calculated v<1.5;
  create table unique_draws as select distinct id, rand('uniform') as u, calculated u as copy from draws;
@@ -76,6 +81,17 @@ def verify(spark):
             ("US", 3, 2), ("US", 4, 1), ("UK", None, 0), ("", -1, 0)
         }
         assert list(map(tuple, work["derived"].collect())) == [(1, 3, 6, 12), (2, 4, 8, 16)]
+        audit = work["audit"]
+        assert audit.dtypes == [
+            ("s", "string"), ("n", "double"), ("net", "double"), ("debits", "double"), ("per_row", "double")
+        ]
+        assert [(r.s.rstrip(), r.n, r.net, r.debits, r.per_row) for r in audit.collect()] == [
+            ("US", 1, 4, 0, 4), ("us", 2, 3, 0, 1.5), ("", 1, -1, 1, -1)
+        ]
+        assert work["renamed"].columns == ["account", "id", "copy"]
+        assert list(map(tuple, work["renamed"].collect())) == [
+            (1, 3, 3), (2, 4, 4), (3, None, None), (4, -1, -1)
+        ]
         assert work["sample"].columns == ["id", "s", "x", "u", "v"]
         rows = work["sample"].collect()
         assert rows and all(r.u < 0.5 and r.v == r.u + 1 for r in rows)

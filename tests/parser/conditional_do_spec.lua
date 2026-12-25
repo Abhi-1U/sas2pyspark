@@ -32,6 +32,32 @@ local function statements(source)
 end
 
 describe('DATA-step conditional DO syntax',function()
+  it('allows a WHILE or UNTIL after a counted range and optional BY',function()
+    local body=statements([[
+      do yr = 1 to 5 wHiLe (projected < 2000);
+        projected = round(projected * 1.15, 0.01);
+      end;
+      do k = 10 to 1 by -3 until (steps >= 20);
+        steps + k;
+      end;
+    ]])
+    assert.equals(2,#body)
+    assert.equals('CountedDo',body[1].tag)
+    assert.equals('yr',body[1].index.key)
+    assert.equals('while',body[1].test)
+    assert.equals('BinaryExpr',body[1].condition.tag)
+    assert.equals('until',body[2].test)
+    assert.equals('UnaryExpr',body[2].increment.tag)
+    assert.equals('SumStatement',body[2].statements[1].tag)
+  end)
+
+  it('rejects malformed range conditions and multiple clauses',function()
+    for _,tail in ipairs{'while ()','until (i > 2','while (i) until (j)',', 7 to 9'} do
+      local _,issues=grammar.parse('data result; do i = 1 to 5 '..tail..'; output; end; run;')
+      assert.is_true(#issues>0,tail)
+    end
+  end)
+
   it('nests WHILE and UNTIL and pairs each END with its loop',function()
     local body=statements([[
       do WhIlE ((x+1) < max(3, y) and i < 5);

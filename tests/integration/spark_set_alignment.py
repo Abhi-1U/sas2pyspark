@@ -69,7 +69,8 @@ def verify(spark, folder):
     source.write_text(SOURCE)
     schema.write_text(SCHEMA)
     subprocess.run(["lua", ROOT / "cli/sas2pyspark", "-i", source, "-s", schema,
-                    "-t", "pyspark", "--spark-lazy-work", "-o", script], check=True, cwd=ROOT)
+                    "-t", "pyspark", "--spark-lazy-work", "--spark-work-format", "sas",
+                    "-o", script], check=True, cwd=ROOT)
     inputs = {
         "order.north": spark.createDataFrame([(1., "A"), (2., "B")], "ID double, NAME string"),
         "order.south": spark.createDataFrame([(3, "abcdé", date(1960, 1, 2))],

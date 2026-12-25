@@ -22,6 +22,7 @@
 
 --- Resolve Spark procedure plans and output descriptors from the SAS parser AST.
 local symbols=require('sas2pyspark.semantic.symbols')
+local spark_output=require('sas2pyspark.dialects.spark_output')
 local M={}
 local numeric={kind='numeric'}
 
@@ -215,6 +216,11 @@ local function means(ast,source,scope,header,ctx,api,input)
       counter=counter+1
     end
   end
+  local function calendar_kind(col)
+    local kind=spark_output.temporal_kind(col.type.semantic_kind,col.attributes or {},ctx.options.spark_fidelity)
+    if kind=='date' and ctx.options.spark_lazy_work or
+        ctx.options.spark_temporal_mode=='native' and (kind=='date' or kind=='datetime') then return kind end
+  end
   local function add(key,option)
     local aliases=option and option.value_tokens or {}
     local selected=option and option.variables and column_list(option.variables,analyzed,reject) or analysis
@@ -227,8 +233,19 @@ local function means(ast,source,scope,header,ctx,api,input)
       if aliases[i] then name=api.spelling(aliases[i].identifier,ctx.options)
       elseif report or output.AUTONAME then name=automatic(col.name,key) end
       seen[name:lower()]=true
-      columns[#columns+1]={name=name,type=numeric,attributes={
-        format=key~='N' and key~='NMISS' and key~='SUMWGT' and col.attributes and col.attributes.format or nil}}
+      local typ=numeric
+      local format=key~='N' and key~='NMISS' and key~='SUMWGT' and col.attributes and col.attributes.format or nil
+      local kind=calendar_kind(col)
+      if kind then
+        -- Extrema are observations. Other statistics may be durations,
+        -- counts or fractional days and must remain numeric.
+        if key=='MIN' or key=='MAX' then
+          typ={kind='numeric',semantic_kind=kind,representation='sas'}
+        else
+          format=nil
+        end
+      end
+      columns[#columns+1]={name=name,type=typ,attributes={format=format}}
       stats[#stats+1]={column=col,stat=statistics[key],name=name}
     end
   end
@@ -241,7 +258,10 @@ local function means(ast,source,scope,header,ctx,api,input)
   end
   if #stats==0 then
     columns[#columns+1]={name='_STAT_',type={kind='character',length=8}}
-    for _,col in ipairs(analysis) do columns[#columns+1]=col end
+    -- Default output mixes N, MIN, MAX, MEAN and STD in the same column.
+    for _,col in ipairs(analysis) do
+      columns[#columns+1]=calendar_kind(col) and {name=col.name,type=numeric} or col
+    end
   end
   local target,project
   if not report then
